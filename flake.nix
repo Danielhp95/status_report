@@ -14,10 +14,7 @@
     in
     {
       packages = forAll (pkgs: {
-        default = pkgs.callPackage ./nix/package.nix {
-          viewGo = pkgs.callPackage ./nix/package-go.nix { };
-        };
-        view-go = pkgs.callPackage ./nix/package-go.nix { };
+        default = pkgs.callPackage ./nix/package.nix { };
       });
 
       # Building it runs the tests.

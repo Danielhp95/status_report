@@ -4,9 +4,7 @@
   rustPlatform,
   tmux,
   makeWrapper,
-  # the Bubble Tea view, linked in beside agent-status-view when given
-  viewGo ? null,
-  # the view `open` starts unless AGENT_STATUS_VIEW says otherwise: gloss, classic or go
+  # the look `open` starts unless AGENT_STATUS_VIEW says otherwise: gloss or classic
   defaultView ? "gloss",
 }:
 let
@@ -31,9 +29,6 @@ rustPlatform.buildRustPackage {
   postInstall = ''
     wrapProgram $out/bin/agent-status --suffix PATH : ${lib.makeBinPath [ tmux ]} \
       --set-default AGENT_STATUS_VIEW ${lib.escapeShellArg defaultView}
-  ''
-  + lib.optionalString (viewGo != null) ''
-    ln -s ${viewGo}/bin/agent-status-view-go $out/bin/agent-status-view-go
   '';
   meta = {
     description = manifest.description;

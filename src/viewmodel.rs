@@ -1,7 +1,7 @@
 //! What the pane shows, derived and serializable: every judgement (state, the now
 //! line, what's stale, what's new) made once, here. Renderers only lay it out.
-//! `agent-status snapshot SESSION` prints it as JSON for other views (the Go one,
-//! a future rex block).
+//! `agent-status snapshot SESSION` prints it as JSON for other views (a future
+//! rex block).
 
 use crate::format::{self, Field, Mark};
 use crate::model::{Agent, HistKind, MAIN, Session, State};

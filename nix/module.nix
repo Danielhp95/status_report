@@ -18,12 +18,11 @@ in
       type = lib.types.enum [
         "gloss"
         "classic"
-        "go"
       ];
       default = "gloss";
       description = ''
-        The pane `agent-status open` starts: the Rust view in the gloss or classic look,
-        or the Bubble Tea view. AGENT_STATUS_VIEW still overrides it per session.
+        The look `agent-status open` starts the pane in: gloss (cards) or classic.
+        AGENT_STATUS_VIEW still overrides it per session.
       '';
     };
     package = lib.mkOption {

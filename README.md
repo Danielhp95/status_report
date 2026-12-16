@@ -96,9 +96,8 @@ An agent's status is the fold of its `status` patches.
 | `agent-status` (stdin) | post this agent's status |
 | `agent-status open` | open the pane beside this session (tmux; exits 3 outside it) |
 | `agent-status show [SESSION] [-w N] [-H N] [--classic]` | print it once as plain text |
-| `agent-status snapshot [SESSION]` | the view model as JSON (what the Go view draws) |
+| `agent-status snapshot [SESSION]` | the view model as JSON (for other views) |
 | `agent-status-view [SESSION]` | the live view (`j`/`k` scroll, `g` top, `r` reload, `q` quit) |
-| `agent-status-view-go [SESSION]` | the same pane in Bubble Tea + Lip Gloss + Bubbles |
 | `agent-status hook <Event>` | the Claude Code hook handler; never fails |
 | `agent-status prune [--days 14]` | remove old sessions |
 
@@ -133,24 +132,23 @@ That lasts for the session. For every session (`"from now on…"`), the agent sa
 it with `agent-status prefs <<'L' … L` to `~/.config/agent-status/layout`. A
 session's own `show`/`hide` win over the saved ones.
 
-## Three views
+## Two looks
 
-The view `open` starts comes from `programs.agent-status.view` (or
+The look `open` starts comes from `programs.agent-status.view` (or
 `AGENT_STATUS_VIEW` for one session):
 
-| view | what | look |
-|---|---|---|
-| `gloss` (default) | Rust + ratatui | Lip Gloss style: status pill, rounded cards, gradient bar, accent-ruled sections |
-| `go` | Go + Bubble Tea v2, Lip Gloss v2, Bubbles | every section a titled card; the bar glides on a spring |
-| `classic` | Rust + ratatui | the first v2 look: dense, rules instead of boxes |
+| look | what |
+|---|---|
+| `gloss` (default) | Lip Gloss style: status pill, rounded cards, gradient bar, accent-ruled sections |
+| `classic` | the first v2 look: dense, rules instead of boxes |
 
-All three draw the same view model (`src/viewmodel.rs`; the Go view reads it
-from `agent-status snapshot`) and shrink the same way when the pane is short.
+Both draw the same view model (`src/viewmodel.rs`) and shrink the same way
+when the pane is short.
 
 To compare them on a recorded session:
 
 ```sh
-dogfood/compare.sh <dogfood run dir> [speed]   # replay, all three side by side
+dogfood/compare.sh <dogfood run dir> [speed]   # replay, both side by side
 tmux -L as-compare attach
 ```
 
@@ -163,5 +161,4 @@ dogfood/run.sh feature sonnet   # a real session; snapshots of the pane
 dogfood/digest.py <run dir>     # what the agents posted; distinct frames
 dogfood/replay.py <run> <state> # replay a run's events live into a state dir
 dogfood/ansi2html.py out.html "title" pane.ansi …   # tmux captures side by side, for screenshots
-(cd go && CGO_ENABLED=0 go test ./...)               # the Go view
 ```
