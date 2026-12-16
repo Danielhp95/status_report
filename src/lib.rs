@@ -9,6 +9,7 @@ pub mod format;
 pub mod gloss;
 pub mod hooks;
 pub mod model;
+pub mod panel;
 pub mod render;
 pub mod show;
 pub mod store;

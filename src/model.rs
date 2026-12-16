@@ -323,6 +323,28 @@ impl Session {
             a.fields.remove(k);
         }
         for (k, v) in patch.set {
+            // a chart panel's value appends points; a `- item` list replaces the series
+            let chart = k.strip_prefix("x.").and_then(|id| a.fields.get(&format!("panel.{id}"))).and_then(Field::text).map(crate::panel::parse_spec).filter(|s| s.kind == crate::panel::Kind::Chart);
+            let v = match (chart, v) {
+                (Some(spec), Field::Text(t)) => {
+                    let pts = crate::panel::points(&t);
+                    if pts.is_empty() {
+                        continue;
+                    }
+                    let mut items = a.list(&k).to_vec();
+                    if pts.iter().all(|(n, _)| n.is_empty()) {
+                        items.extend(pts.iter().map(|(_, x)| x.to_string()));
+                    } else {
+                        items.push(pts.iter().map(|(n, x)| if n.is_empty() { x.to_string() } else { format!("{n}={}", x.to_string()) }).collect::<Vec<_>>().join(" "));
+                    }
+                    let max = spec.num("max").unwrap_or(300).clamp(2, 5000);
+                    if items.len() > max {
+                        items.drain(..items.len() - max);
+                    }
+                    Field::List(items)
+                }
+                (_, v) => v,
+            };
             a.set_at.insert(k.clone(), ts);
             a.fields.insert(k, v);
         }
@@ -437,6 +459,28 @@ mod tests {
     }
     fn status(ts: f64, agent: &str, text: &str) -> Event {
         ev(ts, agent, "status", serde_json::to_value(format::parse(text)).unwrap())
+    }
+
+    #[test]
+    fn chart_values_append_and_lists_replace() {
+        let s = Session::from_events(
+            "s",
+            &[
+                status(1.0, MAIN, "panel loss: chart max=3\nloss: 0.9"),
+                status(2.0, MAIN, "loss: 0.8 0.7"),
+                status(3.0, MAIN, "loss: 0.6"),
+                status(4.0, "h1", "panel loss: chart\nloss: 5"),
+            ],
+        );
+        assert_eq!(s.main().list("x.loss"), ["0.8", "0.7", "0.6"]);
+        let s2 = Session::from_events("s", &[status(1.0, MAIN, "panel loss: chart\nloss: 1\nloss: 2"), status(2.0, MAIN, "loss:\n- 7\n- 8")]);
+        assert_eq!(s2.main().list("x.loss"), ["7", "8"]);
+        // a value that isn't a number leaves the series alone
+        let s3 = Session::from_events("s", &[status(1.0, MAIN, "panel loss: chart\nloss: 1"), status(2.0, MAIN, "loss: soon")]);
+        assert_eq!(s3.main().list("x.loss"), ["1"]);
+        // undeclared keys still replace
+        let s4 = Session::from_events("s", &[status(1.0, MAIN, "gpu: 3 GB"), status(2.0, MAIN, "gpu: 4 GB")]);
+        assert_eq!(s4.main().text("x.gpu"), Some("4 GB"));
     }
 
     #[test]

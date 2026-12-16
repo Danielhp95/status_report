@@ -12,11 +12,11 @@ pub const LIST_KEYS: &[&str] = &["plan", "evidence", "calls", "facts", "plots"];
 /// Keys with a single text value.
 pub const TEXT_KEYS: &[&str] = &[
     "goal", "doing", "why", "next", "state", "confidence", "ask", "progress", "phase", "question",
-    "hypothesis", "watch", "show", "hide",
+    "hypothesis", "watch", "show", "hide", "layout",
 ];
 /// Values that mean "nothing" for keys where nothing is the absence of the key.
 const EMPTY_WORDS: &[&str] = &["none", "no", "n/a", "na", "nothing", "-", "null", "nil", "(none)"];
-const CLEAR_ON_EMPTY: &[&str] = &["ask", "question", "hypothesis", "watch", "progress", "phase", "show", "hide"];
+const CLEAR_ON_EMPTY: &[&str] = &["ask", "question", "hypothesis", "watch", "progress", "phase", "show", "hide", "layout"];
 /// The pane's sections, by the names `show:` and `hide:` use.
 pub const SECTIONS: &[&str] = &["progress", "watch", "plan", "investigation", "agents", "notes", "activity", "history"];
 const SECTION_ALIASES: &[(&str, &str)] = &[
@@ -66,16 +66,24 @@ pub fn names(text: &str) -> Vec<String> {
 }
 
 fn known(key: &str) -> bool {
-    TEXT_KEYS.contains(&key) || LIST_KEYS.contains(&key) || matches!(key, "note" | "done" | "start" | "eta")
+    TEXT_KEYS.contains(&key) || LIST_KEYS.contains(&key) || matches!(key, "note" | "done" | "start" | "eta" | "use")
 }
 
 /// Keys the agent made up are stored as `x.<key>`, so one can be updated or cleared alone.
+/// `panel <id>: -` clears the panel and its value.
 fn finish(mut patch: Patch) -> Patch {
-    for k in patch.clear.iter_mut() {
-        if !known(k) && !k.starts_with("x.") {
-            *k = format!("x.{k}");
+    let mut clear = Vec::new();
+    for k in patch.clear.drain(..) {
+        if let Some(id) = k.strip_prefix("panel_").filter(|id| !id.is_empty()) {
+            clear.push(format!("panel.{id}"));
+            clear.push(format!("x.{id}"));
+        } else if !known(&k) && !k.starts_with("x.") && !k.starts_with("panel.") {
+            clear.push(format!("x.{k}"));
+        } else {
+            clear.push(k);
         }
     }
+    patch.clear = clear;
     patch
 }
 const ALIASES: &[(&str, &str)] = &[
@@ -125,6 +133,9 @@ pub struct Patch {
     pub done: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub start: Vec<String>,
+    /// Templates to load first (`use: caracole-ui`); `agent-status put` expands them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<String>,
     /// Lines that could not be read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -132,11 +143,14 @@ pub struct Patch {
 
 impl Patch {
     pub fn is_empty(&self) -> bool {
-        self.set.is_empty() && self.clear.is_empty() && self.note.is_none() && self.done.is_empty() && self.start.is_empty()
+        self.set.is_empty() && self.clear.is_empty() && self.note.is_none() && self.done.is_empty() && self.start.is_empty() && self.uses.is_empty()
     }
     /// The keys this patch touches, for the confirmation line.
     pub fn summary(&self) -> String {
-        let bare = |k: &String| k.strip_prefix("x.").unwrap_or(k).to_string();
+        let bare = |k: &String| match k.strip_prefix("panel.") {
+            Some(id) => format!("panel {id}"),
+            None => k.strip_prefix("x.").unwrap_or(k).to_string(),
+        };
         let mut parts: Vec<String> = self.set.keys().map(bare).collect();
         parts.extend(self.clear.iter().map(|k| format!("-{}", bare(k))));
         if self.note.is_some() {
@@ -199,6 +213,26 @@ fn put(patch: &mut Patch, key: String, value: Field) {
         "note" => patch.note = value.text().map(str::to_string).or_else(|| Some(value.list().join("; "))),
         "done" => patch.done.push(value.text().unwrap_or_default().to_string()),
         "start" => patch.start.push(value.text().unwrap_or_default().to_string()),
+        "use" => {
+            let all = match &value {
+                Field::Text(t) => t.clone(),
+                Field::List(items) => items.join(","),
+            };
+            patch.uses.extend(all.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+        }
+        k if k.starts_with("panel_") && k.len() > 6 => {
+            let id = &k[6..];
+            let spec = match &value {
+                Field::Text(t) => t.clone(),
+                Field::List(items) => items.join(" "),
+            };
+            if EMPTY_WORDS.contains(&spec.trim().to_ascii_lowercase().as_str()) {
+                patch.clear.push(format!("panel.{id}"));
+                patch.clear.push(format!("x.{id}"));
+            } else {
+                patch.set.insert(format!("panel.{id}"), Field::Text(spec));
+            }
+        }
         "eta" => {
             // `eta: 3m` on its own line joins the progress field's options.
             if let Some(t) = value.text() {
@@ -514,6 +548,20 @@ pub fn ask(text: &str) -> (String, Option<String>, Option<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn panels_layout_and_use() {
+        let p = parse("panel look: image ~/a.png \"the look\"\nlook: ~/b.png\nlayout: now | look; plan\nuse: caracole-ui, train\n");
+        assert_eq!(p.set.get("panel.look"), Some(&Field::Text("image ~/a.png \"the look\"".into())));
+        assert_eq!(p.set.get("x.look"), Some(&Field::Text("~/b.png".into())));
+        assert_eq!(p.set.get("layout"), Some(&Field::Text("now | look; plan".into())));
+        assert_eq!(p.uses, vec!["caracole-ui", "train"]);
+        let p = parse("panel look: -\nlayout: none\n");
+        assert_eq!(p.clear, vec!["panel.look", "x.look", "layout"]);
+        let p = parse("panel Loss Curve: chart\n");
+        assert!(p.set.contains_key("panel.loss_curve"));
+        assert_eq!(parse("panel look: image a.png").summary(), "panel look");
+    }
+
     use super::*;
 
     #[test]
