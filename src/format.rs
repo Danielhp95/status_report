@@ -133,6 +133,9 @@ pub struct Patch {
     pub done: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub start: Vec<String>,
+    /// Panel ids in the order this post declared them (the set above is sorted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panels: Vec<String>,
     /// Templates to load first (`use: caracole-ui`); `agent-status put` expands them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uses: Vec<String>,
@@ -231,6 +234,9 @@ fn put(patch: &mut Patch, key: String, value: Field) {
                 patch.clear.push(format!("x.{id}"));
             } else {
                 patch.set.insert(format!("panel.{id}"), Field::Text(spec));
+                if !patch.panels.iter().any(|p| p == id) {
+                    patch.panels.push(id.to_string());
+                }
             }
         }
         "eta" => {

@@ -45,34 +45,92 @@ pub struct ViewModel {
     pub previous_history: Vec<Hist>,
     /// How the user wants the pane arranged.
     pub layout: Layout,
-    /// Panels for the agent's own keys that `show:` names, in that order.
-    pub custom: Vec<Custom>,
+    /// Panels the agents declared (`panel id: kind …`), and own keys `layout:`/`show:` name.
+    pub panels: Vec<Panel>,
 }
 
 /// Section names (`format::SECTIONS`) or custom keys. Header, ask and now are always shown.
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct Layout {
-    /// Shown first, under the now card, in this order; the last to shrink.
+    /// Rows from `layout:` then `show:`, each one or more names side by side: shown first,
+    /// in this order, the last to shrink. `now` places the now card.
+    pub rows: Vec<Vec<String>>,
+    /// Every name in `rows`, in order.
     pub show: Vec<String>,
     pub hide: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
-pub struct Custom {
-    pub key: String,
+pub struct Panel {
+    /// The name `layout:` uses: `look`, or `<helper>/look` for a helper's panel.
+    pub id: String,
+    /// The helper that declared it; empty for the main agent.
+    pub owner: String,
+    /// text | kv | bars | chart | checklist | table | tail | image
+    pub kind: String,
     pub title: String,
-    pub lines: Vec<String>,
     pub age_s: f64,
+    /// The value, one item per line (text, kv, bars, checklist, table, tail).
+    pub lines: Vec<String>,
+    /// chart: named series of points, oldest first.
+    pub series: Vec<Series>,
+    /// image: the pictures, side by side.
+    pub images: Vec<Picture>,
+    /// Height the agent asked for (`rows=`), in lines.
+    pub rows: Option<usize>,
+    /// Something the pane can't show as asked.
+    pub problem: Option<String>,
 }
 
-/// The layout: the session's `show:`/`hide:` first, then the user's lasting prefs.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Series {
+    pub name: String,
+    pub points: Vec<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Picture {
+    pub label: String,
+    pub path: String,
+    /// Pixel size from the PNG header; 0 when the file is missing or not a PNG.
+    pub w: u32,
+    pub h: u32,
+    pub mtime: f64,
+}
+
+/// Width and height of a PNG, from its header.
+pub fn png_size(path: &str) -> Option<(u32, u32, f64)> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+    let mut head = [0u8; 24];
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    if head[..8] != *b"\x89PNG\r\n\x1a\n" || head[12..16] != *b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(head[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(head[20..24].try_into().ok()?);
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64());
+    (w > 0 && h > 0).then_some((w, h, mtime))
+}
+
+/// The layout: the session's `layout:`/`show:`/`hide:` first, then the user's lasting prefs.
+/// The session's `layout:` replaces the prefs' one.
 pub fn layout_of(m: &Agent, prefs: Option<&str>) -> Layout {
     let p = prefs.map(format::parse).unwrap_or_default();
     let pick = |f: Option<&Field>| f.and_then(Field::text).map(format::names).unwrap_or_default();
-    let mut show = format::names(m.text("show").unwrap_or(""));
-    for n in pick(p.set.get("show")) {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let layout_text = m.text("layout").or_else(|| p.set.get("layout").and_then(Field::text)).unwrap_or("");
+    for row in crate::panel::rows(layout_text) {
+        let row: Vec<String> = row.into_iter().filter(|n| !rows.iter().flatten().any(|x| x == n)).collect();
+        if !row.is_empty() {
+            rows.push(row);
+        }
+    }
+    let mut show: Vec<String> = rows.iter().flatten().cloned().collect();
+    for n in format::names(m.text("show").unwrap_or("")).into_iter().chain(pick(p.set.get("show"))) {
         if !show.contains(&n) {
-            show.push(n);
+            show.push(n.clone());
+            rows.push(vec![n]);
         }
     }
     let session_show = format::names(m.text("show").unwrap_or(""));
@@ -83,24 +141,99 @@ pub fn layout_of(m: &Agent, prefs: Option<&str>) -> Layout {
         }
     }
     show.retain(|n| !hide.contains(n));
-    Layout { show, hide }
+    for r in rows.iter_mut() {
+        r.retain(|n| !hide.contains(n));
+    }
+    rows.retain(|r| !r.is_empty());
+    Layout { rows, show, hide }
 }
 
-/// The agent's own keys: those `show:` names become panels, the rest stay notes.
-pub fn custom_of(m: &Agent, layout: &Layout, now: f64) -> (Vec<Custom>, Vec<String>) {
-    let mut custom = Vec::new();
+fn value_lines(f: &Field) -> Vec<String> {
+    match f {
+        Field::Text(t) => vec![t.clone()],
+        Field::List(items) => items.clone(),
+    }
+}
+
+/// One declared panel's view.
+fn panel_of(a: &Agent, owner: &str, id: &str, spec: &crate::panel::Spec, now: f64) -> Panel {
+    use crate::panel::Kind;
+    let key = format!("x.{id}");
+    let value = a.fields.get(&key).map(value_lines);
+    let age_s = a.set_at.get(&key).or_else(|| a.set_at.get(&format!("panel.{id}"))).map_or(0.0, |t| (now - t).max(0.0));
+    let title = spec.title.clone().unwrap_or_else(|| id.replace('_', " "));
+    let mut p = Panel {
+        id: if owner.is_empty() { id.to_string() } else { format!("{owner}/{id}") },
+        owner: owner.to_string(),
+        kind: spec.kind.name().into(),
+        title: if owner.is_empty() { title } else { format!("{owner} · {title}") },
+        age_s,
+        rows: spec.num("rows").or(spec.num("height")),
+        ..Default::default()
+    };
+    match spec.kind {
+        Kind::Chart => {
+            p.series = crate::panel::series(&value.unwrap_or_default()).into_iter().map(|(name, points)| Series { name, points }).collect();
+        }
+        Kind::Image => {
+            for (label, path) in crate::panel::pictures(spec, value.as_deref()) {
+                match png_size(&path) {
+                    Some((w, h, mtime)) => p.images.push(Picture { label, path, w, h, mtime }),
+                    None => {
+                        let why = if std::path::Path::new(&path).is_file() { "not a PNG" } else { "no file" };
+                        p.problem.get_or_insert_with(|| format!("{why}: {path}"));
+                        p.images.push(Picture { label, path, ..Default::default() });
+                    }
+                }
+            }
+        }
+        Kind::Tail => {
+            let path = value.as_ref().and_then(|v| v.first().cloned()).or_else(|| spec.args.first().cloned()).unwrap_or_default();
+            let path = crate::panel::expand_home(path.trim());
+            let n = spec.num("n").or(spec.num("lines")).unwrap_or(8).clamp(1, 200);
+            let t = crate::render::tail_file(std::path::Path::new(&path), n, now);
+            if t.age.is_none() {
+                p.problem = Some(format!("no file: {path}"));
+            }
+            p.lines = t.lines;
+            p.age_s = t.age.unwrap_or(age_s);
+        }
+        _ => {
+            p.lines = value.unwrap_or_default();
+            if let Some(u) = &spec.unknown_kind {
+                p.problem = Some(format!("unknown kind `{u}`"));
+            }
+        }
+    }
+    p
+}
+
+/// The panels to draw: the main agent's declared ones, its own keys the layout names
+/// (as text), then each helper's declared ones. The rest of the own keys are facts.
+pub fn panels_of(s: &Session, layout: &Layout, now: f64) -> (Vec<Panel>, Vec<String>) {
+    let m = s.main();
+    let mut panels = Vec::new();
+    let declared = crate::panel::declared(&m.fields, &m.set_at);
+    for (id, spec) in &declared {
+        panels.push(panel_of(m, "", id, spec, now));
+    }
     for n in &layout.show {
-        if let Some(f) = m.fields.get(&format!("x.{n}")) {
-            let lines = match f {
-                Field::Text(t) => vec![t.clone()],
-                Field::List(items) => items.clone(),
-            };
-            let age_s = m.set_at.get(&format!("x.{n}")).map_or(0.0, |t| (now - t).max(0.0));
-            custom.push(Custom { key: n.clone(), title: n.replace('_', " "), lines, age_s });
+        if !declared.iter().any(|(id, _)| id == n) && m.fields.contains_key(&format!("x.{n}")) {
+            let spec = crate::panel::parse_spec("text");
+            panels.push(panel_of(m, "", n, &spec, now));
+        }
+    }
+    for a in s.helpers() {
+        for (id, spec) in crate::panel::declared(&a.fields, &a.set_at) {
+            panels.push(panel_of(a, &a.short_name(), &id, &spec, now));
         }
     }
     let mut facts = m.list("facts").to_vec();
-    let mut own: Vec<(&String, &Field)> = m.fields.iter().filter(|(k, _)| k.starts_with("x.") && !layout.show.iter().any(|n| **k == format!("x.{n}"))).collect();
+    let mut own: Vec<(&String, &Field)> = m
+        .fields
+        .iter()
+        .filter(|(k, _)| k.strip_prefix("x.").is_some_and(|id| !panels.iter().any(|p| p.owner.is_empty() && p.id == id)))
+        .collect();
     own.sort_by(|a, b| m.set_at.get(a.0).unwrap_or(&0.0).total_cmp(m.set_at.get(b.0).unwrap_or(&0.0)));
     for (k, f) in own {
         let v = match f {
@@ -109,7 +242,28 @@ pub fn custom_of(m: &Agent, layout: &Layout, now: f64) -> (Vec<Custom>, Vec<Stri
         };
         facts.push(format!("{}: {v}", k[2..].replace('_', " ")));
     }
-    (custom, facts)
+    (panels, facts)
+}
+
+/// A panel as plain text lines, for views that can't draw it (classic, `show`).
+pub fn panel_text(p: &Panel) -> Vec<String> {
+    let mut out = match p.kind.as_str() {
+        "chart" => p
+            .series
+            .iter()
+            .map(|s| {
+                let last = s.points.last().copied().unwrap_or(0.0);
+                let name = if s.name.is_empty() { String::new() } else { format!("{} ", s.name) };
+                format!("{name}{} {}", crate::render::sparkline(&s.points.iter().rev().take(24).rev().copied().collect::<Vec<_>>()), fmt_num(last))
+            })
+            .collect(),
+        "image" => p.images.iter().map(|i| format!("▣ {}{}", if i.label.is_empty() { String::new() } else { format!("{}: ", i.label) }, i.path)).collect(),
+        _ => p.lines.clone(),
+    };
+    if let Some(pr) = &p.problem {
+        out.push(format!("⚠ {pr}"));
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -472,7 +626,7 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
 
     let calls = m.list("calls").to_vec();
     let layout = layout_of(m, v.prefs.as_deref());
-    let (custom, facts) = custom_of(m, &layout, now);
+    let (panels, facts) = panels_of(s, &layout, now);
     let plots = m
         .list("plots")
         .iter()
@@ -544,7 +698,7 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         calls,
         facts,
         layout,
-        custom,
+        panels,
         plots,
         activity,
         history: hist(s, true),
@@ -599,8 +753,8 @@ mod tests {
         let vm = build(&s, &ViewState { now: 10.0, prefs: Some(prefs), ..Default::default() });
         assert_eq!(vm.layout.show, vec!["tests", "plan", "agents"]);
         assert_eq!(vm.layout.hide, vec!["activity", "history", "notes"]);
-        assert_eq!(vm.custom.len(), 1);
-        assert_eq!((vm.custom[0].key.as_str(), vm.custom[0].lines.clone()), ("tests", vec!["41/43 passing".to_string()]));
+        assert_eq!(vm.panels.len(), 1);
+        assert_eq!((vm.panels[0].id.as_str(), vm.panels[0].lines.clone()), ("tests", vec!["41/43 passing".to_string()]));
         // an unshown custom key is still a fact
         assert_eq!(vm.facts, vec!["branch: fix/x".to_string()]);
         // the session can bring back what the prefs hide
@@ -608,6 +762,42 @@ mod tests {
         let vm = build(&s2, &ViewState { now: 10.0, prefs: Some("hide: notes, activity".into()), ..Default::default() });
         assert_eq!(vm.layout.hide, vec!["activity"]);
         assert_eq!(vm.layout.show, vec!["notes"]);
+    }
+
+    #[test]
+    fn declared_panels_of_every_agent_with_layout_rows() {
+        let d = tempfile::tempdir().unwrap();
+        let png = d.path().join("look.png");
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        bytes.extend(390u32.to_be_bytes());
+        bytes.extend(844u32.to_be_bytes());
+        std::fs::write(&png, bytes).unwrap();
+        let log = d.path().join("train.log");
+        std::fs::write(&log, "a\nb\nc\n").unwrap();
+        let s = Session::from_events(
+            "s",
+            &[
+                st(1.0, MAIN, &format!("panel look: image {} \"the look\"\npanel loss: chart\nloss: train=1 val=2\npanel log: tail {} n=2\npanel gone: image /nope.png\nlayout: now | look; loss\nbranch: x", png.display(), log.display())),
+                st(1.5, MAIN, "loss: train=0.5"),
+                ev(2.0, "h1", "agent_start", json!({"label": "lane"})),
+                st(3.0, "h1", "panel dl: bars\ndl:\n- a 40%\n- b 3/10"),
+            ],
+        );
+        let vm = build(&s, &ViewState { now: 10.0, ..Default::default() });
+        assert_eq!(vm.layout.rows, vec![vec!["now".to_string(), "look".into()], vec!["loss".into()]]);
+        let ids: Vec<&str> = vm.panels.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["look", "loss", "log", "gone", "lane/dl"]);
+        let look = &vm.panels[0];
+        assert_eq!((look.title.as_str(), look.images[0].w, look.images[0].h), ("the look", 390, 844));
+        assert_eq!(vm.panels[1].series, vec![Series { name: "train".into(), points: vec![1.0, 0.5] }, Series { name: "val".into(), points: vec![2.0] }]);
+        assert_eq!(vm.panels[2].lines, vec!["b", "c"]);
+        assert!(vm.panels[3].problem.as_deref().unwrap().starts_with("no file"));
+        assert_eq!((vm.panels[4].title.as_str(), vm.panels[4].lines.len()), ("lane · dl", 2));
+        assert_eq!(vm.facts, vec!["branch: x".to_string()]);
+        // prefs give a layout when the session has none; the session's wins
+        let s2 = Session::from_events("s", &[st(1.0, MAIN, "doing: x")]);
+        let vm = build(&s2, &ViewState { now: 10.0, prefs: Some("layout: plan | agents".into()), ..Default::default() });
+        assert_eq!(vm.layout.rows, vec![vec!["plan".to_string(), "agents".into()]]);
     }
 
     #[test]

@@ -327,6 +327,34 @@ fn rule(title: &str, extra: &str, width: usize, t: &Theme) -> Line<'static> {
 
 const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
+/// A short label for a chart value: 3 significant digits, k/M for big ones.
+pub fn sparkline_label(x: f64) -> String {
+    let a = x.abs();
+    let s = if a >= 1e6 {
+        format!("{:.3}M", x / 1e6)
+    } else if a >= 1e4 {
+        format!("{:.3}k", x / 1e3)
+    } else if a >= 100.0 || x.fract() == 0.0 {
+        format!("{x:.0}")
+    } else if a >= 10.0 {
+        format!("{x:.1}")
+    } else if a >= 1.0 {
+        format!("{x:.2}")
+    } else if a >= 0.001 {
+        format!("{x:.3}")
+    } else {
+        format!("{x:.1e}")
+    };
+    // 1.230k → 1.23k, 0.500 → 0.5
+    if s.contains('.') && !s.contains('e') {
+        let (num, suf) = s.split_at(s.trim_end_matches(['k', 'M']).len());
+        let num = num.trim_end_matches('0').trim_end_matches('.');
+        format!("{num}{suf}")
+    } else {
+        s
+    }
+}
+
 pub fn sparkline(values: &[f64]) -> String {
     let max = values.iter().cloned().fold(0.0_f64, f64::max);
     values
@@ -911,7 +939,7 @@ pub fn view_lines(s: &Session, v: &ViewState, width: usize, height: usize, t: &T
     sections.push(situation(s, v, width, t));
     sections.extend(phase_line(m, width, t));
     let layout = crate::viewmodel::layout_of(m, v.prefs.as_deref());
-    let (custom, facts) = crate::viewmodel::custom_of(m, &layout, v.now);
+    let (panels, facts) = crate::viewmodel::panels_of(s, &layout, v.now);
     let mut named: Vec<(String, Option<Section>)> = vec![
         ("progress".into(), progress_section(m, v.now, v.count, width, t)),
         ("watch".into(), watch_section(v, s.idle(), width, t)),
@@ -921,10 +949,12 @@ pub fn view_lines(s: &Session, v: &ViewState, width: usize, height: usize, t: &T
         ("notes".into(), extras(m, &facts, width, t)),
         ("activity".into(), activity(s, v.now, width, t)),
     ];
-    for c in &custom {
+    for c in &panels {
         let mut lines = vec![rule(&c.title.to_uppercase(), &format!("{} ago", ago(c.age_s)), width, t)];
-        for l in &c.lines {
-            if c.lines.len() == 1 {
+        let text = crate::viewmodel::panel_text(c);
+        let list = text.len() > 1 && matches!(c.kind.as_str(), "checklist" | "text");
+        for l in &text {
+            if !list {
                 lines.extend(labelled(Span::raw(""), l, t.fg(), width, 3));
                 continue;
             }
@@ -940,18 +970,23 @@ pub fn view_lines(s: &Session, v: &ViewState, width: usize, height: usize, t: &T
             lines.extend(labelled(g, &item.text, t.fg(), width, 3));
         }
         let min = lines.len().min(5);
-        named.push((c.key.clone(), Some(Section { lines, min, keep: 150, fill: false })));
+        named.push((c.id.clone(), Some(Section { lines, min, keep: 150, fill: false })));
     }
-    for n in &layout.show {
+    // what the layout names first (rows stacked: this look has no columns), then the
+    // other declared panels, then the default sections
+    let mut order: Vec<String> = layout.show.clone();
+    order.extend(panels.iter().map(|p| p.id.clone()).filter(|id| !layout.show.contains(id)));
+    for n in &order {
         if let Some(i) = named.iter().position(|(k, _)| k == n)
             && let Some(mut sec) = named.remove(i).1
+            && !layout.hide.contains(n)
         {
-            sec.keep = 230;
+            sec.keep = if layout.show.contains(n) { 230 } else { 200 };
             sections.push(sec);
         }
     }
     for (n, sec) in named {
-        if !layout.hide.contains(&n) && !custom.iter().any(|c| c.key == n) {
+        if !layout.hide.contains(&n) {
             sections.extend(sec);
         }
     }

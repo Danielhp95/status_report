@@ -3,6 +3,7 @@
 //! progress bar, accent-ruled section titles, generous padding.
 
 use crate::render::{Theme, ago, clean, fit, line_width, sparkline, w, wrap};
+use crate::kitty::Gfx;
 use crate::viewmodel::{Cmd, ViewModel};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -484,66 +485,406 @@ fn history(vm: &ViewModel, scroll: usize, width: usize, t: &Theme) -> Block {
     Block { lines, min: 3, keep: 90, fill: true }
 }
 
-/// A panel for one of the agent's own keys that the user asked to see.
-fn custom(c: &crate::viewmodel::Custom, width: usize, t: &Theme) -> Block {
-    let iw = width.saturating_sub(2);
-    let mut body = Vec::new();
-    let many = c.lines.len() > 1;
-    for l in &c.lines {
-        let item = crate::format::plan_item(l);
-        let (g, gs) = if !many {
-            ("", st(t.fg))
-        } else {
-            match item.mark {
-                crate::format::Mark::Done => ("✓ ", st(t.sage)),
-                crate::format::Mark::Failed => ("✗ ", st(t.error)),
-                crate::format::Mark::Doing => ("▶ ", st(t.accent)),
-                crate::format::Mark::Blocked => ("■ ", st(t.error)),
-                crate::format::Mark::Waiting => ("? ", st(t.gold)),
-                crate::format::Mark::Todo if l.trim_start().starts_with('[') => ("○ ", st(t.dim)),
-                _ => ("· ", st(t.dim)),
-            }
-        };
-        let text = if many { item.text.clone() } else { l.clone() };
-        body.extend(wrapped(Span::styled(g, gs), &text, st(t.fg), iw, 3));
-    }
-    let lines = section(&c.title.to_uppercase(), &format!("{} ago", ago(c.age_s)), body, width, t);
-    let n = lines.len().min(6);
-    Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 150, fill: false }
+/// Where a picture goes: kitty is told to read `path` into image `id`, `cols`×`rows` cells.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placement {
+    pub id: u32,
+    pub path: String,
+    pub cols: usize,
+    pub rows: usize,
 }
 
-/// The whole pane, exactly `height` lines.
-pub fn view_lines(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height: usize, t: &Theme) -> Vec<Line<'static>> {
-    let mut blocks = vec![header(vm, frame, width, t)];
-    blocks.extend(ask(vm, width, t));
-    blocks.push(now_card(vm, width, t));
-    blocks.push(Block { lines: vec![Line::default()], min: 0, keep: 60, fill: false });
-    // sections by name, in the default order; the user's `show:` moves some first
-    let mut named: Vec<(String, Option<Block>)> = vec![
-        ("progress".into(), progress(vm, width, t)),
-        ("watch".into(), watch(vm, width, t)),
-        ("plan".into(), plan(vm, width, t)),
-        ("investigation".into(), investigation(vm, width, t)),
-        ("agents".into(), agents(vm, width, t)),
-        ("notes".into(), extras(vm, width, t)),
-        ("activity".into(), activity(vm, width, t)),
-    ];
-    for c in &vm.custom {
-        named.push((c.key.clone(), Some(custom(c, width, t))));
+struct Cx<'a> {
+    t: &'a Theme,
+    gfx: Gfx,
+    height: usize,
+}
+
+fn palette(t: &Theme) -> [Color; 5] {
+    [t.accent, t.gold, t.sage, t.error, t.fg]
+}
+
+fn mark_glyph(l: &str, t: &Theme) -> (&'static str, Style, String) {
+    let item = crate::format::plan_item(l);
+    let (g, gs) = match item.mark {
+        crate::format::Mark::Done => ("✓ ", st(t.sage)),
+        crate::format::Mark::Failed => ("✗ ", st(t.error)),
+        crate::format::Mark::Doing => ("▶ ", st(t.accent)),
+        crate::format::Mark::Blocked => ("■ ", st(t.error)),
+        crate::format::Mark::Waiting => ("? ", st(t.gold)),
+        crate::format::Mark::Todo if l.trim_start().starts_with('[') => ("○ ", st(t.dim)),
+        _ => ("· ", st(t.dim)),
+    };
+    (g, gs, item.text)
+}
+
+/// Pad every line to `width` cells (for side-by-side columns).
+fn pad_to(l: Line<'static>, width: usize) -> Line<'static> {
+    let l = fit(l, width);
+    let pad = width.saturating_sub(line_width(&l));
+    let mut spans = l.spans;
+    if pad > 0 {
+        spans.push(Span::raw(" ".repeat(pad)));
     }
-    let hidden = |n: &str| vm.layout.hide.iter().any(|h| h == n);
-    for n in &vm.layout.show {
-        if let Some(i) = named.iter().position(|(k, _)| k == n)
-            && let Some(mut b) = named.remove(i).1
-        {
-            b.keep = 230;
-            blocks.push(b);
+    Line::from(spans)
+}
+
+/// Columns of lines side by side, `gap` cells apart.
+fn join(cols: Vec<(Vec<Line<'static>>, usize)>, gap: usize) -> Vec<Line<'static>> {
+    let h = cols.iter().map(|(l, _)| l.len()).max().unwrap_or(0);
+    (0..h)
+        .map(|i| {
+            let mut spans = Vec::new();
+            for (k, (lines, w)) in cols.iter().enumerate() {
+                if k > 0 {
+                    spans.push(Span::raw(" ".repeat(gap)));
+                }
+                spans.extend(pad_to(lines.get(i).cloned().unwrap_or_default(), *w).spans);
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// Braille line chart: each cell is 2×4 dots; one colour per series.
+fn chart_lines(p: &crate::viewmodel::Panel, iw: usize, rows: usize, t: &Theme) -> Vec<Line<'static>> {
+    let series: Vec<(&str, Vec<f64>)> = p.series.iter().map(|s| (s.name.as_str(), s.points.clone())).filter(|(_, v)| !v.is_empty()).collect();
+    if series.is_empty() {
+        return vec![Line::from(Span::styled("no points yet", st(t.dim)))];
+    }
+    let labels = |x: f64| crate::render::sparkline_label(x);
+    let gutter = series.iter().flat_map(|(_, v)| v.iter()).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
+    let (mut lo, mut hi) = gutter;
+    let gw = labels(hi).chars().count().max(labels(lo).chars().count()) + 1;
+    let cw = iw.saturating_sub(gw).max(4);
+    let (dx, dy) = (cw * 2, rows * 4);
+    // only what fits: the newest points
+    let vis: Vec<(&str, Vec<f64>)> = series.iter().map(|(n, v)| (*n, v[v.len().saturating_sub(dx)..].to_vec())).collect();
+    lo = vis.iter().flat_map(|(_, v)| v.iter()).fold(f64::INFINITY, |a, x| a.min(*x));
+    hi = vis.iter().flat_map(|(_, v)| v.iter()).fold(f64::NEG_INFINITY, |a, x| a.max(*x));
+    if hi - lo < 1e-12 {
+        let pad = if hi.abs() > 1e-9 { hi.abs() * 0.1 } else { 1.0 };
+        lo -= pad;
+        hi += pad;
+    }
+    let mut cells = vec![vec![(0u8, 0usize); cw]; rows];
+    const BIT: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+    let mut dot = |x: usize, y: usize, si: usize| {
+        let (cx, cy) = (x / 2, y / 4);
+        if cy < rows && cx < cw {
+            cells[cy][cx].0 |= BIT[y % 4][x % 2];
+            cells[cy][cx].1 = si;
+        }
+    };
+    for (si, (_, v)) in vis.iter().enumerate() {
+        let n = v.len();
+        let pos = |i: usize| -> (usize, usize) {
+            let x = if n <= 1 { dx - 1 } else { i * (dx - 1) / (n - 1) };
+            let y = (((hi - v[i]) / (hi - lo)) * (dy - 1) as f64).round().clamp(0.0, (dy - 1) as f64) as usize;
+            (x, y)
+        };
+        let mut prev: Option<(usize, usize)> = None;
+        for i in 0..n {
+            let (x, y) = pos(i);
+            if let Some((px, py)) = prev {
+                for xx in px..=x {
+                    let f = if x == px { 1.0 } else { (xx - px) as f64 / (x - px) as f64 };
+                    let yy = (py as f64 + (y as f64 - py as f64) * f).round() as usize;
+                    let ylo = if xx == x { yy.min(y) } else { yy };
+                    let yhi = if xx == x { yy.max(y) } else { yy };
+                    for y2 in ylo..=yhi {
+                        dot(xx, y2, si);
+                    }
+                }
+                // vertical join where the line jumps within one column
+                for y2 in py.min(y)..=py.max(y) {
+                    if x == px {
+                        dot(x, y2, si);
+                    }
+                }
+            } else {
+                dot(x, y, si);
+            }
+            prev = Some((x, y));
         }
     }
-    for (n, b) in named {
-        let is_custom = vm.custom.iter().any(|c| c.key == n);
-        if !hidden(&n) && !is_custom {
-            blocks.extend(b);
+    let pal = palette(t);
+    let mut out = Vec::new();
+    for (r, row) in cells.iter().enumerate() {
+        let label = if r == 0 { labels(hi) } else if r + 1 == rows { labels(lo) } else { String::new() };
+        let mut spans = vec![Span::styled(format!("{label:>w$} ", w = gw - 1), st(t.dim))];
+        for (bits, si) in row {
+            let c = char::from_u32(0x2800 + *bits as u32).unwrap_or(' ');
+            spans.push(Span::styled(if *bits == 0 { " ".to_string() } else { c.to_string() }, st(pal[*si % pal.len()])));
+        }
+        out.push(Line::from(spans));
+    }
+    let mut legend = vec![Span::raw(" ".repeat(gw))];
+    for (si, (name, v)) in series.iter().enumerate() {
+        let last = v.last().copied().unwrap_or(0.0);
+        let first = v.first().copied().unwrap_or(0.0);
+        let trend = if last < first { "↓" } else if last > first { "↑" } else { "→" };
+        if si > 0 {
+            legend.push(Span::raw("  "));
+        }
+        legend.push(Span::styled("━ ", st(pal[si % pal.len()])));
+        if !name.is_empty() {
+            legend.push(Span::styled(format!("{name} "), st(t.dim)));
+        }
+        legend.push(Span::styled(labels(last), st(t.fg).add_modifier(Modifier::BOLD)));
+        legend.push(Span::styled(format!(" {trend}"), st(t.dim)));
+    }
+    let n = series.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
+    legend.push(Span::styled(format!("  · {n} pts"), st(mix(t.dim, t.bg, 0.3))));
+    out.push(Line::from(legend));
+    out
+}
+
+/// `name 40%`, `name 3/10`, `name 0.4` → (name, fraction, shown value).
+fn bar_item(l: &str) -> (String, Option<f64>, String) {
+    let l = l.trim();
+    let (name, last) = match l.rsplit_once(char::is_whitespace) {
+        Some((n, v)) => (n.trim().trim_end_matches(':').to_string(), v.to_string()),
+        None => (String::new(), l.to_string()),
+    };
+    let frac = if let Some(p) = last.strip_suffix('%') {
+        p.parse::<f64>().ok().map(|x| x / 100.0)
+    } else if let Some((a, b)) = last.split_once('/') {
+        match (a.parse::<f64>(), b.parse::<f64>()) {
+            (Ok(a), Ok(b)) if b > 0.0 => Some(a / b),
+            _ => None,
+        }
+    } else {
+        last.parse::<f64>().ok().filter(|x| (0.0..=1.0).contains(x))
+    };
+    match frac {
+        Some(f) => (name, Some(f.clamp(0.0, 1.0)), last),
+        None => (l.to_string(), None, String::new()),
+    }
+}
+
+fn bars_lines(p: &crate::viewmodel::Panel, iw: usize, t: &Theme) -> Vec<Line<'static>> {
+    let items: Vec<(String, Option<f64>, String)> = split_items(&p.lines).iter().map(|l| bar_item(l)).collect();
+    let nw = items.iter().map(|(n, _, _)| w(n)).max().unwrap_or(0).min(iw / 3);
+    let vw = items.iter().map(|(_, _, v)| w(v)).max().unwrap_or(0);
+    let bw = iw.saturating_sub(nw + vw + 2).max(4);
+    items
+        .into_iter()
+        .map(|(name, frac, val)| {
+            let Some(f) = frac else { return Line::from(Span::styled(name, st(t.fg))) };
+            let filled = ((bw as f64) * f).round() as usize;
+            let mut spans = vec![Span::styled(format!("{:<nw$} ", fit(Line::from(name), nw).spans.iter().map(|s| s.content.to_string()).collect::<String>()), st(t.fg))];
+            let done = f >= 1.0;
+            for k in 0..bw {
+                if k < filled {
+                    let c = if done { t.sage } else { mix(t.accent, t.gold, k as f64 / bw.max(1) as f64) };
+                    spans.push(Span::styled("━", st(c)));
+                } else {
+                    spans.push(Span::styled("─", st(mix(t.dim, t.bg, 0.5))));
+                }
+            }
+            spans.push(Span::styled(format!(" {val:>vw$}"), st(if done { t.sage } else { t.dim })));
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// One text value may hold several items: `a 40%, b 3/10` or `k=v; k2=v2`.
+fn split_items(lines: &[String]) -> Vec<String> {
+    if lines.len() == 1 {
+        lines[0].split([',', ';']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
+    } else {
+        lines.to_vec()
+    }
+}
+
+fn kv_lines(p: &crate::viewmodel::Panel, iw: usize, t: &Theme) -> Vec<Line<'static>> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for it in split_items(&p.lines) {
+        let (k, v) = it.split_once(": ").or_else(|| it.split_once('=')).or_else(|| it.split_once(':')).unwrap_or(("", it.as_str()));
+        pairs.push((k.trim().to_string(), v.trim().to_string()));
+    }
+    let kw = pairs.iter().map(|(k, _)| w(k)).max().unwrap_or(0).min(iw / 2);
+    let mut out = Vec::new();
+    for (k, v) in pairs {
+        let key = fit(Line::from(k), kw).spans.iter().map(|s| s.content.to_string()).collect::<String>();
+        out.extend(wrapped(Span::styled(format!("{key:<kw$}  "), st(t.dim)), &v, st(t.fg).add_modifier(Modifier::BOLD), iw, 2));
+    }
+    out
+}
+
+fn table_lines(p: &crate::viewmodel::Panel, iw: usize, t: &Theme) -> Vec<Line<'static>> {
+    let rows: Vec<Vec<String>> = p
+        .lines
+        .iter()
+        .map(|l| l.trim().trim_matches('|').split('|').map(|c| c.trim().to_string()).collect::<Vec<_>>())
+        .filter(|r| !r.iter().all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' '))))
+        .collect();
+    let ncol = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if ncol == 0 {
+        return Vec::new();
+    }
+    let mut widths: Vec<usize> = (0..ncol).map(|c| rows.iter().map(|r| r.get(c).map_or(0, |s| w(s))).max().unwrap_or(0).max(1)).collect();
+    let room = iw.saturating_sub(2 * (ncol - 1));
+    while widths.iter().sum::<usize>() > room {
+        let (i, m) = widths.iter().enumerate().max_by_key(|(_, x)| **x).map(|(i, x)| (i, *x)).unwrap();
+        if m <= 3 {
+            break;
+        }
+        widths[i] -= 1;
+    }
+    let mut out = Vec::new();
+    for (ri, r) in rows.iter().enumerate() {
+        let style = if ri == 0 { st(t.accent).add_modifier(Modifier::BOLD) } else { st(t.fg) };
+        let cols = (0..ncol).map(|c| (vec![Line::from(Span::styled(r.get(c).cloned().unwrap_or_default(), style))], widths[c])).collect();
+        out.extend(join(cols, 2));
+        if ri == 0 && rows.len() > 1 {
+            out.push(Line::from(Span::styled("─".repeat(widths.iter().sum::<usize>() + 2 * (ncol - 1)).chars().take(iw).collect::<String>(), st(mix(t.dim, t.bg, 0.4)))));
+        }
+    }
+    out
+}
+
+/// Pictures side by side when there's room (each at least 14 cells), else stacked.
+fn image_lines(p: &crate::viewmodel::Panel, iw: usize, cx: &Cx, out: &mut Vec<Placement>) -> Vec<Line<'static>> {
+    let t = cx.t;
+    let n = p.images.len().max(1);
+    let gap = 2;
+    let side = n > 1 && (iw.saturating_sub(gap * (n - 1))) / n >= 14;
+    let cw = if side { (iw - gap * (n - 1)) / n } else { iw };
+    let max_rows = p.rows.unwrap_or(cx.height * 45 / 100).clamp(3, 120);
+    let labelled = n > 1 || p.images.iter().any(|i| !i.label.is_empty());
+    let one = |pic: &crate::viewmodel::Picture, out: &mut Vec<Placement>| -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        if labelled {
+            let label = if pic.label.is_empty() { std::path::Path::new(&pic.path).file_name().map_or(String::new(), |f| f.to_string_lossy().to_string()) } else { pic.label.clone() };
+            lines.push(Line::from(vec![Span::styled(clean(&label), st(t.fg).add_modifier(Modifier::BOLD))]));
+        }
+        let (cols, rows) = crate::kitty::fit_cells(pic.w, pic.h, cw, max_rows.saturating_sub(lines.len()), cx.gfx.cell_hw);
+        if cx.gfx.kitty && cols > 0 {
+            let id = crate::kitty::image_id(&pic.path, pic.mtime, cols, rows);
+            for r in 0..rows {
+                lines.push(Line::from(Span::styled(crate::kitty::placeholder_row(r, cols), st(crate::kitty::id_color(id)))));
+            }
+            out.push(Placement { id, path: pic.path.clone(), cols, rows });
+        } else {
+            let name = std::path::Path::new(&pic.path).file_name().map_or(pic.path.clone(), |f| f.to_string_lossy().to_string());
+            let size = if pic.w > 0 { format!("  {}×{}", pic.w, pic.h) } else { String::new() };
+            lines.push(Line::from(vec![Span::styled("▣ ", st(t.accent)), Span::styled(clean(&name), st(t.fg)), Span::styled(size, st(t.dim))]));
+            lines.push(Line::from(Span::styled(clean(&pic.path), st(mix(t.dim, t.bg, 0.3)))));
+        }
+        lines
+    };
+    if side {
+        let cols = p.images.iter().map(|pic| (one(pic, out), cw)).collect();
+        join(cols, gap)
+    } else {
+        p.images.iter().flat_map(|pic| one(pic, out)).collect()
+    }
+}
+
+/// A panel an agent declared, drawn by its kind.
+fn panel(p: &crate::viewmodel::Panel, width: usize, cx: &Cx, out: &mut Vec<Placement>) -> Block {
+    let t = cx.t;
+    let iw = width.saturating_sub(2);
+    let mut body: Vec<Line<'static>> = match p.kind.as_str() {
+        "chart" => chart_lines(p, iw, p.rows.unwrap_or(6).clamp(2, 40), t),
+        "bars" => bars_lines(p, iw, t),
+        "kv" => kv_lines(p, iw, t),
+        "table" => table_lines(p, iw, t),
+        "image" => image_lines(p, iw, cx, out),
+        "tail" => p.lines.iter().map(|l| Line::from(Span::styled(clean(l), st(t.dim)))).collect(),
+        _ => {
+            let many = p.lines.len() > 1;
+            let mut b = Vec::new();
+            for l in &p.lines {
+                let (g, gs, text) = if many { mark_glyph(l, t) } else { ("", st(t.fg), l.clone()) };
+                b.extend(wrapped(Span::styled(g, gs), &text, st(t.fg), iw, 3));
+            }
+            b
+        }
+    };
+    if let Some(pr) = &p.problem {
+        body.push(Line::from(Span::styled(format!("⚠ {}", clean(pr)), st(t.gold))));
+    }
+    let lines = section(&p.title.to_uppercase(), &format!("{} ago", ago(p.age_s)), body, width, t);
+    // a picture is never cut; other panels keep their first lines
+    let n = if p.kind == "image" { lines.len() } else { lines.len().min(6) };
+    Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 220, fill: false }
+}
+
+/// The whole pane, exactly `height` lines, without pictures (text in their place).
+pub fn view_lines(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height: usize, t: &Theme) -> Vec<Line<'static>> {
+    render(vm, scroll, frame, width, height, t, Gfx::default()).0
+}
+
+/// The whole pane, and the pictures kitty must place in it.
+pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height: usize, t: &Theme, gfx: Gfx) -> (Vec<Line<'static>>, Vec<Placement>) {
+    let cx = Cx { t, gfx, height };
+    let mut placements: Vec<Placement> = Vec::new();
+    let hidden = |n: &str| vm.layout.hide.iter().any(|h| h == n);
+    // any named block, at any width
+    let block_for = |name: &str, width: usize, out: &mut Vec<Placement>| -> Option<Block> {
+        match name {
+            "now" => Some(now_card(vm, width, t)),
+            "progress" => progress(vm, width, t),
+            "watch" => watch(vm, width, t),
+            "plan" => plan(vm, width, t),
+            "investigation" => investigation(vm, width, t),
+            "agents" => agents(vm, width, t),
+            "notes" => extras(vm, width, t),
+            "activity" => activity(vm, width, t),
+            id => vm.panels.iter().find(|p| p.id == id).map(|p| panel(p, width, &cx, out)),
+        }
+    };
+    let mut blocks = vec![header(vm, frame, width, t)];
+    blocks.extend(ask(vm, width, t));
+    let now_placed = vm.layout.rows.iter().flatten().any(|n| n == "now");
+    if !now_placed {
+        blocks.push(now_card(vm, width, t));
+        blocks.push(Block { lines: vec![Line::default()], min: 0, keep: 60, fill: false });
+    }
+    for row in &vm.layout.rows {
+        let names: Vec<&String> = row.iter().filter(|n| n.as_str() != "history").collect();
+        if names.len() == 1 {
+            if let Some(mut b) = block_for(names[0], width, &mut placements) {
+                b.keep = b.keep.max(230);
+                blocks.push(b);
+            }
+        } else if names.len() > 1 {
+            let gap = 1;
+            let n = names.len();
+            let cw = width.saturating_sub(gap * (n - 1)) / n;
+            let mut cols = Vec::new();
+            let mut keep = 230;
+            for (k, name) in names.iter().enumerate() {
+                // the last column takes the rounding remainder
+                let wk = if k + 1 == n { width - (cw + gap) * (n - 1) } else { cw };
+                if let Some(mut b) = block_for(name, wk, &mut placements) {
+                    keep = keep.max(b.keep);
+                    while b.lines.last().is_some_and(|l| line_width(l) == 0) {
+                        b.lines.pop();
+                    }
+                    cols.push((b.lines, wk));
+                }
+            }
+            let mut lines = join(cols, gap);
+            let min = lines.len();
+            lines.push(Line::default());
+            blocks.push(Block { lines, min, keep, fill: false });
+        }
+    }
+    let placed: Vec<&String> = vm.layout.rows.iter().flatten().collect();
+    for p in &vm.panels {
+        if !placed.contains(&&p.id) && !hidden(&p.id) {
+            blocks.push(panel(p, width, &cx, &mut placements));
+        }
+    }
+    for name in ["progress", "watch", "plan", "investigation", "agents", "notes", "activity"] {
+        if !placed.iter().any(|n| *n == name) && !hidden(name)
+            && let Some(b) = block_for(name, width, &mut placements)
+        {
+            blocks.push(b);
         }
     }
     if !hidden("history") {
@@ -604,7 +945,50 @@ pub fn view_lines(vm: &ViewModel, scroll: usize, frame: usize, width: usize, hei
     while out.len() < height {
         out.push(Line::default());
     }
-    out.into_iter().map(|l| fit(l, width)).collect()
+    let out: Vec<Line<'static>> = out.into_iter().map(|l| fit(l, width)).collect();
+    // only pictures still whole on screen after shrinking; a cut one would be torn,
+    // so its rows give way to a one-line stand-in
+    let id_of = |s: &Span| match s.style.fg {
+        Some(Color::Rgb(r, g, b)) if s.content.starts_with(crate::kitty::PLACEHOLDER) => Some((r as u32) << 16 | (g as u32) << 8 | b as u32),
+        _ => None,
+    };
+    let mut rows_seen: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for l in &out {
+        for id in l.spans.iter().filter_map(id_of).collect::<std::collections::HashSet<_>>() {
+            *rows_seen.entry(id).or_default() += 1;
+        }
+    }
+    placements.dedup_by_key(|p| p.id);
+    let torn: Vec<u32> = placements.iter().filter(|p| rows_seen.get(&p.id).copied().unwrap_or(0) != p.rows).map(|p| p.id).collect();
+    placements.retain(|p| rows_seen.contains_key(&p.id) && !torn.contains(&p.id));
+    let mut said: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let out = out
+        .into_iter()
+        .map(|l| {
+            if !l.spans.iter().filter_map(id_of).any(|id| torn.contains(&id)) {
+                return l;
+            }
+            let spans = l
+                .spans
+                .into_iter()
+                .map(|s| match id_of(&s).filter(|id| torn.contains(id)) {
+                    Some(id) => {
+                        let n = w(&s.content);
+                        if said.insert(id) {
+                            let msg: String = "▣ taller pane needed".chars().take(n).collect();
+                            let pad = n.saturating_sub(w(&msg));
+                            Span::styled(format!("{msg}{}", " ".repeat(pad)), st(t.dim))
+                        } else {
+                            Span::raw(" ".repeat(n))
+                        }
+                    }
+                    None => s,
+                })
+                .collect::<Vec<_>>();
+            Line::from(spans)
+        })
+        .collect();
+    (out, placements)
 }
 
 pub fn draw(buf: &mut Buffer, area: Rect, vm: &ViewModel, scroll: usize, frame: usize, t: &Theme) {
@@ -691,8 +1075,9 @@ mod tests {
     fn layout_reorders_hides_and_adds_panels() {
         let mut vm = busy();
         vm.layout.show = vec!["tests".into(), "agents".into()];
+        vm.layout.rows = vec![vec!["tests".into()], vec!["agents".into()]];
         vm.layout.hide = vec!["activity".into(), "plan".into()];
-        vm.custom = vec![crate::viewmodel::Custom { key: "tests".into(), title: "tests".into(), lines: vec!["41/43 passing".into()], age_s: 3.0 }];
+        vm.panels = vec![panel_vm("tests", "text", &["41/43 passing"])];
         let out = text(&view_lines(&vm, 0, 0, 84, 70, &Theme::default()));
         let pos = |p: &str| out.iter().position(|l| l.starts_with(p));
         assert!(pos("▌ TESTS").is_some() && out.iter().any(|l| l.contains("41/43 passing")), "{out:#?}");
@@ -701,6 +1086,87 @@ mod tests {
         // shown sections outlive the others in a short pane
         let out = text(&view_lines(&vm, 0, 0, 84, 26, &Theme::default()));
         assert!(out.iter().any(|l| l.contains("41/43 passing")), "{out:#?}");
+    }
+
+    fn panel_vm(id: &str, kind: &str, lines: &[&str]) -> crate::viewmodel::Panel {
+        crate::viewmodel::Panel { id: id.into(), kind: kind.into(), title: id.into(), age_s: 3.0, lines: lines.iter().map(|l| l.to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn panel_kinds_draw() {
+        let mut vm = busy();
+        let mut chart = panel_vm("loss", "chart", &[]);
+        chart.series = vec![
+            crate::viewmodel::Series { name: "train".into(), points: vec![2.0, 1.5, 1.1, 0.9, 0.7, 0.6, 0.55, 0.5] },
+            crate::viewmodel::Series { name: "val".into(), points: vec![2.1, 1.7, 1.4, 1.3, 1.25] },
+        ];
+        vm.panels = vec![
+            chart,
+            panel_vm("dl", "bars", &["model.bin 40%", "tokenizer.json 3/3"]),
+            panel_vm("m", "kv", &["step=1200, val_acc=0.913"]),
+            panel_vm("cmp", "table", &["run | loss | acc", "---|---|---", "a | 0.41 | 0.91", "b | 0.39 | 0.92"]),
+            panel_vm("tests", "checklist", &["[x] parse", "[!] flaky read"]),
+        ];
+        let out = text(&view_lines(&vm, 0, 0, 70, 90, &Theme::default()));
+        let all = out.join("\n");
+        assert!(out.iter().any(|l| l.starts_with("▌ LOSS")), "{all}");
+        assert!(out.iter().any(|l| l.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))), "braille chart: {all}");
+        assert!(all.contains("━ train 0.5 ↓") && all.contains("━ val 1.25 ↓"), "{all}");
+        assert!(all.contains("model.bin") && all.contains("40%") && all.contains("3/3"), "{all}");
+        assert!(out.iter().any(|l| l.contains("step") && l.contains("1200")), "{all}");
+        assert!(out.iter().any(|l| l.contains("run") && l.contains("loss") && l.contains("acc")), "{all}");
+        assert!(!all.contains("---|"), "markdown separator rows are dropped: {all}");
+        assert!(all.contains("✓ parse") && all.contains("■ flaky read"), "{all}");
+    }
+
+    #[test]
+    fn rows_put_blocks_side_by_side() {
+        let mut vm = busy();
+        vm.panels = vec![panel_vm("left", "text", &["LEFT-TEXT"]), panel_vm("right", "text", &["RIGHT-TEXT"])];
+        vm.layout.rows = vec![vec!["left".into(), "right".into()]];
+        vm.layout.show = vec!["left".into(), "right".into()];
+        let out = text(&view_lines(&vm, 0, 0, 80, 60, &Theme::default()));
+        let line = out.iter().find(|l| l.contains("LEFT-TEXT")).expect("left panel");
+        assert!(line.contains("RIGHT-TEXT"), "{out:#?}");
+        assert!(line.find("RIGHT-TEXT").unwrap() >= 40, "{line}");
+        // now card in a row with a picture panel
+        vm.layout.rows = vec![vec!["now".into(), "left".into()]];
+        let out = text(&view_lines(&vm, 0, 0, 80, 60, &Theme::default()));
+        assert!(out.iter().any(|l| l.starts_with('╭') && l.contains("LEFT")), "{out:#?}");
+    }
+
+    #[test]
+    fn pictures_become_placeholders_and_placements() {
+        let mut vm = busy();
+        let mut pic = panel_vm("look", "image", &[]);
+        pic.title = "the look".into();
+        pic.images = vec![crate::viewmodel::Picture { label: String::new(), path: "/x/target.png".into(), w: 390, h: 844, mtime: 5.0 }];
+        vm.panels = vec![pic.clone()];
+        let gfx = Gfx { kitty: true, tmux: true, cell_hw: 2.0 };
+        let (lines, places) = render(&vm, 0, 0, 60, 60, &Theme::default(), gfx);
+        assert_eq!(places.len(), 1);
+        let pl = &places[0];
+        assert_eq!(pl.path, "/x/target.png");
+        assert!(pl.rows <= 27 && pl.cols >= 5, "{pl:?}");
+        let ph: Vec<&Line> = lines.iter().filter(|l| l.spans.iter().any(|s| s.content.starts_with(crate::kitty::PLACEHOLDER))).collect();
+        assert_eq!(ph.len(), pl.rows);
+        // without kitty: a text stand-in, no placements
+        let (lines, places) = render(&vm, 0, 0, 60, 60, &Theme::default(), Gfx::default());
+        assert!(places.is_empty());
+        assert!(text(&lines).iter().any(|l| l.contains("▣ target.png") && l.contains("390×844")));
+        // options side by side
+        pic.images = ["a", "b", "c"].iter().map(|l| crate::viewmodel::Picture { label: l.to_string(), path: format!("/x/{l}.png"), w: 390, h: 844, mtime: 1.0 }).collect();
+        vm.panels = vec![pic];
+        let (lines, places) = render(&vm, 0, 0, 90, 60, &Theme::default(), gfx);
+        assert_eq!(places.len(), 3);
+        let labels = text(&lines).into_iter().find(|l| l.trim_start().starts_with('a') && l.contains(" b ") || l.contains("b  ")).unwrap_or_default();
+        assert!(labels.contains('a') && labels.contains('b') && labels.contains('c'), "{labels:?}");
+        // a short pane keeps the picture whole or drops it; never a torn placement
+        let (lines, places) = render(&vm, 0, 0, 90, 16, &Theme::default(), gfx);
+        for p in &places {
+            let n = lines.iter().filter(|l| l.spans.iter().any(|s| s.style.fg == Some(crate::kitty::id_color(p.id)))).count();
+            assert_eq!(n, p.rows, "{p:?}");
+        }
     }
 
     #[test]

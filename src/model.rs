@@ -335,7 +335,7 @@ impl Session {
                     if pts.iter().all(|(n, _)| n.is_empty()) {
                         items.extend(pts.iter().map(|(_, x)| x.to_string()));
                     } else {
-                        items.push(pts.iter().map(|(n, x)| if n.is_empty() { x.to_string() } else { format!("{n}={}", x.to_string()) }).collect::<Vec<_>>().join(" "));
+                        items.push(pts.iter().map(|(n, x)| if n.is_empty() { x.to_string() } else { format!("{n}={x}") }).collect::<Vec<_>>().join(" "));
                     }
                     let max = spec.num("max").unwrap_or(300).clamp(2, 5000);
                     if items.len() > max {
@@ -345,7 +345,12 @@ impl Session {
                 }
                 (_, v) => v,
             };
-            a.set_at.insert(k.clone(), ts);
+            // panels declared in one post keep the order they were written in
+            let at = match k.strip_prefix("panel.").and_then(|id| patch.panels.iter().position(|p| p == id)) {
+                Some(i) => ts + i as f64 * 1e-6,
+                None => ts,
+            };
+            a.set_at.insert(k.clone(), at);
             a.fields.insert(k, v);
         }
         // done:/start: tick plan items by prefix (case-insensitive)

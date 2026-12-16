@@ -62,6 +62,10 @@ pub fn put(store: &Store, env: Env, input: &str) -> (i32, String) {
         match std::fs::read_to_string(&file).ok().filter(|_| safe_name(&name)) {
             Some(text) => {
                 let base = format::parse(&text);
+                let mine = std::mem::take(&mut patch.panels);
+                let mut order: Vec<String> = base.panels.iter().filter(|p| !mine.contains(p)).cloned().collect();
+                order.extend(mine);
+                patch.panels = order;
                 for (k, v) in base.set {
                     if !patch.set.contains_key(&k) && !patch.clear.contains(&k) {
                         patch.set.insert(k, v);
