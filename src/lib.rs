@@ -11,3 +11,4 @@ pub mod model;
 pub mod render;
 pub mod show;
 pub mod store;
+pub mod viewmodel;

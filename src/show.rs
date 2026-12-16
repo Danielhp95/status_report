@@ -130,6 +130,28 @@ pub fn load(store: &Store, session: &str, now: f64) -> (Session, ViewState) {
     (s, ViewState { now, title, seen_at, previous, watch, count, ..Default::default() })
 }
 
+/// `agent-status snapshot [SESSION]`: the view model as one line of JSON.
+pub fn snapshot_cmd(store: &Store, args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    let Some(session) = args.iter().find(|a| !a.starts_with('-')).cloned().or_else(|| store.latest_session()) else {
+        let _ = writeln!(stderr, "agent-status: no sessions yet");
+        return 1;
+    };
+    if !safe_name(&session) || !store.dir(&session).is_some_and(|d| d.is_dir()) {
+        let _ = writeln!(stderr, "agent-status: no status for session {session:?}");
+        return 1;
+    }
+    let (s, mut v) = load(store, &session, now());
+    // `--seen-at T`: the viewer's own focus time
+    if let Some(i) = args.iter().position(|a| a == "--seen-at")
+        && let Some(t) = args.get(i + 1).and_then(|x| x.parse::<f64>().ok())
+    {
+        v.seen_at = Some(v.seen_at.map_or(t, |x| x.max(t)));
+    }
+    let vm = crate::viewmodel::build(&s, &v);
+    let _ = writeln!(stdout, "{}", serde_json::to_string(&vm).unwrap_or_default());
+    0
+}
+
 pub fn show_cmd(store: &Store, args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let mut session = None;
     let (mut width, mut height) = (80usize, 40usize);

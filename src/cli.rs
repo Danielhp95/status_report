@@ -15,7 +15,9 @@ pub const USAGE: &str = "usage: agent-status [command]
   STATUS
   open                          open the status pane beside this session (tmux)
   show [SESSION] [-w N] [-H N]  print the status once as text
+  snapshot [SESSION]            print what the pane shows as JSON (for other views)
   view [SESSION]                the live view (runs agent-status-view)
+  seen SESSION                  mark everything up to now as seen (for views)
   hook <Event>                  Claude Code hook handler (JSON on stdin)
   prune [--days N]              remove sessions untouched for N days (14)
 ";
@@ -98,7 +100,13 @@ pub fn open(store: &Store, env: Env) -> (i32, String) {
     {
         return (0, format!("status pane already open ({existing})"));
     }
-    let cmd = format!("{} {}", shell_quote(&sibling("agent-status-view")), shell_quote(&session));
+    // AGENT_STATUS_VIEW picks the view: "go" (agent-status-view-go), a program name or a path.
+    let view = match env("AGENT_STATUS_VIEW").filter(|v| !v.is_empty()).as_deref() {
+        None | Some("rust") => sibling("agent-status-view"),
+        Some("go") => sibling("agent-status-view-go"),
+        Some(other) => other.to_string(),
+    };
+    let cmd = format!("{} {}", shell_quote(&view), shell_quote(&session));
     let root = format!("AGENT_STATUS_DIR={}", store.root.display());
     let Some(out) = tmux(&["split-window", "-h", "-d", "-l", "42%", "-t", &here, "-e", &root, "-P", "-F", "#{pane_id}", &cmd]) else {
         return (1, "agent-status: tmux not found".into());
@@ -171,6 +179,14 @@ pub fn main_with(args: Vec<String>, env: Env, stdin: &mut dyn Read, stdout: &mut
             0
         }
         Some("show") => crate::show::show_cmd(&store, &rest, stdout, stderr),
+        Some("snapshot") => crate::show::snapshot_cmd(&store, &rest, stdout, stderr),
+        Some("seen") => {
+            // a view gained focus: the user has seen everything up to now
+            let Some(session) = rest.first().filter(|s| safe_name(s)) else { return 2 };
+            let mut m = Map::new();
+            m.insert("seen_at".into(), json!(now()));
+            i32::from(store.update_meta(session, m).is_err())
+        }
         Some("view") => {
             let err = exec_view(&rest);
             let _ = writeln!(stderr, "agent-status: could not start agent-status-view: {err}");
