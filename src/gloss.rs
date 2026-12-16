@@ -754,7 +754,7 @@ fn image_lines(p: &crate::viewmodel::Panel, iw: usize, cx: &Cx, out: &mut Vec<Pl
     let cw = if side { (iw - gap * (n - 1)) / n } else { iw };
     let max_rows = p.rows.unwrap_or(cx.height * 45 / 100).clamp(3, 120);
     let labelled = n > 1 || p.images.iter().any(|i| !i.label.is_empty());
-    let one = |pic: &crate::viewmodel::Picture, out: &mut Vec<Placement>| -> Vec<Line<'static>> {
+    let one = |k: usize, pic: &crate::viewmodel::Picture, out: &mut Vec<Placement>| -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         if labelled {
             let label = if pic.label.is_empty() { std::path::Path::new(&pic.path).file_name().map_or(String::new(), |f| f.to_string_lossy().to_string()) } else { pic.label.clone() };
@@ -762,7 +762,7 @@ fn image_lines(p: &crate::viewmodel::Panel, iw: usize, cx: &Cx, out: &mut Vec<Pl
         }
         let (cols, rows) = crate::kitty::fit_cells(pic.w, pic.h, cw, max_rows.saturating_sub(lines.len()), cx.gfx.cell_hw);
         if cx.gfx.kitty && cols > 0 {
-            let id = crate::kitty::image_id(&pic.path, pic.mtime, cols, rows);
+            let id = crate::kitty::image_id(&pic.path, pic.mtime, cols, rows, &format!("{}/{k}", p.id), cx.gfx.salt);
             for r in 0..rows {
                 lines.push(Line::from(Span::styled(crate::kitty::placeholder_row(r, cols), st(crate::kitty::id_color(id)))));
             }
@@ -776,10 +776,10 @@ fn image_lines(p: &crate::viewmodel::Panel, iw: usize, cx: &Cx, out: &mut Vec<Pl
         lines
     };
     if side {
-        let cols = p.images.iter().map(|pic| (one(pic, out), cw)).collect();
+        let cols = p.images.iter().enumerate().map(|(k, pic)| (one(k, pic, out), cw)).collect();
         join(cols, gap)
     } else {
-        p.images.iter().flat_map(|pic| one(pic, out)).collect()
+        p.images.iter().enumerate().flat_map(|(k, pic)| one(k, pic, out)).collect()
     }
 }
 
@@ -857,20 +857,31 @@ pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height:
     }
     for row in &vm.layout.rows {
         let names: Vec<&String> = row.iter().filter(|n| n.as_str() != "history").collect();
+        // columns under 16 cells are no use: stack them instead
+        let gap = 1;
+        let fits = names.len() > 1 && width >= names.len() * 16 + gap * (names.len() - 1);
+        if names.len() > 1 && !fits {
+            for name in &names {
+                if let Some(mut b) = stack_for(name, width, &mut placements) {
+                    b.keep = b.keep.max(230);
+                    blocks.push(b);
+                }
+            }
+            continue;
+        }
         if names.len() == 1 {
             if let Some(mut b) = stack_for(names[0], width, &mut placements) {
                 b.keep = b.keep.max(230);
                 blocks.push(b);
             }
         } else if names.len() > 1 {
-            let gap = 1;
             let n = names.len();
             let cw = width.saturating_sub(gap * (n - 1)) / n;
             let mut cols = Vec::new();
             let mut keep = 230;
             for (k, name) in names.iter().enumerate() {
                 // the last column takes the rounding remainder
-                let wk = if k + 1 == n { width - (cw + gap) * (n - 1) } else { cw };
+                let wk = if k + 1 == n { width.saturating_sub((cw + gap) * (n - 1)) } else { cw };
                 if let Some(mut b) = stack_for(name, wk, &mut placements) {
                     keep = keep.max(b.keep);
                     while b.lines.last().is_some_and(|l| line_width(l) == 0) {
@@ -1160,7 +1171,7 @@ mod tests {
         pic.title = "the look".into();
         pic.images = vec![crate::viewmodel::Picture { label: String::new(), path: "/x/target.png".into(), w: 390, h: 844, mtime: 5.0 }];
         vm.panels = vec![pic.clone()];
-        let gfx = Gfx { kitty: true, tmux: true, cell_hw: 2.0 };
+        let gfx = Gfx { kitty: true, tmux: true, cell_hw: 2.0, salt: 1 };
         let (lines, places) = render(&vm, 0, 0, 60, 60, &Theme::default(), gfx);
         assert_eq!(places.len(), 1);
         let pl = &places[0];
@@ -1185,6 +1196,40 @@ mod tests {
             let n = lines.iter().filter(|l| l.spans.iter().any(|s| s.style.fg == Some(crate::kitty::id_color(p.id)))).count();
             assert_eq!(n, p.rows, "{p:?}");
         }
+    }
+
+    #[test]
+    fn narrow_panes_never_panic_and_stack_columns() {
+        let mut vm = busy();
+        vm.panels = vec![panel_vm("left", "text", &["LEFT-TEXT"]), panel_vm("right", "text", &["RIGHT-TEXT"])];
+        vm.layout.rows = vec![vec!["now".into(), "plan".into(), "agents".into(), "left".into()]];
+        vm.layout.show = vec!["now".into(), "plan".into(), "agents".into(), "left".into()];
+        for width in 0..40 {
+            for height in [0, 1, 5, 30] {
+                let _ = view_lines(&vm, 0, 0, width, height, &Theme::default());
+            }
+        }
+        // too narrow for 4 columns: they stack
+        let out = text(&view_lines(&vm, 0, 0, 24, 80, &Theme::default()));
+        assert!(out.iter().any(|l| l.contains("LEFT-TEXT")), "{out:#?}");
+    }
+
+    #[test]
+    fn the_same_picture_twice_shows_twice() {
+        let mut vm = busy();
+        let pic = |id: &str| {
+            let mut p = panel_vm(id, "image", &[]);
+            p.images = vec![crate::viewmodel::Picture { label: String::new(), path: "/x/a.png".into(), w: 400, h: 200, mtime: 1.0 }];
+            p
+        };
+        vm.panels = vec![pic("a1"), pic("a2")];
+        let gfx = Gfx { kitty: true, tmux: false, cell_hw: 2.0, salt: 7 };
+        let (_, places) = render(&vm, 0, 0, 60, 120, &Theme::default(), gfx);
+        assert_eq!(places.len(), 2, "{places:?}");
+        assert_ne!(places[0].id, places[1].id);
+        // another view (another salt) gets other ids for the same picture
+        let (_, other) = render(&vm, 0, 0, 60, 120, &Theme::default(), Gfx { salt: 8, ..gfx });
+        assert_ne!(other[0].id, places[0].id);
     }
 
     #[test]

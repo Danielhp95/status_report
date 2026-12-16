@@ -65,6 +65,15 @@ pub fn names(text: &str) -> Vec<String> {
     out
 }
 
+/// Names a panel id can't take: keys, their aliases, sections and their aliases.
+fn reserved(id: &str) -> bool {
+    known(id)
+        || matches!(id, "now" | "history" | "panel" | "layout")
+        || ALIASES.iter().any(|(a, _)| *a == id)
+        || SECTIONS.contains(&id)
+        || SECTION_ALIASES.iter().any(|(a, _)| *a == id)
+}
+
 fn known(key: &str) -> bool {
     TEXT_KEYS.contains(&key) || LIST_KEYS.contains(&key) || matches!(key, "note" | "done" | "start" | "eta" | "use")
 }
@@ -222,6 +231,9 @@ fn put(patch: &mut Patch, key: String, value: Field) {
                 Field::List(items) => items.join(","),
             };
             patch.uses.extend(all.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+        }
+        k if k.starts_with("panel_") && k.len() > 6 && reserved(&k[6..]) => {
+            patch.warnings.push(format!("panel {0}: `{0}` is a built-in name; pick another id (e.g. my_{0})", &k[6..]));
         }
         k if k.starts_with("panel_") && k.len() > 6 => {
             let id = &k[6..];
@@ -566,6 +578,12 @@ mod tests {
         let p = parse("panel Loss Curve: chart\n");
         assert!(p.set.contains_key("panel.loss_curve"));
         assert_eq!(parse("panel look: image a.png").summary(), "panel look");
+        // built-in names can't be panel ids: their values go elsewhere
+        for name in ["now", "plan", "todo", "notes", "history", "doing", "agents"] {
+            let p = parse(&format!("panel {name}: kv\n"));
+            assert!(!p.set.keys().any(|k| k.starts_with("panel.")), "{name}: {p:?}");
+            assert!(p.warnings.iter().any(|w| w.contains("built-in")), "{name}: {:?}", p.warnings);
+        }
     }
 
     use super::*;

@@ -786,7 +786,7 @@ mod tests {
         let s = Session::from_events(
             "s",
             &[
-                st(1.0, MAIN, &format!("panel look: image {} \"the look\"\npanel loss: chart\nloss: train=1 val=2\npanel log: tail {} n=2\npanel gone: image /nope.png\nlayout: now | look; loss\nbranch: x", png.display(), log.display())),
+                st(1.0, MAIN, &format!("panel look: image {} \"the look\"\npanel loss: chart\nloss: train=1 val=2\npanel trainlog: tail {} n=2\npanel gone: image /nope.png\nlayout: now | look; loss\nbranch: x", png.display(), log.display())),
                 st(1.5, MAIN, "loss: train=0.5"),
                 ev(2.0, "h1", "agent_start", json!({"label": "lane"})),
                 st(3.0, "h1", "panel dl: bars\ndl:\n- a 40%\n- b 3/10"),
@@ -795,7 +795,7 @@ mod tests {
         let vm = build(&s, &ViewState { now: 10.0, ..Default::default() });
         assert_eq!(vm.layout.rows, vec![vec!["now".to_string(), "look".into()], vec!["loss".into()]]);
         let ids: Vec<&str> = vm.panels.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, ["look", "loss", "log", "gone", "lane/dl"]);
+        assert_eq!(ids, ["look", "loss", "trainlog", "gone", "lane/dl"]);
         let look = &vm.panels[0];
         assert_eq!((look.title.as_str(), look.images[0].w, look.images[0].h), ("the look", 390, 844));
         assert_eq!(vm.panels[1].series, vec![Series { name: "train".into(), points: vec![1.0, 0.5] }, Series { name: "val".into(), points: vec![2.0] }]);

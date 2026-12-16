@@ -343,8 +343,19 @@ impl Session {
                     }
                     Field::List(items)
                 }
+                (Some(spec), Field::List(mut items)) => {
+                    let max = spec.num("max").unwrap_or(300).clamp(2, 5000);
+                    if items.len() > max {
+                        items.drain(..items.len() - max);
+                    }
+                    Field::List(items)
+                }
                 (_, v) => v,
             };
+            // a panel declared again unchanged (a template used again) keeps its place
+            if k.starts_with("panel.") && a.fields.get(&k) == Some(&v) {
+                continue;
+            }
             // panels declared in one post keep the order they were written in
             let at = match k.strip_prefix("panel.").and_then(|id| patch.panels.iter().position(|p| p == id)) {
                 Some(i) => ts + i as f64 * 1e-6,
@@ -480,6 +491,12 @@ mod tests {
         assert_eq!(s.main().list("x.loss"), ["0.8", "0.7", "0.6"]);
         let s2 = Session::from_events("s", &[status(1.0, MAIN, "panel loss: chart\nloss: 1\nloss: 2"), status(2.0, MAIN, "loss:\n- 7\n- 8")]);
         assert_eq!(s2.main().list("x.loss"), ["7", "8"]);
+        let s5 = Session::from_events("s", &[status(1.0, MAIN, "panel loss: chart max=2\nloss:\n- 1\n- 2\n- 3")]);
+        assert_eq!(s5.main().list("x.loss"), ["2", "3"]);
+        // re-declaring a panel unchanged (a template used again) keeps its place
+        let s6 = Session::from_events("s", &[status(1.0, MAIN, "panel a: text"), status(2.0, MAIN, "panel b: text"), status(3.0, MAIN, "panel a: text")]);
+        let order: Vec<String> = crate::panel::declared(&s6.main().fields, &s6.main().set_at).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(order, ["a", "b"]);
         // a value that isn't a number leaves the series alone
         let s3 = Session::from_events("s", &[status(1.0, MAIN, "panel loss: chart\nloss: 1"), status(2.0, MAIN, "loss: soon")]);
         assert_eq!(s3.main().list("x.loss"), ["1"]);

@@ -59,7 +59,9 @@ pub fn put(store: &Store, env: Env, input: &str) -> (i32, String) {
     // `use: name` loads a saved template underneath this post
     for name in std::mem::take(&mut patch.uses) {
         let file = templates_dir(env).join(&name);
-        match std::fs::read_to_string(&file).ok().filter(|_| safe_name(&name)) {
+        // the name first: a path (`use: /dev/zero`) is never read
+        let text = if safe_name(&name) && file.is_file() { std::fs::read_to_string(&file).ok() } else { None };
+        match text {
             Some(text) => {
                 let base = format::parse(&text);
                 let mine = std::mem::take(&mut patch.panels);
@@ -130,7 +132,8 @@ pub fn absolutize(patch: &mut format::Patch, cwd: &std::path::Path) {
                         quote = None;
                     }
                 }
-                None if c == '"' || c == '\'' || c == '“' => {
+                // a quote opens only at the start of a word (not in "don't")
+                None if (c == '"' || c == '\'' || c == '“') && word.is_empty() => {
                     out.push_str(&fix_word(&std::mem::take(&mut word)));
                     out.push(c);
                     quote = Some(if c == '“' { '”' } else { c });
@@ -145,13 +148,36 @@ pub fn absolutize(patch: &mut format::Patch, cwd: &std::path::Path) {
         out.push_str(&fix_word(&word));
         out
     };
+    // only where a path is expected: image and tail panels, and picture files anywhere
+    // in an agent key's value (a later update of an image panel)
+    use crate::panel::{Kind, parse_spec};
+    let kind_of = |id: &str, set: &std::collections::BTreeMap<String, format::Field>| {
+        set.get(&format!("panel.{id}")).and_then(format::Field::text).map(|t| parse_spec(t).kind)
+    };
+    let pathy: Vec<String> = patch
+        .set
+        .keys()
+        .filter_map(|k| {
+            let id = k.strip_prefix("panel.").or_else(|| k.strip_prefix("x."))?;
+            matches!(kind_of(id, &patch.set), Some(Kind::Image | Kind::Tail)).then(|| k.clone())
+        })
+        .collect();
+    let picture = |w: &str| {
+        let p = w.rsplit_once('=').map_or(w, |(_, p)| p).to_ascii_lowercase();
+        [".png", ".jpg", ".jpeg", ".webp", ".gif"].iter().any(|e| p.ends_with(e))
+    };
     for (k, v) in patch.set.iter_mut() {
-        if !(k.starts_with("panel.") || k.starts_with("x.")) {
-            continue;
-        }
-        match v {
-            format::Field::Text(t) => *t = fix(t),
-            format::Field::List(items) => items.iter_mut().for_each(|i| *i = fix(i)),
+        if pathy.contains(k) {
+            match v {
+                format::Field::Text(t) => *t = fix(t),
+                format::Field::List(items) => items.iter_mut().for_each(|i| *i = fix(i)),
+            }
+        } else if k.starts_with("x.") {
+            let only_pics = |t: &str| t.split(' ').map(|w| if picture(w) { fix(w) } else { w.to_string() }).collect::<Vec<_>>().join(" ");
+            match v {
+                format::Field::Text(t) => *t = only_pics(t),
+                format::Field::List(items) => items.iter_mut().for_each(|i| *i = only_pics(i)),
+            }
         }
     }
 }
@@ -514,13 +540,44 @@ mod tests {
         std::fs::create_dir_all(d.path().join("shots")).unwrap();
         std::fs::write(d.path().join("shots/a.png"), b"\x89PNG\r\n\x1a\n").unwrap();
         std::fs::write(d.path().join("train.log"), b"x").unwrap();
-        let mut p = format::parse("panel look: image shots/a.png \"the look\"\npanel log: tail train.log n=3\nlook: target=shots/a.png other=missing.png\nnote: shots/a.png stays\n");
+        let mut p = format::parse("panel look: image shots/a.png \"the look\"\npanel trainlog: tail train.log n=3\nlook: target=shots/a.png other=missing.png\nnote: shots/a.png stays\n");
         absolutize(&mut p, d.path());
         let abs = d.path().join("shots/a.png").display().to_string();
         assert_eq!(p.set.get("panel.look"), Some(&format::Field::Text(format!("image {abs} \"the look\""))));
-        assert_eq!(p.set.get("panel.log"), Some(&format::Field::Text(format!("tail {} n=3", d.path().join("train.log").display()))));
+        assert_eq!(p.set.get("panel.trainlog"), Some(&format::Field::Text(format!("tail {} n=3", d.path().join("train.log").display()))));
         assert_eq!(p.set.get("x.look"), Some(&format::Field::Text(format!("target={abs} other=missing.png"))));
         assert_eq!(p.note.as_deref(), Some("shots/a.png stays"));
+    }
+
+    #[test]
+    fn use_checks_the_name_before_reading() {
+        let d = tempfile::tempdir().unwrap();
+        let fifo = d.path().join("fifo");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let input = format!("use: {}\ndoing: x\n", fifo.display());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = d.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(run(&dir, &[("AGENT_STATUS_SESSION", "s1")], &[], &input));
+        });
+        let (code, out, _) = rx.recv_timeout(std::time::Duration::from_secs(3)).expect("put hung on a FIFO");
+        assert_eq!(code, 0);
+        assert!(out.contains("no template"), "{out}");
+    }
+
+    #[test]
+    fn absolutize_touches_only_picture_and_tail_paths() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main"), b"x").unwrap();
+        std::fs::write(d.path().join("README.md"), b"x").unwrap();
+        std::fs::write(d.path().join("b.png"), b"x").unwrap();
+        let mut p = format::parse("branch: main\ntests:\n- [x] README.md\nlook: b.png\npanel t: text don't README.md\n");
+        absolutize(&mut p, d.path());
+        assert_eq!(p.set.get("x.branch"), Some(&format::Field::Text("main".into())));
+        assert_eq!(p.set.get("x.tests"), Some(&format::Field::List(vec!["[x] README.md".into()])));
+        // an image file is still found in a later update of an image panel
+        assert_eq!(p.set.get("x.look"), Some(&format::Field::Text(d.path().join("b.png").display().to_string())));
+        assert_eq!(p.set.get("panel.t"), Some(&format::Field::Text("text don't README.md".into())));
     }
 
     #[test]

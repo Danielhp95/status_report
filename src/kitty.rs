@@ -45,10 +45,19 @@ fn diacritic(n: usize) -> char {
     char::from_u32(DIACRITICS[n.min(MAX_CELLS - 1)]).unwrap_or('\u{0305}')
 }
 
-/// A stable 24-bit id (never 0) for a picture at a size: a new file, mtime or size is a new image.
-pub fn image_id(path: &str, mtime: f64, cols: usize, rows: usize) -> u32 {
+/// A stable 24-bit id (never 0) for a picture in a slot at a size: a new file, mtime or
+/// size is a new image. `slot` tells two copies of one file apart (panel, position);
+/// `salt` (per view) keeps two views from deleting each other's pictures.
+pub fn image_id(path: &str, mtime: f64, cols: usize, rows: usize, slot: &str, salt: u32) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
-    for b in path.bytes().chain(mtime.to_bits().to_le_bytes()).chain((cols as u32).to_le_bytes()).chain((rows as u32).to_le_bytes()) {
+    for b in path
+        .bytes()
+        .chain(mtime.to_bits().to_le_bytes())
+        .chain((cols as u32).to_le_bytes())
+        .chain((rows as u32).to_le_bytes())
+        .chain(slot.bytes())
+        .chain(salt.to_le_bytes())
+    {
         h ^= b as u32;
         h = h.wrapping_mul(0x0100_0193);
     }
@@ -113,11 +122,13 @@ pub struct Gfx {
     pub tmux: bool,
     /// cell height / cell width in pixels
     pub cell_hw: f64,
+    /// Mixed into image ids: this view's own (the process id).
+    pub salt: u32,
 }
 
 impl Default for Gfx {
     fn default() -> Self {
-        Gfx { kitty: false, tmux: false, cell_hw: 2.0 }
+        Gfx { kitty: false, tmux: false, cell_hw: 2.0, salt: 0 }
     }
 }
 
@@ -150,7 +161,7 @@ pub fn detect(env: &dyn Fn(&str) -> Option<String>) -> Gfx {
             (w > 0.0 && h > 0.0).then_some(h / w)
         });
     }
-    Gfx { kitty, tmux, cell_hw: cell_hw.filter(|r| (0.8..=4.0).contains(r)).unwrap_or(2.0) }
+    Gfx { kitty, tmux, cell_hw: cell_hw.filter(|r| (0.8..=4.0).contains(r)).unwrap_or(2.0), salt: std::process::id() }
 }
 
 fn cell_ratio_from_tty() -> Option<f64> {
@@ -205,9 +216,11 @@ mod tests {
         assert_eq!(transmit(7, "/a.png", 10, 4), "\x1b_Ga=T,t=f,f=100,i=7,U=1,c=10,r=4,q=2;L2EucG5n\x1b\\");
         assert_eq!(wrap("\x1b_Gx\x1b\\", true), "\x1bPtmux;\x1b\x1b_Gx\x1b\x1b\\\x1b\\");
         assert_eq!(id_color(0x0a0b0c), Color::Rgb(10, 11, 12));
-        let id = image_id("/a.png", 1.0, 10, 4);
+        let id = image_id("/a.png", 1.0, 10, 4, "look/0", 1);
         assert!(id > 0 && id < 1 << 24);
-        assert_ne!(id, image_id("/a.png", 2.0, 10, 4));
+        assert_ne!(id, image_id("/a.png", 2.0, 10, 4, "look/0", 1));
+        assert_ne!(id, image_id("/a.png", 1.0, 10, 4, "look/1", 1));
+        assert_ne!(id, image_id("/a.png", 1.0, 10, 4, "look/0", 2));
     }
 
     #[test]
