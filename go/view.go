@@ -859,6 +859,30 @@ func isSectionName(n string) bool {
 	return false
 }
 
+// itemMark: a `[x] text` item's glyph (as the plan draws it) and its text.
+func itemMark(l string, list bool, s Styles) (string, string) {
+	t := strings.TrimSpace(l)
+	if len(t) >= 3 && t[0] == '[' && t[2] == ']' {
+		rest := strings.TrimSpace(t[3:])
+		switch strings.ToLower(t[1:2]) {
+		case "x":
+			return s.Sage.Render("✓ "), rest
+		case ">":
+			return s.Accent.Render("▶ "), rest
+		case "!":
+			return s.Error.Render("■ "), rest
+		case "?":
+			return s.Gold.Render("? "), rest
+		case " ":
+			return s.Dim.Render("○ "), rest
+		}
+	}
+	if list {
+		return s.Dim.Render("· "), t
+	}
+	return "", l
+}
+
 func customSection(c *Custom, iw int, s Styles) *section {
 	title := clean(c.Title)
 	if strings.TrimSpace(title) == "" {
@@ -866,7 +890,8 @@ func customSection(c *Custom, iw int, s Styles) *section {
 	}
 	var lines []string
 	for _, l := range c.Lines {
-		lines = append(lines, cut(s.FG.Render(clean(l)), iw))
+		glyph, text := itemMark(l, len(c.Lines) > 1, s)
+		lines = append(lines, cut(glyph+s.FG.Render(clean(text)), iw))
 	}
 	if len(lines) == 0 {
 		lines = append(lines, s.Faint.Render("(empty)"))

@@ -328,3 +328,16 @@ func TestLayoutFixture(t *testing.T) {
 		}
 	}
 }
+
+func TestCustomPanelMarks(t *testing.T) {
+	g, text := itemMark("[x] 41/43 passing", true, NewStyles(DarkTheme()))
+	if !strings.Contains(g, "✓") || text != "41/43 passing" {
+		t.Fatalf("got %q %q", g, text)
+	}
+	if g, _ := itemMark("[!] flaky", true, NewStyles(DarkTheme())); !strings.Contains(g, "■") {
+		t.Fatalf("got %q", g)
+	}
+	if g, text := itemMark("plain", false, NewStyles(DarkTheme())); g != "" || text != "plain" {
+		t.Fatalf("got %q %q", g, text)
+	}
+}
