@@ -115,6 +115,24 @@ programs.agent-status.enable = true;
 
 Colours come from `~/.config/claude-sessions/theme.json` when it exists.
 
+## Shaping the pane
+
+You can tell the agent how you want the pane: "keep the test count on top",
+"hide the activity list", "track GPU memory while it trains". The skill turns that
+into two keys it posts, plus keys of its own:
+
+```
+tests:
+- [x] 41/43 passing
+- [!] read_partial flaky
+show: tests, plan        # first under the now card, last to shrink; own keys get a panel
+hide: activity           # not drawn
+```
+
+That lasts for the session. For every session (`"from now on…"`), the agent saves
+it with `agent-status prefs <<'L' … L` to `~/.config/agent-status/layout`. A
+session's own `show`/`hide` win over the saved ones.
+
 ## Three views
 
 The view `open` starts comes from `programs.agent-status.view` (or
