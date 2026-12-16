@@ -133,7 +133,14 @@ pub fn watch_for(s: &Session, meta: &Map<String, Value>, now: f64) -> Option<Wat
 
 /// The session and its previous conversation, folded, plus the view state for `now`.
 pub fn load(store: &Store, session: &str, now: f64) -> (Session, ViewState) {
-    let s = Session::from_events(session, &store.read_events(session));
+    let s = store.events_path(session).map(|p| Session::from_log(session, p).0).unwrap_or_else(|| Session::new(session));
+    let v = view_state(store, session, &s, now);
+    (s, v)
+}
+
+/// The view state around an already folded session: title, previous conversation,
+/// seen time, watched file, prefs.
+pub fn view_state(store: &Store, session: &str, s: &Session, now: f64) -> ViewState {
     let meta = store.read_meta(session);
     let title = meta
         .get("cwd")
@@ -144,11 +151,11 @@ pub fn load(store: &Store, session: &str, now: f64) -> (Session, ViewState) {
         .get("previous")
         .and_then(Value::as_str)
         .filter(|p| safe_name(p) && *p != session)
-        .map(|p| Box::new(Session::from_events(p, &store.read_events(p))));
+        .and_then(|p| Some(std::sync::Arc::new(Session::from_log(p, store.events_path(p)?).0)));
     let seen_at = meta.get("seen_at").and_then(Value::as_f64);
-    let watch = watch_for(&s, &meta, now);
-    let count = progress_count(&s, &meta);
-    (s, ViewState { now, title, seen_at, previous, watch, count, prefs: read_prefs(), ..Default::default() })
+    let watch = watch_for(s, &meta, now);
+    let count = progress_count(s, &meta);
+    ViewState { now, title, seen_at, previous, watch, count, prefs: read_prefs(), ..Default::default() }
 }
 
 /// `agent-status snapshot [SESSION]`: the view model as one line of JSON.

@@ -116,7 +116,7 @@ pub struct ViewState {
     pub seen_at: Option<f64>,
     pub title: String,
     /// The previous conversation of this pane, if any, for the history.
-    pub previous: Option<Box<Session>>,
+    pub previous: Option<std::sync::Arc<Session>>,
     /// The tail of the file the main agent asked the pane to watch.
     pub watch: Option<WatchTail>,
     /// The live count of files for `progress: … | count: <glob>`.
@@ -882,7 +882,9 @@ fn watch_section(v: &ViewState, idle: bool, width: usize, t: &Theme) -> Option<S
     Some(Section { lines, min, keep: 210, fill: false })
 }
 
-fn history(s: &Session, v: &ViewState, width: usize, t: &Theme) -> Section {
+/// The history from the scroll position, at most `limit` entries: only what can be on
+/// screen is drawn.
+fn history(s: &Session, v: &ViewState, limit: usize, width: usize, t: &Theme) -> Section {
     let seen = s.seen(v.seen_at);
     // A helper's plan ticks and state changes live in the agents panel; the history keeps
     // its start, finish, notes and failures.
@@ -893,9 +895,13 @@ fn history(s: &Session, v: &ViewState, width: usize, t: &Theme) -> Section {
         .filter(|h| h.agent == crate::model::MAIN || !matches!(h.kind, HistKind::PlanDone | HistKind::State | HistKind::Phase))
         .collect();
     items.sort_by(|a, b| b.ts.total_cmp(&a.ts));
+    let total = items.len() + v.previous.as_ref().map_or(0, |p| p.history.len() + 1);
+    let start = v.scroll.min(total.saturating_sub(1));
+    let shown = start..start + limit;
+    let at = items.len();
     let mut lines = vec![rule("HISTORY", "j/k", width, t)];
     let mut all: Vec<Line<'static>> = Vec::new();
-    for h in items {
+    for h in items.into_iter().skip(start).take(limit) {
         let age = v.now - h.ts;
         let unseen = seen.is_none_or(|x| h.ts > x) && age < NEW_SECS;
         let who = if h.agent == "main" || h.kind == HistKind::Agent { String::new() } else { format!("{}: ", s.agents.get(&h.agent).map(|a| a.short_name()).unwrap_or_default()) };
@@ -919,15 +925,18 @@ fn history(s: &Session, v: &ViewState, width: usize, t: &Theme) -> Section {
         ));
     }
     if let Some(prev) = &v.previous {
-        all.push(rule("earlier conversation", "", width, t));
+        if shown.contains(&at) {
+            all.push(rule("earlier conversation", "", width, t));
+        }
         let mut items: Vec<_> = prev.history.iter().collect();
         items.sort_by(|a, b| b.ts.total_cmp(&a.ts));
-        for h in items {
+        let skip = start.saturating_sub(at + 1);
+        let take = (start + limit).saturating_sub(at + 1).saturating_sub(skip);
+        for h in items.into_iter().skip(skip).take(take) {
             all.push(fit(Line::from(vec![Span::raw("  "), Span::styled(format!("{:>4} ", ago(v.now - h.ts)), t.dim()), Span::styled(clean(&h.text), t.dim())]), width));
         }
     }
-    let start = v.scroll.min(all.len().saturating_sub(1));
-    lines.extend(all.into_iter().skip(start));
+    lines.extend(all);
     Section { lines, min: 4, keep: 90, fill: true }
 }
 
@@ -991,7 +1000,7 @@ pub fn view_lines(s: &Session, v: &ViewState, width: usize, height: usize, t: &T
         }
     }
     if !layout.hide.iter().any(|h| h == "history") {
-        sections.push(history(s, v, width, t));
+        sections.push(history(s, v, height, width, t));
     }
 
     // Fit: shrink the least important sections to their minimum, then drop them.
@@ -1091,6 +1100,26 @@ mod tests {
 
     fn text(lines: &[Line]) -> Vec<String> {
         lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect()
+    }
+
+    /// Only the visible part of the history is drawn; scrolling walks into the earlier
+    /// conversation in order, one entry per step.
+    #[test]
+    fn history_scrolls_through_both_conversations() {
+        let notes = |n: usize, word: &str| -> Vec<Event> { (0..n).map(|i| st(10.0 + i as f64, MAIN, &format!("note: {word} {i:02}"))).collect() };
+        let s = Session::from_events("s", &notes(40, "now"));
+        let prev = std::sync::Arc::new(Session::from_events("p", &notes(15, "then")));
+        // newest first: now 39 … now 00, the divider, then 14 … 00
+        let mut want: Vec<String> = (0..40).rev().map(|i| format!("now {i:02}")).collect();
+        want.push("earlier conversation".into());
+        want.extend((0..15).rev().map(|i| format!("then {i:02}")));
+        for scroll in [0, 7, 38, 39, 40, 41, 50, 55, 70] {
+            let v = ViewState { now: 100.0, scroll, previous: Some(prev.clone()), ..Default::default() };
+            let first = want[scroll.min(want.len() - 1)].clone();
+            let out = text(&view_lines(&s, &v, 70, 30, &Theme::default()));
+            let h = out.iter().position(|l| l.contains("HISTORY")).expect("history");
+            assert!(out[h + 1].contains(&first), "scroll {scroll}: {:?}", &out[h..]);
+        }
     }
 
     #[test]

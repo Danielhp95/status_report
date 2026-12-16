@@ -449,9 +449,16 @@ fn activity(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     Some(Block { lines: [lines, vec![Line::default()]].concat(), min: 2, keep: 100, fill: false })
 }
 
-fn history(vm: &ViewModel, scroll: usize, width: usize, t: &Theme) -> Block {
+/// The history from `scroll`, at most `limit` entries: only what can be on screen is drawn.
+fn history(vm: &ViewModel, scroll: usize, limit: usize, width: usize, t: &Theme) -> Block {
+    let total = vm.history.len() + if vm.previous_history.is_empty() { 0 } else { vm.previous_history.len() + 1 };
+    let start = scroll.min(total.saturating_sub(1));
+    let shown = start..start + limit;
     let mut all = Vec::new();
-    for h in &vm.history {
+    for (i, h) in vm.history.iter().enumerate() {
+        if !shown.contains(&i) {
+            continue;
+        }
         let base = match h.kind.as_str() {
             "failure" => t.error,
             "ask" => t.gold,
@@ -474,17 +481,22 @@ fn history(vm: &ViewModel, scroll: usize, width: usize, t: &Theme) -> Block {
         ));
     }
     if !vm.previous_history.is_empty() {
-        all.push(fit(Line::from(Span::styled("  ┄┄ earlier conversation ┄┄", st(t.dim))), width));
-        for h in &vm.previous_history {
+        let at = vm.history.len();
+        if shown.contains(&at) {
+            all.push(fit(Line::from(Span::styled("  ┄┄ earlier conversation ┄┄", st(t.dim))), width));
+        }
+        for (j, h) in vm.previous_history.iter().enumerate() {
+            if !shown.contains(&(at + 1 + j)) {
+                continue;
+            }
             all.push(fit(Line::from(vec![Span::raw("  "), Span::styled(format!("{:>4}  {}", ago(h.age_s), clean(&h.text)), st(t.dim))]), width));
         }
     }
-    let start = scroll.min(all.len().saturating_sub(1));
     let mut lines = vec![fit(
         Line::from(vec![Span::styled("▌ ", st(t.dim)), Span::styled("HISTORY", st(t.dim).add_modifier(Modifier::BOLD)), Span::styled("  j/k", st(mix(t.dim, t.bg, 0.4)))]),
         width,
     )];
-    lines.extend(all.into_iter().skip(start));
+    lines.extend(all);
     Block { lines, min: 3, keep: 90, fill: true }
 }
 
@@ -619,7 +631,7 @@ pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height:
         }
     }
     if !hidden("history") {
-        blocks.push(history(vm, scroll, width, t));
+        blocks.push(history(vm, scroll, height, width, t));
     }
 
     let total = |bs: &[Block]| bs.iter().filter(|b| !b.fill).map(|b| b.lines.len()).sum::<usize>();
@@ -764,6 +776,28 @@ mod tests {
     }
     fn text(lines: &[Line]) -> Vec<String> {
         lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect()
+    }
+
+    /// Only the visible part of the history is drawn; scrolling walks into the earlier
+    /// conversation in order, one entry per step.
+    #[test]
+    fn history_scrolls_through_both_conversations() {
+        let notes = |n: usize, word: &str| -> Vec<Event> { (0..n).map(|i| stv(10.0 + i as f64, MAIN, &format!("note: {word} {i:02}"))).collect() };
+        let s = Session::from_events("s", &notes(40, "now"));
+        let prev = std::sync::Arc::new(Session::from_events("p", &notes(15, "then")));
+        // newest first: now 39 … now 00, the divider, then 14 … 00
+        let mut want: Vec<String> = (0..40).rev().map(|i| format!("now {i:02}")).collect();
+        want.push("earlier conversation".into());
+        want.extend((0..15).rev().map(|i| format!("then {i:02}")));
+        for scroll in [0, 7, 38, 39, 40, 41, 50, 55, 70] {
+            let v = ViewState { now: 100.0, scroll, previous: Some(prev.clone()), ..Default::default() };
+            let first = want[scroll.min(want.len() - 1)].clone();
+            let vm = crate::viewmodel::build(&s, &v);
+            let out = text(&view_lines(&vm, scroll, 0, 70, 30, &Theme::default()));
+            let h = out.iter().position(|l| l.starts_with("▌ HISTORY")).expect("history");
+            assert!(out[h + 1].contains(&first), "scroll {scroll}: {:?}", &out[h..]);
+            assert!(out.iter().filter(|l| l.contains("earlier conversation")).count() <= 1);
+        }
     }
 
     #[test]

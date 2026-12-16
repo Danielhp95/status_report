@@ -183,7 +183,7 @@ impl Session {
         self.first_ts = Some(self.first_ts.map_or(e.ts, |t| t.min(e.ts)));
         self.last_ts = Some(self.last_ts.map_or(e.ts, |t| t.max(e.ts)));
         let ts = e.ts;
-        let agent_id = e.agent.clone();
+        let agent_id = e.agent.as_str();
         match e.kind.as_str() {
             "prompt" => {
                 self.last_prompt = Some(ts);
@@ -193,13 +193,14 @@ impl Session {
                 }
             }
             "status" => {
-                let patch: Patch = serde_json::from_value(e.data.clone()).unwrap_or_default();
-                self.apply_patch(&agent_id, ts, patch);
+                // decode in place: no copy of the post
+                let patch: Patch = serde::Deserialize::deserialize(&e.data).unwrap_or_default();
+                self.apply_patch(agent_id, ts, patch);
             }
             "command_start" => {
                 let id = e.data.get("id").map(text_of).unwrap_or_default();
                 let summary = e.data.get("summary").map(text_of).unwrap_or_default();
-                let a = self.agent_mut(&agent_id);
+                let a = self.agent_mut(agent_id);
                 a.first_ts.get_or_insert(ts);
                 a.last_activity = Some(ts);
                 a.running_cmds.push((id, ts, summary));
@@ -212,7 +213,7 @@ impl Session {
                 {
                     let id = d.get("id").map(text_of).unwrap_or_default();
                     let summary = d.get("summary").map(text_of).unwrap_or_default();
-                    let a = self.agent_mut(&agent_id);
+                    let a = self.agent_mut(agent_id);
                     let pos = if id.is_empty() {
                         a.running_cmds.iter().position(|(_, _, s)| *s == summary)
                     } else {
@@ -225,7 +226,7 @@ impl Session {
                 let ok = d.get("ok").and_then(Value::as_bool).unwrap_or(true);
                 let summary = text_of(d.get("summary").unwrap_or(&Value::Null));
                 let tool = text_of(d.get("tool").unwrap_or(&Value::Null));
-                let a = self.agent_mut(&agent_id);
+                let a = self.agent_mut(agent_id);
                 a.first_ts.get_or_insert(ts);
                 a.last_activity = Some(ts);
                 a.tool_count += 1;
@@ -241,7 +242,7 @@ impl Session {
                     let err = d.get("error").map(text_of).unwrap_or_default();
                     let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
                     let text = if first.is_empty() { format!("failed: {summary}") } else { format!("failed: {summary} ({first})") };
-                    self.hist(ts, &agent_id, HistKind::Failure, text);
+                    self.hist(ts, agent_id, HistKind::Failure, text);
                 }
             }
             "todo" => {
@@ -260,20 +261,20 @@ impl Session {
                             .collect()
                     })
                     .unwrap_or_default();
-                let a = self.agent_mut(&agent_id);
+                let a = self.agent_mut(agent_id);
                 let before: Vec<String> = a.todos.iter().filter(|t| t.status == "completed").map(|t| t.content.clone()).collect();
                 a.todos = todos;
                 a.last_activity = Some(ts);
                 let newly: Vec<String> =
                     a.todos.iter().filter(|t| t.status == "completed" && !before.contains(&t.content)).map(|t| t.content.clone()).collect();
                 for t in newly {
-                    self.hist(ts, &agent_id, HistKind::PlanDone, format!("✓ {t}"));
+                    self.hist(ts, agent_id, HistKind::PlanDone, format!("✓ {t}"));
                 }
             }
             "agent_start" => {
                 let typ = e.data.get("agent_type").map(text_of).filter(|s| !s.is_empty());
                 let label = e.data.get("label").map(text_of).filter(|s| !s.is_empty());
-                let a = self.agent_mut(&agent_id);
+                let a = self.agent_mut(agent_id);
                 a.started = Some(ts);
                 a.stopped = None;
                 a.agent_type = typ.or(a.agent_type.take());
@@ -282,22 +283,22 @@ impl Session {
                 }
                 a.first_ts.get_or_insert(ts);
                 let name = a.display_name();
-                self.hist(ts, &agent_id, HistKind::Agent, format!("{name} started"));
+                self.hist(ts, agent_id, HistKind::Agent, format!("{name} started"));
             }
             "agent_stop" => {
                 let label = e.data.get("label").map(text_of).filter(|s| !s.is_empty());
-                let a = self.agent_mut(&agent_id);
+                let a = self.agent_mut(agent_id);
                 a.stopped = Some(ts);
                 a.running_cmds.clear();
                 if label.is_some() {
                     a.label = label;
                 }
                 let name = a.display_name();
-                self.hist(ts, &agent_id, HistKind::Agent, format!("{name} finished"));
+                self.hist(ts, agent_id, HistKind::Agent, format!("{name} finished"));
             }
             "agent_label" => {
                 if let Some(l) = e.data.get("label").map(text_of).filter(|s| !s.is_empty()) {
-                    self.agent_mut(&agent_id).label = Some(l);
+                    self.agent_mut(agent_id).label = Some(l);
                 }
             }
             "turn_end" if agent_id == MAIN => {
@@ -331,7 +332,11 @@ impl Session {
                     if pts.is_empty() {
                         continue;
                     }
-                    let mut items = a.list(&k).to_vec();
+                    // take the series out rather than copy it: this runs on every point
+                    let mut items = match a.fields.get_mut(&k) {
+                        Some(Field::List(l)) => std::mem::take(l),
+                        _ => a.list(&k).to_vec(),
+                    };
                     if pts.iter().all(|(n, _)| n.is_empty()) {
                         items.extend(pts.iter().map(|(_, x)| x.to_string()));
                     } else {
@@ -426,6 +431,27 @@ impl Session {
         }
     }
 
+    /// Fold a session's log as it's read, without keeping the events (the allocator, not
+    /// the parser, is most of the cost of keeping them). A log written out of time order
+    /// is read again and sorted. Returns the session and the reader, at the log's end.
+    pub fn from_log(id: &str, path: std::path::PathBuf) -> (Self, crate::store::Tail) {
+        let mut tail = crate::store::Tail::new(path.clone());
+        let mut s = Session::new(id);
+        let mut in_order = true;
+        tail.for_each_new(|e| {
+            in_order &= s.last_ts.is_none_or(|t| e.ts >= t);
+            if in_order {
+                s.apply(&e);
+            }
+        });
+        if in_order {
+            return (s, tail);
+        }
+        let mut tail = crate::store::Tail::new(path);
+        let events = tail.read_new().events;
+        (Session::from_events(id, &events), tail)
+    }
+
     pub fn from_events(id: &str, events: &[Event]) -> Self {
         let mut s = Session::new(id);
         let mut sorted: Vec<&Event> = events.iter().collect();
@@ -475,6 +501,31 @@ mod tests {
     }
     fn status(ts: f64, agent: &str, text: &str) -> Event {
         ev(ts, agent, "status", serde_json::to_value(format::parse(text)).unwrap())
+    }
+
+    #[test]
+    fn from_log_matches_from_events_in_or_out_of_order() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("events.jsonl");
+        let evs = [
+            ev(1.0, MAIN, "prompt", json!({})),
+            ev(2.0, "a1", "command_start", json!({"tool": "Bash", "summary": "x"})),
+            ev(3.0, "a1", "command", json!({"tool": "Bash", "summary": "x", "ok": true})),
+            status(4.0, MAIN, "doing: y"),
+        ];
+        let write = |order: &[usize]| {
+            let text: String = order.iter().map(|&i| serde_json::to_string(&evs[i]).unwrap() + "\n").collect();
+            std::fs::write(&path, text).unwrap();
+        };
+        for order in [[0, 1, 2, 3], [0, 2, 1, 3]] {
+            write(&order);
+            let (s, mut tail) = Session::from_log("s", path.clone());
+            let want = Session::from_events("s", &evs);
+            assert_eq!(s.main().fields, want.main().fields);
+            assert!(s.agents["a1"].running_cmds.is_empty(), "{order:?}: the command finished");
+            assert_eq!(s.agents["a1"].tool_count, 1);
+            assert!(tail.read_new().events.is_empty(), "the reader is at the end");
+        }
     }
 
     #[test]

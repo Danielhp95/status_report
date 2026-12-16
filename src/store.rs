@@ -234,11 +234,19 @@ impl Tail {
     }
 
     pub fn read_new(&mut self) -> TailRead {
+        let mut events = Vec::new();
+        let reset = self.for_each_new(|e| events.push(e));
+        TailRead { events, reset }
+    }
+
+    /// Hand each complete new event to `f` as it's parsed, without keeping them;
+    /// returns whether the file was replaced or truncated (read again from the start).
+    pub fn for_each_new(&mut self, mut f: impl FnMut(Event)) -> bool {
         let mut reset = false;
-        let Ok(mut f) = File::open(&self.path) else {
-            return TailRead { events: Vec::new(), reset: false };
+        let Ok(mut file) = File::open(&self.path) else {
+            return false;
         };
-        let Ok(meta) = f.metadata() else { return TailRead { events: Vec::new(), reset: false } };
+        let Ok(meta) = file.metadata() else { return false };
         if (self.inode != 0 && meta.ino() != self.inode) || meta.len() < self.offset {
             self.offset = 0;
             self.partial.clear();
@@ -246,27 +254,20 @@ impl Tail {
         }
         self.inode = meta.ino();
         if meta.len() == self.offset {
-            return TailRead { events: Vec::new(), reset };
+            return reset;
         }
         let mut buf = Vec::with_capacity((meta.len() - self.offset) as usize);
-        if f.seek(SeekFrom::Start(self.offset)).is_err() || f.read_to_end(&mut buf).is_err() {
-            return TailRead { events: Vec::new(), reset };
+        if file.seek(SeekFrom::Start(self.offset)).is_err() || file.read_to_end(&mut buf).is_err() {
+            return reset;
         }
         self.offset += buf.len() as u64;
         let mut data = std::mem::take(&mut self.partial);
         data.extend_from_slice(&buf);
-        let mut events = Vec::new();
-        let mut start = 0;
-        for i in 0..data.len() {
-            if data[i] == b'\n' {
-                if let Some(e) = parse_line(&data[start..i]) {
-                    events.push(e);
-                }
-                start = i + 1;
-            }
-        }
-        self.partial = data[start..].to_vec();
-        TailRead { events, reset }
+        // complete lines only; a line still being written waits for the next read
+        let end = data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        data[..end].split(|b| *b == b'\n').filter_map(parse_line).for_each(&mut f);
+        self.partial = data[end..].to_vec();
+        reset
     }
 }
 

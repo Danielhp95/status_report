@@ -9,6 +9,7 @@ use ratatui::crossterm::event::{self, DisableFocusChange, EnableFocusChange, Eve
 use ratatui::crossterm::execute;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -23,31 +24,16 @@ struct Watched {
     tail: Tail,
     session: Session,
     meta: Map<String, Value>,
-    previous: Option<Box<Session>>,
+    previous: Option<Arc<Session>>,
     title: String,
 }
 
 impl Watched {
+    /// Read and fold the log once.
     fn open(store: &Store, id: &str) -> Watched {
-        let (_, v) = agent_status::show::load(store, id, now());
-        let mut w = Watched {
-            store: store.clone(),
-            id: id.to_string(),
-            tail: Tail::new(store.events_path(id).unwrap()),
-            session: Session::new(id),
-            meta: store.read_meta(id),
-            previous: v.previous,
-            title: v.title,
-        };
-        w.reload();
-        w
-    }
-
-    fn reload(&mut self) {
-        let mut tail = Tail::new(self.store.events_path(&self.id).unwrap());
-        let r = tail.read_new();
-        self.session = Session::from_events(&self.id, &r.events);
-        self.tail = tail;
+        let (session, tail) = Session::from_log(id, store.events_path(id).unwrap());
+        let v = agent_status::show::view_state(store, id, &session, now());
+        Watched { store: store.clone(), id: id.to_string(), tail, session, meta: store.read_meta(id), previous: v.previous, title: v.title }
     }
 
     /// Fold what was appended; re-read the meta. Returns true if anything changed.
@@ -65,8 +51,8 @@ impl Watched {
                     self.session.apply(e);
                 }
             } else {
-                // out-of-order writers: fold again from scratch, in time order
-                self.reload();
+                // writers raced: fold the whole log again, in time order
+                (self.session, self.tail) = Session::from_log(&self.id, self.store.events_path(&self.id).unwrap());
             }
         }
         let meta = self.store.read_meta(&self.id);
@@ -76,7 +62,7 @@ impl Watched {
                     .get("previous")
                     .and_then(Value::as_str)
                     .filter(|p| safe_name(p) && *p != self.id)
-                    .map(|p| Box::new(Session::from_events(p, &self.store.read_events(p))));
+                    .and_then(|p| Some(Arc::new(Session::from_log(p, self.store.events_path(p)?).0)));
             }
             self.meta = meta;
             changed = true;
@@ -168,6 +154,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     let mut last_fs = Instant::now() - Duration::from_secs(10);
     let mut fs_cache: (Option<agent_status::render::WatchTail>, Option<f64>) = (None, None);
     let mut prefs: Option<String> = None;
+    let mut last_poll = Instant::now();
 
     let result = loop {
         if last_beat.elapsed() >= Duration::from_secs(2) {
@@ -273,7 +260,12 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                 dirty = true;
             }
             Ok(Msg::Term(_)) => {}
-            Err(RecvTimeoutError::Timeout) => dirty |= w.update(), // safety net for missed inotify events
+            // a safety net for missed inotify events, once a second
+            Err(RecvTimeoutError::Timeout) if last_poll.elapsed() >= Duration::from_secs(1) => {
+                last_poll = Instant::now();
+                dirty |= w.update();
+            }
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break Ok(()),
         }
     };
