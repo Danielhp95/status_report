@@ -25,6 +25,7 @@ pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 fn registry(env: Env) -> PathBuf {
     env("AGENT_STATUS_REGISTRY")
         .map(PathBuf::from)
+        .or_else(|| env("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join("sessions")))
         .unwrap_or_else(|| PathBuf::from(env("HOME").unwrap_or_default()).join(".claude/sessions"))
 }
 

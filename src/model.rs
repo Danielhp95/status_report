@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 
 pub const MAIN: &str = "main";
-const KEEP_COMMANDS: usize = 40;
+const KEEP_COMMANDS: usize = 400;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Command {
@@ -127,6 +127,8 @@ pub struct Session {
     pub order: Vec<String>,
     pub history: Vec<HistItem>,
     pub last_prompt: Option<f64>,
+    /// The main agent's last turn end; the agent is idle when it's after the last prompt.
+    pub last_turn_end: Option<f64>,
     pub first_ts: Option<f64>,
     pub last_ts: Option<f64>,
 }
@@ -258,7 +260,11 @@ impl Session {
                     self.agent_mut(&agent_id).label = Some(l);
                 }
             }
-            "turn_end" => {}
+            "turn_end" if agent_id == MAIN => {
+                self.last_turn_end = Some(ts);
+                let a = self.agent_mut(MAIN);
+                a.last_activity = Some(ts);
+            }
             _ => {}
         }
     }
@@ -350,6 +356,11 @@ impl Session {
         s
     }
 
+    /// The main agent finished its turn and waits for the user's next prompt.
+    pub fn idle(&self) -> bool {
+        self.last_turn_end.is_some_and(|t| self.last_prompt.is_none_or(|p| t >= p))
+    }
+
     /// When the user last engaged: their last prompt, or the view gaining focus.
     pub fn seen(&self, seen_at: Option<f64>) -> Option<f64> {
         match (self.last_prompt, seen_at) {
@@ -358,13 +369,16 @@ impl Session {
         }
     }
 
-    /// Tool calls per minute across all agents for the last `n` minutes ending at `now`.
-    pub fn activity(&self, now: f64, n: usize) -> Vec<u32> {
-        let end = (now / 60.0).floor() as i64;
+    /// Tool calls across all agents in `n` buckets of `bucket` seconds ending at `now`.
+    pub fn activity(&self, now: f64, n: usize, bucket: f64) -> Vec<u32> {
         let mut out = vec![0u32; n];
+        let start = now - bucket * n as f64;
         for a in self.agents.values() {
-            for (m, c) in a.per_minute.range(end - n as i64 + 1..=end) {
-                out[(m - (end - n as i64 + 1)) as usize] += c;
+            for c in &a.commands {
+                if c.ts > start && c.ts <= now {
+                    let i = (((c.ts - start) / bucket) as usize).min(n - 1);
+                    out[i] += 1;
+                }
             }
         }
         out
@@ -438,7 +452,7 @@ mod tests {
         assert!(!a1.running());
         assert_eq!(a1.display_name(), "search lane");
         assert!(s.history.iter().any(|h| h.kind == HistKind::Failure && h.text.contains("Exit code 1")));
-        assert_eq!(s.activity(130.0, 3), vec![0, 2, 0]);
+        assert_eq!(s.activity(130.0, 3, 30.0), vec![2, 0, 0]);
     }
 
     #[test]

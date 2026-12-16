@@ -117,6 +117,62 @@ pub struct ViewState {
     pub title: String,
     /// The previous conversation of this pane, if any, for the history.
     pub previous: Option<Box<Session>>,
+    /// The tail of the file the main agent asked the pane to watch.
+    pub watch: Option<WatchTail>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WatchTail {
+    pub path: String,
+    pub lines: Vec<String>,
+    /// Seconds since the file last changed; None when it can't be read.
+    pub age: Option<f64>,
+}
+
+/// The last `n` non-empty lines of a file: what a terminal would show (text after
+/// the last carriage return, escape sequences removed). Reads at most the last 16 KiB.
+pub fn tail_file(path: &std::path::Path, n: usize, now: f64) -> WatchTail {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut out = WatchTail { path: path.display().to_string(), ..Default::default() };
+    let Ok(mut f) = std::fs::File::open(path) else { return out };
+    let Ok(meta) = f.metadata() else { return out };
+    if let Some(m) = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+        out.age = Some((now - m.as_secs_f64()).max(0.0));
+    }
+    let start = meta.len().saturating_sub(16 * 1024);
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(start)).is_err() || f.take(16 * 1024).read_to_end(&mut buf).is_err() {
+        return out;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|l| strip_ansi(l.rsplit('\r').find(|p| !p.trim().is_empty()).unwrap_or("")))
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let keep = lines.len().saturating_sub(n);
+    out.lines = lines.split_off(keep);
+    out
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for d in chars.by_ref() {
+                    if ('@'..='~').contains(&d) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    clean(&out)
 }
 
 // ---------- text helpers ----------
@@ -315,14 +371,19 @@ fn header(s: &Session, v: &ViewState, width: usize, t: &Theme) -> Section {
     let m = s.main();
     let state = m.state();
     let active = last_activity(s);
+    let idle = s.idle() && !s.helpers().any(|a| a.running());
     let alive = active.is_some_and(|a| v.now - a < 60.0) && state == State::Working;
-    let (g, word) = state_glyph(state, alive, v.frame, t);
+    let (g, word) = if idle && state == State::Working {
+        (Span::styled("◇", t.bold()), Span::styled("your turn", t.bold()))
+    } else {
+        state_glyph(state, alive, v.frame, t)
+    };
     let mut left = vec![g, Span::raw(" "), word, Span::styled("  ", t.dim()), Span::styled(clean(&v.title), t.bold())];
     if let Some(first) = s.first_ts {
         left.push(Span::styled(format!(" · {}", ago(v.now - first)), t.dim()));
     }
     let right = match (m.last_post, active) {
-        (_, Some(a)) if state == State::Working && v.now - a > QUIET_SECS => Span::styled(format!("quiet {}", ago(v.now - a)), t.gold()),
+        (_, Some(a)) if !idle && state == State::Working && v.now - a > QUIET_SECS => Span::styled(format!("quiet {}", ago(v.now - a)), t.gold()),
         (Some(p), _) => Span::styled(format!("posted {} ago", ago(v.now - p)), t.dim()),
         (None, _) => Span::styled("no status posted yet", t.dim()),
     };
@@ -388,6 +449,27 @@ fn situation(s: &Session, v: &ViewState, width: usize, t: &Theme) -> Section {
     if let Some(d) = doing {
         let s2 = if m.text("doing").is_some() { t.bold() } else { t.fg() };
         lines.extend(labelled(Span::styled(glyph, style), &d, s2, width, 2));
+    }
+    // The newest command, when it is newer than the last post: the agent's
+    // finest-grained intent (its Bash descriptions), live between posts.
+    let newest = s
+        .agents
+        .values()
+        .filter_map(|a| a.commands.back().map(|c| (a, c)))
+        .max_by(|x, y| x.1.ts.total_cmp(&y.1.ts));
+    if let Some((a, c)) = newest
+        && m.text("doing").is_some()
+        && m.last_post.is_none_or(|p| c.ts > p + 2.0)
+        && !(s.idle() && state != State::Working)
+    {
+        let who = if a.id == crate::model::MAIN { String::new() } else { format!("{}: ", a.display_name()) };
+        let (g, st) = if c.ok { ("  ↳ ", t.dim()) } else { ("  ✗ ", t.error()) };
+        let line = Line::from(vec![
+            Span::styled(g, st),
+            Span::styled(clean(&format!("{who}{}", c.summary)), st),
+            Span::styled(format!(" · {}", ago(v.now - c.ts)), t.dim()),
+        ]);
+        lines.push(fit(line, width));
     }
     if let Some(why) = m.text("why") {
         lines.extend(labelled(Span::styled("  why ", t.dim()), why, t.dim(), width, 2));
@@ -463,7 +545,11 @@ fn progress_section(m: &Agent, now: f64, width: usize, t: &Theme) -> Option<Sect
         lines.push(fit(Line::from(vec![Span::styled("▸ ", t.accent()), Span::styled(format!("{} {}", fmt_num(done), clean(&p.unit)), t.fg())]), width));
     }
     let mut info: Vec<Span<'static>> = Vec::new();
-    let eta = p.eta.clone().or_else(|| {
+    let complete = p.total.is_some_and(|t| done >= t);
+    let eta = if complete { None } else { p.eta.clone() }.or_else(|| {
+        if complete {
+            return None;
+        }
         let r = rate?;
         let total = p.total?;
         (r > 0.0).then(|| format!("~{}", ago((total - done).max(0.0) / r * 60.0)))
@@ -472,7 +558,7 @@ fn progress_section(m: &Agent, now: f64, width: usize, t: &Theme) -> Option<Sect
         info.push(Span::styled("  eta ", t.dim()));
         info.push(Span::styled(clean(&e), t.bold()));
     }
-    let rate_text = p.rate.clone().or_else(|| rate.map(|r| format!("{} {}/min", fmt_num((r * 10.0).round() / 10.0), clean(&p.unit))));
+    let rate_text = if complete { None } else { p.rate.clone() }.or_else(|| if complete { None } else { rate.map(|r| format!("{} {}/min", fmt_num((r * 10.0).round() / 10.0), clean(&p.unit))) });
     if let Some(r) = rate_text {
         info.push(Span::styled("  rate ", t.dim()));
         info.push(Span::styled(r, t.fg()));
@@ -574,29 +660,35 @@ fn agents_section(s: &Session, now: f64, width: usize, t: &Theme) -> Option<Sect
     let mut shown = 0;
     for a in &running {
         shown += 1;
-        let branch = if shown == total { "└─" } else { "├─" };
+        let last = shown == total;
+        let branch = if last { "└─" } else { "├─" };
         let detail = a
             .text("doing")
             .map(str::to_string)
             .or_else(|| a.plan().0.iter().find(|i| i.mark == Mark::Doing).map(|i| i.text.clone()))
-            .or_else(|| a.commands.back().map(|c| c.summary.clone()))
-            .unwrap_or_else(|| "starting".into());
+            .or_else(|| a.commands.back().map(|c| format!("↳ {}", c.summary)))
+            .unwrap_or_else(|| "starting…".into());
         let age = ago(now - a.started.or(a.first_ts).unwrap_or(now));
         let fails = if a.failures > 0 { format!(" ✗{}", a.failures) } else { String::new() };
-        let right = format!(" {} {age}{fails}", timeline(a));
+        let (done, n) = {
+            let (p, _) = a.plan();
+            (p.iter().filter(|i| i.mark == Mark::Done).count(), p.len())
+        };
+        let steps = if n > 1 { format!(" {done}/{n}") } else { String::new() };
+        let right = format!("{steps} {} {age}{fails}", timeline(a));
         let left = Line::from(vec![
             Span::styled(branch, t.dim()),
             Span::styled(if a.state() == State::Waiting { "? " } else { "▶ " }, t.accent()),
             Span::styled(clean(&a.display_name()), t.bold()),
-            Span::styled("  ", t.dim()),
-            Span::styled(clean(&detail), t.fg()),
         ]);
-        let left = fit(left, width.saturating_sub(w(&right)));
+        let left = fit(left, width.saturating_sub(w(&right) + 1));
         let pad = width.saturating_sub(line_width(&left) + w(&right));
         let mut spans = left.spans;
         spans.push(Span::raw(" ".repeat(pad)));
         spans.push(Span::styled(right, if a.failures > 0 { t.error() } else { t.dim() }));
         lines.push(Line::from(spans));
+        let indent = if last { "    " } else { "│   " };
+        lines.push(fit(Line::from(vec![Span::styled(indent, t.dim()), Span::styled(clean(&detail), t.fg())]), width));
     }
     let mut fin: Vec<&&Agent> = finished;
     fin.sort_by(|a, b| b.stopped.unwrap_or(0.0).total_cmp(&a.stopped.unwrap_or(0.0)));
@@ -659,21 +751,59 @@ fn activity(s: &Session, now: f64, width: usize, t: &Theme) -> Option<Section> {
         return None;
     }
     let fails: u64 = s.agents.values().map(|a| a.failures).sum();
-    let spark = sparkline(&s.activity(now, 20).iter().map(|c| *c as f64).collect::<Vec<_>>());
-    let mut head = vec![Span::styled("tools/min ", t.dim()), Span::styled(spark, t.accent()), Span::styled(format!(" {calls} calls"), t.dim())];
+    // 20 buckets over the session so far: 5 s each for a young session, up to 5 min.
+    let span = now - s.first_ts.unwrap_or(now);
+    let bucket = (span / 20.0).clamp(5.0, 300.0);
+    let spark = sparkline(&s.activity(now, 20, bucket).iter().map(|c| *c as f64).collect::<Vec<_>>());
+    let mut head = vec![
+        Span::styled(spark, t.accent()),
+        Span::styled(format!(" {calls} tool calls, last {}", ago(bucket * 20.0)), t.dim()),
+    ];
     if fails > 0 {
         head.push(Span::styled(format!(" · ✗ {fails} failed"), t.error()));
     }
     let mut lines = vec![rule("ACTIVITY", "", width, t), fit(Line::from(head), width)];
-    // the last few commands of the main agent
-    for c in s.main().commands.iter().rev().take(3) {
+    // the last few commands of every agent
+    let mut recent: Vec<(&Agent, &crate::model::Command)> = s.agents.values().flat_map(|a| a.commands.iter().map(move |c| (a, c))).collect();
+    recent.sort_by(|x, y| y.1.ts.total_cmp(&x.1.ts));
+    for (a, c) in recent.into_iter().take(4) {
         let (g, st) = if c.ok { ("  ", t.dim()) } else { ("✗ ", t.error()) };
+        let who = if a.id == crate::model::MAIN { String::new() } else { format!("{}: ", a.display_name()) };
         lines.push(fit(
-            Line::from(vec![Span::styled(format!("{:>4} ", ago(now - c.ts)), t.dim()), Span::styled(g, st), Span::styled(clean(&c.summary), st)]),
+            Line::from(vec![
+                Span::styled(format!("{:>4} ", ago(now - c.ts)), t.dim()),
+                Span::styled(g, st),
+                Span::styled(clean(&who), t.dim()),
+                Span::styled(clean(&c.summary), if c.ok { t.fg() } else { st }),
+            ]),
             width,
         ));
     }
     Some(Section { lines, min: 2, keep: 100, fill: false })
+}
+
+fn watch_section(v: &ViewState, idle: bool, width: usize, t: &Theme) -> Option<Section> {
+    let wt = v.watch.as_ref()?;
+    let name = std::path::Path::new(&wt.path).file_name().and_then(|n| n.to_str()).unwrap_or(&wt.path).to_string();
+    let extra = match wt.age {
+        None => "not found".to_string(),
+        Some(a) if a > 20.0 && !idle => format!("no output for {}", ago(a)),
+        Some(a) => format!("{} ago", ago(a)),
+    };
+    let mut lines = vec![rule(&format!("WATCHING {}", clean(&name)), &extra, width, t)];
+    if let Some(a) = wt.age
+        && a > 20.0
+        && !idle
+    {
+        // a stalled log is worth a colour, not a shout
+        let last = lines.len() - 1;
+        lines[last] = Line::from(lines[last].spans.iter().cloned().map(|sp| Span::styled(sp.content, t.gold())).collect::<Vec<_>>());
+    }
+    for l in &wt.lines {
+        lines.push(fit(Line::from(Span::styled(format!("  {}", clean(l)), t.dim())), width));
+    }
+    let min = lines.len().min(2);
+    Some(Section { lines, min, keep: 210, fill: false })
 }
 
 fn history(s: &Session, v: &ViewState, width: usize, t: &Theme) -> Section {
@@ -685,7 +815,7 @@ fn history(s: &Session, v: &ViewState, width: usize, t: &Theme) -> Section {
     for h in items {
         let age = v.now - h.ts;
         let unseen = seen.is_none_or(|x| h.ts > x) && age < NEW_SECS;
-        let who = if h.agent == "main" { String::new() } else { format!("{}: ", s.agents.get(&h.agent).map(|a| a.display_name()).unwrap_or_default()) };
+        let who = if h.agent == "main" || h.kind == HistKind::Agent { String::new() } else { format!("{}: ", s.agents.get(&h.agent).map(|a| a.display_name()).unwrap_or_default()) };
         let base = match h.kind {
             HistKind::Failure => t.error(),
             HistKind::Ask => t.gold(),
@@ -726,6 +856,7 @@ pub fn view_lines(s: &Session, v: &ViewState, width: usize, height: usize, t: &T
     sections.push(situation(s, v, width, t));
     sections.extend(phase_line(m, width, t));
     sections.extend(progress_section(m, v.now, width, t));
+    sections.extend(watch_section(v, s.idle(), width, t));
     sections.extend(plan_section(m, width, t));
     sections.extend(investigation(m, width, t));
     sections.extend(agents_section(s, v.now, width, t));
@@ -843,7 +974,8 @@ mod tests {
         assert!(out.iter().any(|l| l.starts_with("─ PLAN") && l.contains("2/4")));
         assert!(out.iter().any(|l| l.contains("2 done · last: Search command")));
         assert!(out.iter().any(|l| l.starts_with("─ AGENTS") && l.contains("1 running · 1 done")));
-        assert!(out.iter().any(|l| l.contains("▶ keys + README  Writing the histogram")));
+        let row = out.iter().position(|l| l.contains("▶ keys + README")).expect("helper row");
+        assert!(out[row + 1].contains("Writing the histogram"), "{out:#?}");
         assert!(out.iter().any(|l| l.contains("✓ search lane")));
         assert!(out.iter().any(|l| l.contains("◆ Fuzzy matching")));
         assert!(out.iter().any(|l| l.contains("✗ 1 failed")));
@@ -935,6 +1067,52 @@ mod tests {
         assert_eq!(wrap("aa bb cc", 5, 9), vec!["aa bb", "cc"]);
         assert_eq!(wrap("one two three four", 8, 1), vec!["one two…"]);
         assert_eq!(ago(3700.0), "1h01");
+    }
+
+    #[test]
+    fn idle_after_turn_end_and_latest_command_line() {
+        let mut s = Session::from_events(
+            "s",
+            &[
+                ev(0.0, MAIN, "prompt", json!({})),
+                st(1.0, MAIN, "doing: Listing course pages"),
+                ev(30.0, MAIN, "command", json!({"tool": "Bash", "summary": "Download batches at 1, 2 and 4 parallel", "ok": true})),
+            ],
+        );
+        let out = text(&view_lines(&s, &vs(35.0), 70, 12, &Theme::default()));
+        assert!(out[1].contains("Listing course pages"));
+        assert!(out[2].contains("↳ Download batches at 1, 2 and 4 parallel · 5s"), "{out:#?}");
+        s.apply(&ev(40.0, MAIN, "turn_end", json!({})));
+        let out = text(&view_lines(&s, &vs(41.0), 70, 12, &Theme::default()));
+        assert!(out[0].contains("◇ your turn"), "{out:#?}");
+        s.apply(&ev(50.0, MAIN, "prompt", json!({})));
+        assert!(!text(&view_lines(&s, &vs(51.0), 70, 12, &Theme::default()))[0].contains("your turn"));
+    }
+
+    #[test]
+    fn watch_tail_reads_like_a_terminal() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("setup.log");
+        std::fs::write(&p, "start\nfilter 10%\rfilter 50% (2/4)\n\x1b[32mok\x1b[0m\n\n").unwrap();
+        let wt = tail_file(&p, 2, crate::store::now() + 30.0);
+        assert_eq!(wt.lines, vec!["filter 50% (2/4)", "ok"]);
+        assert!(wt.age.unwrap() >= 29.0);
+        let s = Session::from_events("s", &[st(1.0, MAIN, "doing: Waiting on setup.sh\nwatch: setup.log")]);
+        let v = ViewState { watch: Some(WatchTail { path: "setup.log".into(), ..wt }), ..vs(2.0) };
+        let out = text(&view_lines(&s, &v, 70, 14, &Theme::default()));
+        assert!(out.iter().any(|l| l.starts_with("─ WATCHING setup.log") && l.contains("no output for")), "{out:#?}");
+        assert!(out.iter().any(|l| l.contains("filter 50% (2/4)")));
+        assert!(tail_file(&d.path().join("missing"), 3, 0.0).age.is_none());
+    }
+
+    #[test]
+    fn helper_shows_its_plan_count() {
+        let s = Session::from_events(
+            "s",
+            &[ev(1.0, "a1", "agent_start", json!({"label": "search lane"})), st(2.0, "a1", "doing: Testing\nplan: [x] read; [x] write; [>] test")],
+        );
+        let out = text(&view_lines(&s, &vs(3.0), 70, 14, &Theme::default()));
+        assert!(out.iter().any(|l| l.contains("▶ search lane") && l.contains("2/3")), "{out:#?}");
     }
 
     #[test]

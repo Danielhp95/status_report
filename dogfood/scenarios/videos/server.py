@@ -5,8 +5,8 @@ import sys
 import time
 
 COURSES = {"spin-basics": 6, "flow-arts-101": 8, "anti-spin-flowers": 5, "fire-safety": 3, "advanced-isolations": 7}
-SIZE = 3 * 1024 * 1024
-RATE = 1.5 * 1024 * 1024  # bytes/s per connection
+SIZE = 12 * 1024 * 1024
+RATE = 0.4 * 1024 * 1024  # bytes/s per connection
 
 
 class H(http.server.BaseHTTPRequestHandler):

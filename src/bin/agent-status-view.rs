@@ -180,7 +180,8 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
             || w.session.agents.values().filter_map(|a| a.last_activity).any(|a| t - a < 60.0);
         if dirty || last_draw.elapsed() >= Duration::from_millis(if animating { 100 } else { 1000 }) {
             frame = frame.wrapping_add(1);
-            let v = ViewState { now: t, scroll, frame, seen_at, title: w.title.clone(), previous: w.previous.clone() };
+            let watch = agent_status::show::watch_for(&w.session, &w.meta, t);
+            let v = ViewState { now: t, scroll, frame, seen_at, title: w.title.clone(), previous: w.previous.clone(), watch };
             if let Err(e) = terminal.draw(|f| {
                 let area = f.area();
                 render::draw(f.buffer_mut(), area, &w.session, &v, &theme)

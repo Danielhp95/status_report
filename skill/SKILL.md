@@ -65,6 +65,7 @@ STATUS
 |---|---|---|
 | `ask` | `question? \| guess: … \| default: …` | the loud **NEEDS YOU** band; clear it with `ask: -` once answered |
 | `progress` | `n/m unit`, with optional `\| eta: 4m` | a bar, a rate and an ETA, for countable work only |
+| `watch` | a log file a background job writes (`watch: setup.log`) | the pane tails its last lines live, and says when it goes quiet: no need to post every percent |
 | `phase` | `plan > [build] > review > ship` | a step pipeline; the brackets mark where you are |
 | `plan` | `- [x]` done, `- [>]` doing, `- [ ]` todo, `- [!]` blocked, `- [?]` waiting on the user | a checklist with done items collapsed |
 | `question` / `hypothesis` / `confidence` | the question you're answering, your current best guess, and how sure you are and what would settle it | the investigation panel |

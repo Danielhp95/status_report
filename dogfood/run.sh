@@ -24,10 +24,15 @@ server_pid=""
 if [ -f "$work/server.py" ]; then
   python3 "$work/server.py" 8765 & server_pid=$!
 fi
+mkdir -p "$out/cfg"
+ln -sf "$HOME/.claude/.credentials.json" "$out/cfg/.credentials.json"
+cp "$HOME/.claude.json" "$out/cfg/.claude.json"
 cat > "$out/session.sh" <<EOF
 #!/usr/bin/env bash
 cd "$work"
 export PATH="$bin:\$PATH" AGENT_STATUS_DIR="$state"
+# a private Claude config: credentials only, so no installed skills or CLAUDE.md leak in
+export CLAUDE_CONFIG_DIR="$out/cfg"
 claude -p --model "$model" --settings "$out/settings.json" \\
   --append-system-prompt "\$(cat "$repo/nix/context.md")" \\
   --allowedTools "Bash,Read,Write,Edit,Agent,Glob,Grep,TodoWrite" \\

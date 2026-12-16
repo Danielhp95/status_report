@@ -47,6 +47,42 @@ pub fn tool_summary(tool: &str, input: &Value, response: &Value) -> (String, boo
     (cap(if text.is_empty() { short.to_string() } else { text }), ok)
 }
 
+/// A Bash command that only posts a status or opens the pane (no other work).
+pub fn status_only(cmd: &str) -> bool {
+    if !cmd.contains("agent-status") {
+        return false;
+    }
+    // drop heredoc bodies: from `<<'X'`/`<<X`/`<<"X"` up to the line `X`
+    let mut rest = Vec::new();
+    let mut delim: Option<String> = None;
+    for line in cmd.lines() {
+        if let Some(d) = &delim {
+            if line.trim() == d {
+                delim = None;
+            }
+            continue;
+        }
+        if let Some(i) = line.find("<<") {
+            let after = line[i + 2..].trim_start_matches('-').trim();
+            let word: String = after.chars().filter(|c| !matches!(c, '\'' | '"')).take_while(|c| !c.is_whitespace()).collect();
+            if !word.is_empty() {
+                delim = Some(word);
+            }
+            rest.push(line[..i].to_string());
+        } else {
+            rest.push(line.to_string());
+        }
+    }
+    rest.join("\n")
+        .split(['\n', ';', '&', '|'])
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .all(|seg| {
+            let seg = seg.trim_start_matches("export ").trim();
+            seg.starts_with("agent-status") || seg.contains("/agent-status") || seg.starts_with("AGENT_STATUS_") || seg == "true" || seg.starts_with("echo ")
+        })
+}
+
 fn obj(pairs: &[(&str, Value)]) -> Map<String, Value> {
     pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
 }
@@ -155,7 +191,7 @@ fn post_tool(session: &str, agent: &str, payload: &Value, meta: &Map<String, Val
     let tool = s(payload, "tool_name").unwrap_or("tool");
     let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
     let response = payload.get("tool_response").cloned().unwrap_or(Value::Null);
-    let own = tool == "Bash" && s(&input, "command").is_some_and(|c| c.contains("agent-status"));
+    let own = tool == "Bash" && s(&input, "command").is_some_and(status_only);
     if tool == "TodoWrite" {
         if let Some(todos) = input.get("todos") {
             let _ = store.append(session, agent, "todo", json!({"todos": todos}), Some(ctx.now));
@@ -344,6 +380,15 @@ mod tests {
         let t = t();
         assert!(handle("Stop", &json!({"session_id": "../x"}), &Ctx { store: &t.store, env: &env, now: 1.0 }).is_none());
         assert!(t.store.sessions().is_empty());
+    }
+
+    #[test]
+    fn status_only_commands() {
+        assert!(status_only("agent-status <<'STATUS'\ndoing: x\nSTATUS"));
+        assert!(status_only("export AGENT_STATUS_SESSION=s AGENT_STATUS_AGENT=main;\nagent-status open && agent-status <<'S'\ngoal: g\nS\n"));
+        assert!(!status_only("cat > cli.py <<'EOF'\nprint(1)\nEOF\nagent-status <<'S'\ndoing: x\nS"));
+        assert!(!status_only("pytest -q; agent-status <<'S'\ndoing: x\nS"));
+        assert!(!status_only("ls"));
     }
 
     #[test]

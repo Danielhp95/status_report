@@ -12,8 +12,11 @@ pub const LIST_KEYS: &[&str] = &["plan", "evidence", "calls", "facts", "plots"];
 /// Keys with a single text value.
 pub const TEXT_KEYS: &[&str] = &[
     "goal", "doing", "why", "next", "state", "confidence", "ask", "progress", "phase", "question",
-    "hypothesis",
+    "hypothesis", "watch",
 ];
+/// Values that mean "nothing" for keys where nothing is the absence of the key.
+const EMPTY_WORDS: &[&str] = &["none", "no", "n/a", "na", "nothing", "-", "null", "nil", "(none)"];
+const CLEAR_ON_EMPTY: &[&str] = &["ask", "question", "hypothesis", "watch", "progress", "phase"];
 const ALIASES: &[(&str, &str)] = &[
     ("headline", "doing"),
     ("now", "doing"),
@@ -155,9 +158,12 @@ fn put(patch: &mut Patch, key: String, value: Field) {
                 patch.set.insert("progress".into(), Field::Text(progress));
             }
         }
+        k if CLEAR_ON_EMPTY.contains(&k) && value.text().is_some_and(|t| EMPTY_WORDS.contains(&t.trim().to_ascii_lowercase().as_str())) => {
+            patch.clear.push(key);
+        }
         k if TEXT_KEYS.contains(&k) || LIST_KEYS.contains(&k) => {
             let value = match (LIST_KEYS.contains(&k), value) {
-                (true, Field::Text(t)) => Field::List(vec![t]),
+                (true, Field::Text(t)) => Field::List(split_inline(&t)),
                 (false, Field::List(items)) => Field::Text(items.join("; ")),
                 (_, v) => v,
             };
@@ -178,6 +184,38 @@ fn put(patch: &mut Patch, key: String, value: Field) {
             }
         }
     }
+}
+
+/// `[x] a; [ ] b` or `[x] a [ ] b` written on one line → separate items.
+fn split_inline(text: &str) -> Vec<String> {
+    let mut items: Vec<String> = Vec::new();
+    for part in text.split(';') {
+        let part = part.trim();
+        if !part.starts_with('[') {
+            if !part.is_empty() {
+                items.push(part.to_string());
+            }
+            continue;
+        }
+        // split before each checkbox marker that isn't at the start
+        let mut cur = String::new();
+        let chars: Vec<char> = part.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let rest: String = chars[i..chars.len().min(i + 3)].iter().collect();
+            let is_mark = chars[i] == '[' && rest.len() == 3 && rest.ends_with(']') && i > 0 && chars[i - 1] == ' ';
+            if is_mark && !cur.trim().is_empty() {
+                items.push(cur.trim().to_string());
+                cur.clear();
+            }
+            cur.push(chars[i]);
+            i += 1;
+        }
+        if !cur.trim().is_empty() {
+            items.push(cur.trim().to_string());
+        }
+    }
+    items
 }
 
 fn parse_json(obj: &Map<String, Value>) -> Patch {
@@ -338,15 +376,21 @@ pub struct Progress {
 
 pub fn progress(text: &str) -> Progress {
     let mut p = Progress::default();
-    let mut parts = text.split('|');
+    let mut parts = text.split(['|', ',', ';', '·']);
     let head = parts.next().unwrap_or("").trim();
     for opt in parts {
-        if let Some((k, v)) = opt.split_once(':') {
-            match k.trim().to_ascii_lowercase().as_str() {
-                "eta" => p.eta = Some(v.trim().to_string()),
-                "rate" | "speed" => p.rate = Some(v.trim().to_string()),
-                _ => {}
-            }
+        let opt = opt.trim();
+        let (k, v) = match opt.split_once(':') {
+            Some((k, v)) if !k.trim().contains(' ') => (k.trim().to_ascii_lowercase(), v.trim()),
+            _ => match opt.split_once(' ') {
+                Some((k, v)) => (k.trim().to_ascii_lowercase(), v.trim()),
+                None => (opt.to_ascii_lowercase(), ""),
+            },
+        };
+        match k.as_str() {
+            "eta" if !v.is_empty() => p.eta = Some(v.to_string()),
+            "rate" | "speed" if !v.is_empty() => p.rate = Some(v.to_string()),
+            _ => {}
         }
     }
     // "12/29 videos", "12 of 29 videos", "40%", "312 videos"
@@ -472,8 +516,20 @@ mod tests {
     }
 
     #[test]
+    fn inline_lists_split() {
+        let p = parse("plan: [x] baseline; [ ] CLI skeleton; [>] search\n");
+        assert_eq!(p.set["plan"].list(), &["[x] baseline", "[ ] CLI skeleton", "[>] search"]);
+        let p = parse("plan: [x] one [ ] two\n");
+        assert_eq!(p.set["plan"].list().len(), 2);
+        let p = parse("calls: use [x] marks sparingly\n");
+        assert_eq!(p.set["calls"].list().len(), 1);
+    }
+
+    #[test]
     fn empty_key_clears() {
         assert_eq!(parse("ask:\n").clear, vec!["ask"]);
+        assert_eq!(parse("ask: none\nquestion: N/A\n").clear, vec!["ask", "question"]);
+        assert_eq!(parse("next: nothing\n").set["next"], Field::Text("nothing".into()));
     }
 
     #[test]
@@ -486,6 +542,9 @@ mod tests {
         assert_eq!(progress("12 of 30 files").total, Some(30.0));
         assert_eq!(progress("312 videos").total, None);
         assert_eq!(progress("NaN/inf x").done, None);
+        let p = progress("84/400 MB, ETA ~23:41:50");
+        assert_eq!((p.unit.as_str(), p.eta.as_deref()), ("MB", Some("~23:41:50")));
+        assert_eq!(progress("400/400 MB, complete").unit, "MB");
     }
 
     #[test]
