@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-status"
+dynamic = ["version"]
+description = "A live status pane for Claude Code sessions: the agent's own status, its helpers and a history"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+agent-status = "status_report.cli:main"
+
+[tool.setuptools]
+packages = ["status_report"]
+
+[tool.setuptools.dynamic]
+version = { attr = "status_report.__version__" }
