@@ -259,3 +259,98 @@ def block_lines(block, width, commands):
     """One block as lines no wider than width. commands: this agent's command events, newest last."""
     fn = BLOCKS.get(block.get("type"), _unknown)
     return [fit(line, width) for line in fn(block, width, commands)]
+
+
+def ago(ts, now):
+    t = parse_iso(ts)
+    if t is None:
+        return None
+    s = max(0, int(now - t))
+    return f"{s}s" if s < 60 else f"{s // 60}m" if s < 3600 else f"{s // 3600}h"
+
+
+def rule(title, width):
+    head = f"── {title} "
+    return fit([("dim", head + "─" * max(0, width - cell_width(head)))], width)
+
+
+def _header(view, width, now):
+    left = [("bold", clean(view.title))]
+    for part in (view.main.preset, view.phase):
+        if part:
+            left.append(("dim", f" · {clean(part)}"))
+    when = ago(view.main.last_post, now)
+    right = f"updated {when} ago" if when else "no status yet"
+    room = width - cell_width(right) - 1
+    if room < 8:
+        return fit(left, width)
+    left = fit(left, room)
+    return left + [("fg", " " * (width - line_width(left) - cell_width(right))), ("dim", right)]
+
+
+def _helper_lines(helpers, width):
+    out = []
+    for h in helpers:
+        if h.kind == "agent" and h.running:
+            detail = h.headline or h.last_command or "starting"
+            out.append(fit([("accent", "● "), ("fg", clean(h.label)), ("dim", "  " + clean(detail))], width))
+    groups = {}
+    for h in helpers:
+        if h.kind == "workflow":
+            groups.setdefault(h.group, []).append(h)
+    for group, members in groups.items():
+        running = sum(h.running for h in members)
+        out.append(fit([("gold", "◆ "), ("fg", clean(group)),
+                        ("dim", f"  {running} running · {len(members) - running} done")], width))
+    finished = [h for h in helpers if h.kind == "agent" and not h.running]
+    if len(finished) > 3:
+        out.append([("dim", f"◦ {len(finished)} finished")])
+    else:
+        out += [fit([("dim", f"◦ {clean(h.label)} done")], width) for h in finished]
+    nested = sum(h.kind == "nested" for h in helpers)
+    if nested:
+        out.append([("dim", f"· {nested} nested")])
+    return out
+
+
+def _history_line(item, width):
+    if item.kind == "divider":
+        return rule(item.text, width)
+    when = hhmm(item.ts) + " "
+    if item.is_new:
+        return fit([("dim", when), ("new", "★ "), ("new", clean(item.text))], width)
+    style = "fg" if item.kind == "status" else "dim"
+    return fit([("dim", when), ("fg", "  "), (style, clean(item.text))], width)
+
+
+def view_lines(view, width, height, scroll, now):
+    """The whole view: header, the main agent's status, helpers, then history; exactly height lines."""
+    width, height = max(width, 1), max(height, 0)
+    out = [_header(view, width, now)] if height else []
+
+    main = []
+    for b in view.main.blocks:
+        if isinstance(b, dict):
+            main += block_lines(b, width, view.main.commands)
+    cap = max(1, height - 4)
+    if len(main) > cap:
+        hidden = len(main) - (cap - 1)
+        main = main[:cap - 1] + [[("dim", f"… {hidden} more lines")]]
+    out += main
+
+    helpers = _helper_lines(view.helpers, width) if view.helpers else []
+    if helpers:
+        room = height - len(out) - 3
+        if room >= 2:
+            if len(helpers) > room - 1:
+                helpers = helpers[:room - 2] + [[("dim", f"… {len(helpers) - room + 2} more")]]
+            out += [rule("helpers", width)] + helpers
+
+    if height - len(out) >= 2:
+        out.append(rule("history (k/j)", width))
+        rows = height - len(out)
+        start = max(0, min(scroll, max(0, len(view.history) - rows)))
+        out += [_history_line(item, width) for item in view.history[start:start + rows]]
+
+    out = out[:height]
+    return out + [[] for _ in range(height - len(out))]
