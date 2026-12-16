@@ -105,7 +105,7 @@ An agent's status is the fold of its `status` patches.
 ## Installing (Nix)
 
 ```nix
-inputs.agent-status.url = "git+file:///home/dani/Projects/status_report";
+inputs.agent-status.url = "github:Danielhp95/status_report";
 # home-manager: the package and the skill
 imports = [ inputs.agent-status.homeManagerModules.default ];
 programs.agent-status.enable = true;
