@@ -30,6 +30,8 @@ pub struct Agent {
     pub agent_type: Option<String>,
     pub label: Option<String>,
     pub fields: BTreeMap<String, Field>,
+    /// When each field was last set.
+    pub set_at: BTreeMap<String, f64>,
     pub first_ts: Option<f64>,
     pub last_post: Option<f64>,
     pub last_activity: Option<f64>,
@@ -315,6 +317,7 @@ impl Session {
             a.fields.remove(k);
         }
         for (k, v) in patch.set {
+            a.set_at.insert(k.clone(), ts);
             a.fields.insert(k, v);
         }
         // done:/start: tick plan items by prefix (case-insensitive)

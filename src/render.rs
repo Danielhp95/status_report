@@ -375,7 +375,9 @@ fn header(s: &Session, v: &ViewState, width: usize, t: &Theme) -> Section {
     let active = last_activity(s);
     let idle = s.idle() && !s.helpers().any(|a| a.running());
     let alive = active.is_some_and(|a| v.now - a < 60.0) && state == State::Working;
-    let (g, word) = if idle && state == State::Working {
+    let (g, word) = if state == State::Waiting && m.text("ask").is_none() {
+        (Span::styled("…", t.gold()), Span::styled("waiting", t.gold()))
+    } else if idle && state == State::Working {
         (Span::styled("◇", t.bold()), Span::styled("your turn", t.bold()))
     } else {
         state_glyph(state, alive, v.frame, t)
@@ -557,7 +559,11 @@ fn progress_section(m: &Agent, now: f64, count: Option<f64>, width: usize, t: &T
     };
     if let Some(total) = p.total.filter(|t| *t > 0.0) {
         let frac = done / total;
-        let label = format!(" {:>3.0}%  {}/{} {}", (frac * 100.0).clamp(0.0, 999.0), fmt_num(done), fmt_num(total), clean(&p.unit));
+        let stale = match (count, m.set_at.get("progress")) {
+            (None, Some(at)) if now - at > 45.0 && done < total => format!(" · as of {} ago", ago(now - at)),
+            _ => String::new(),
+        };
+        let label = format!(" {:>3.0}%  {}/{} {}{stale}", (frac * 100.0).clamp(0.0, 999.0), fmt_num(done), fmt_num(total), clean(&p.unit));
         let bw = width.saturating_sub(w(&label) + 2).clamp(6, 40);
         let (filled, empty) = bar(frac, bw);
         lines.push(fit(
@@ -692,6 +698,10 @@ fn agents_section(s: &Session, now: f64, width: usize, t: &Theme) -> Option<Sect
             .or_else(|| a.plan().0.iter().find(|i| i.mark == Mark::Doing).map(|i| i.text.clone()))
             .or_else(|| a.commands.back().map(|c| format!("↳ {}", c.summary)))
             .unwrap_or_else(|| "starting…".into());
+        let detail = match a.running_cmds.last() {
+            Some((_, ts, summary)) if a.last_post.is_none_or(|p| *ts > p) && now - ts >= 2.0 => format!("⧗ {summary} · {}", ago(now - ts)),
+            _ => detail,
+        };
         let age = ago(now - a.started.or(a.first_ts).unwrap_or(now));
         let fails = if a.failures > 0 { format!(" ✗{}", a.failures) } else { String::new() };
         let (done, n) = {
@@ -1150,6 +1160,17 @@ mod tests {
         let out = text(&view_lines(&s, &v, 70, 14, &Theme::default()));
         assert!(out[2].contains("⧗ Download the remaining 17 videos · running 45s"), "{out:#?}");
         assert!(out.iter().any(|l| l.contains("20/29 videos")), "{out:#?}");
+    }
+
+    #[test]
+    fn waiting_without_ask_is_not_on_you_and_stale_progress_says_so() {
+        let s = Session::from_events("s", &[st(1.0, MAIN, "doing: Waiting on helpers\nstate: waiting\nprogress: 0/1200 MB")]);
+        let out = text(&view_lines(&s, &vs(100.0), 70, 12, &Theme::default()));
+        assert!(out[0].contains("… waiting") && !out[0].contains("on you"), "{out:#?}");
+        assert!(out.iter().any(|l| l.contains("0/1200 MB · as of 1m ago")), "{out:#?}");
+        let s = Session::from_events("s", &[ev(1.0, "a1", "agent_start", json!({"label": "keys"})), ev(2.0, "a1", "command_start", json!({"summary": "pytest -q"}))]);
+        let out = text(&view_lines(&s, &vs(12.0), 70, 12, &Theme::default()));
+        assert!(out.iter().any(|l| l.contains("⧗ pytest -q · 10s")), "{out:#?}");
     }
 
     #[test]

@@ -57,7 +57,7 @@ STATUS
 | `doing` | what you're doing now, in the present progressive ("Downloading…", "Checking…"). This is the bold line the user reads first. |
 | `why` | why you're doing this, in one clause (the reason, not the method) |
 | `next` | what comes after this |
-| `state` | `working`, `waiting`, `blocked` or `done` |
+| `state` | `working`, `waiting` (on something else: helpers, a job), `blocked` or `done`; when you wait on the user, use `ask` instead |
 
 **When it applies:**
 
