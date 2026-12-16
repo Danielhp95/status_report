@@ -155,11 +155,14 @@ pub fn snapshot_cmd(store: &Store, args: &[String], stdout: &mut dyn Write, stde
 pub fn show_cmd(store: &Store, args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let mut session = None;
     let (mut width, mut height) = (80usize, 40usize);
+    let mut classic = std::env::var("AGENT_STATUS_STYLE").is_ok_and(|s| s == "classic");
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-w" | "--width" => width = it.next().and_then(|x| x.parse().ok()).unwrap_or(width),
             "-H" | "--height" => height = it.next().and_then(|x| x.parse().ok()).unwrap_or(height),
+            "--classic" => classic = true,
+            "--gloss" => classic = false,
             other => session = Some(other.to_string()),
         }
     }
@@ -172,7 +175,13 @@ pub fn show_cmd(store: &Store, args: &[String], stdout: &mut dyn Write, stderr: 
         return 1;
     }
     let (s, v) = load(store, &session, now());
-    let _ = writeln!(stdout, "{}", render::plain(&s, &v, width.clamp(20, 400), height.clamp(4, 400)));
+    let (width, height) = (width.clamp(20, 400), height.clamp(4, 400));
+    let text = if classic {
+        render::plain(&s, &v, width, height)
+    } else {
+        crate::gloss::plain(&crate::viewmodel::build(&s, &v), width, height)
+    };
+    let _ = writeln!(stdout, "{text}");
     0
 }
 

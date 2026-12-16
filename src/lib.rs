@@ -6,6 +6,7 @@
 
 pub mod cli;
 pub mod format;
+pub mod gloss;
 pub mod hooks;
 pub mod model;
 pub mod render;

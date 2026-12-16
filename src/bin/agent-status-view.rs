@@ -123,6 +123,8 @@ fn main() {
 
 fn run(store: Store, id: String) -> std::io::Result<()> {
     let theme = Theme::load(&theme_path());
+    // AGENT_STATUS_STYLE=classic: the first v2 look; otherwise the gloss look
+    let classic = std::env::var("AGENT_STATUS_STYLE").is_ok_and(|s| s == "classic");
     let (tx, rx) = mpsc::channel::<Msg>();
 
     let ftx = tx.clone();
@@ -199,7 +201,12 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
             };
             if let Err(e) = terminal.draw(|f| {
                 let area = f.area();
-                render::draw(f.buffer_mut(), area, &w.session, &v, &theme)
+                if classic {
+                    render::draw(f.buffer_mut(), area, &w.session, &v, &theme)
+                } else {
+                    let vm = agent_status::viewmodel::build(&w.session, &v);
+                    agent_status::gloss::draw(f.buffer_mut(), area, &vm, scroll, frame, &theme)
+                }
             }) {
                 break Err(e);
             }

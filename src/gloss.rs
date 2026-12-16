@@ -1,0 +1,644 @@
+//! The "gloss" look: the same view model as `render`, laid out in the visual
+//! language of Charm's Lip Gloss: a status pill, rounded cards, a gradient
+//! progress bar, accent-ruled section titles, generous padding.
+
+use crate::render::{Theme, ago, clean, fit, line_width, sparkline, w, wrap};
+use crate::viewmodel::{Cmd, ViewModel};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+struct Block {
+    lines: Vec<Line<'static>>,
+    /// Lines that must stay (a card's borders count).
+    min: usize,
+    /// Lower is dropped first when space is short.
+    keep: u8,
+    fill: bool,
+}
+
+fn st(c: Color) -> Style {
+    Style::default().fg(c)
+}
+
+fn mix(a: Color, b: Color, t: f64) -> Color {
+    match (a, b) {
+        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+            let l = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * t.clamp(0.0, 1.0)).round() as u8;
+            Color::Rgb(l(r1, r2), l(g1, g2), l(b1, b2))
+        }
+        _ => a,
+    }
+}
+
+/// A rounded card: `╭─ title ───╮ │ line │ ╰──╯`, content padded by one column.
+fn card(title: &str, right: &str, body: Vec<Line<'static>>, width: usize, border: Color, title_style: Style) -> Vec<Line<'static>> {
+    let inner = width.saturating_sub(4);
+    let b = st(border);
+    let head_t = if title.is_empty() { String::new() } else { format!(" {title} ") };
+    let head_r = if right.is_empty() { String::new() } else { format!(" {right} ") };
+    let fill = width.saturating_sub(2 + 1 + w(&head_t) + w(&head_r) + 1);
+    let mut out = vec![Line::from(vec![
+        Span::styled("╭─", b),
+        Span::styled(head_t, title_style),
+        Span::styled("─".repeat(fill), b),
+        Span::styled(head_r, st(border)),
+        Span::styled("─╮", b),
+    ])];
+    for l in body {
+        let l = fit(l, inner);
+        let pad = inner.saturating_sub(line_width(&l));
+        let mut spans = vec![Span::styled("│ ", b)];
+        spans.extend(l.spans);
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(Span::styled(" │", b));
+        out.push(Line::from(spans));
+    }
+    out.push(Line::from(vec![Span::styled("╰", b), Span::styled("─".repeat(width.saturating_sub(2)), b), Span::styled("╯", b)]));
+    out.into_iter().map(|l| fit(l, width)).collect()
+}
+
+/// An open section: an accent bar, a bold title and a dim count, then indented lines.
+fn section(title: &str, right: &str, body: Vec<Line<'static>>, width: usize, t: &Theme) -> Vec<Line<'static>> {
+    let mut out = vec![fit(
+        Line::from(vec![
+            Span::styled("▌ ", st(t.accent)),
+            Span::styled(title.to_string(), st(t.fg).add_modifier(Modifier::BOLD)),
+            Span::styled(if right.is_empty() { String::new() } else { format!("  {right}") }, st(t.dim)),
+        ]),
+        width,
+    )];
+    for l in body {
+        let mut spans = vec![Span::raw("  ")];
+        spans.extend(l.spans);
+        out.push(fit(Line::from(spans), width));
+    }
+    out
+}
+
+fn wrapped(prefix: Span<'static>, text: &str, style: Style, width: usize, max: usize) -> Vec<Line<'static>> {
+    let pw = w(&prefix.content);
+    wrap(text, width.saturating_sub(pw).max(4), max)
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| Line::from(vec![if i == 0 { prefix.clone() } else { Span::raw(" ".repeat(pw)) }, Span::styled(l, style)]))
+        .collect()
+}
+
+fn cmd_line(glyph: &str, c: &Cmd, verb: &str, t: &Theme) -> Line<'static> {
+    let who = if c.who.is_empty() { String::new() } else { format!("{} › ", c.who) };
+    let (gs, ts) = if c.ok { (st(t.accent), st(t.fg)) } else { (st(t.error), st(t.error)) };
+    Line::from(vec![
+        Span::styled(format!("{glyph} "), gs),
+        Span::styled(clean(&who), st(t.dim)),
+        Span::styled(clean(&c.summary), ts),
+        Span::styled(format!("  {verb}{}", ago(c.age_s)), st(t.dim)),
+    ])
+}
+
+fn header(vm: &ViewModel, frame: usize, width: usize, t: &Theme) -> Block {
+    let h = &vm.header;
+    let (icon, word, bg) = match h.state.as_str() {
+        "working" if h.alive => (SPINNER[frame % SPINNER.len()], "WORKING", t.accent),
+        "working" => ("▶", "WORKING", t.accent),
+        "waiting_on_you" => ("?", "NEEDS YOU", t.gold),
+        "waiting" => ("…", "WAITING", mix(t.gold, t.bg, 0.35)),
+        "your_turn" => ("◇", "YOUR TURN", t.fg),
+        "blocked" => ("■", "BLOCKED", t.error),
+        "done" => ("✓", "DONE", t.sage),
+        "failed" => ("✗", "FAILED", t.error),
+        _ => ("·", "IDLE", t.dim),
+    };
+    let pill = Style::default().fg(t.bg).bg(bg).add_modifier(Modifier::BOLD);
+    let mut left = vec![
+        Span::styled(format!(" {icon} {word} "), pill),
+        Span::raw("  "),
+        Span::styled(clean(&vm.title), st(t.fg).add_modifier(Modifier::BOLD)),
+    ];
+    if let Some(e) = h.elapsed_s {
+        left.push(Span::styled(format!("  {}", ago(e)), st(t.dim)));
+    }
+    let right = match (h.quiet_s, h.last_post_age_s) {
+        (Some(q), _) => Span::styled(format!("quiet {}", ago(q)), st(t.gold)),
+        (None, Some(p)) => Span::styled(format!("posted {} ago", ago(p)), st(t.dim)),
+        (None, None) => Span::styled("no status yet", st(t.dim)),
+    };
+    let rw = w(&right.content);
+    let left = fit(Line::from(left), width.saturating_sub(rw + 1));
+    let mut spans = left.spans.clone();
+    let pad = width.saturating_sub(line_width(&left) + rw);
+    if width > rw + 12 {
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(right);
+    }
+    Block { lines: vec![Line::from(spans), Line::default()], min: 1, keep: 255, fill: false }
+}
+
+fn ask(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
+    let a = vm.ask.as_ref()?;
+    let inner = width.saturating_sub(4);
+    let mut body = wrapped(Span::raw(""), &a.question, st(t.gold).add_modifier(Modifier::BOLD), inner, 3);
+    let mut tail = Vec::new();
+    if let Some(g) = &a.guess {
+        tail.push(Span::styled("my guess ", st(t.dim)));
+        tail.push(Span::styled(clean(g), st(t.fg)));
+    }
+    if let Some(d) = &a.default {
+        tail.push(Span::styled(if tail.is_empty() { "if no answer " } else { "  ·  if no answer " }, st(t.dim)));
+        tail.push(Span::styled(clean(d), st(t.fg)));
+    }
+    if !tail.is_empty() {
+        body.push(Line::from(tail));
+    }
+    let lines = card("? needs you", "", body, width, t.gold, Style::default().fg(t.bg).bg(t.gold).add_modifier(Modifier::BOLD));
+    let n = lines.len();
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 250, fill: false })
+}
+
+fn now_card(vm: &ViewModel, width: usize, t: &Theme) -> Block {
+    let inner = width.saturating_sub(4);
+    let mut body: Vec<Line<'static>> = Vec::new();
+    if let Some(g) = &vm.goal {
+        body.extend(wrapped(Span::styled("◎ ", st(t.dim)), g, st(t.dim).add_modifier(Modifier::ITALIC), inner, 2));
+    }
+    if let Some(d) = &vm.doing {
+        let (g, gs) = match vm.header.state.as_str() {
+            "done" => ("✓ ", st(t.sage)),
+            "failed" => ("✗ ", st(t.error)),
+            "blocked" => ("■ ", st(t.error)),
+            _ => ("▶ ", st(t.accent)),
+        };
+        let style = if d.posted { st(t.fg).add_modifier(Modifier::BOLD) } else { st(t.fg) };
+        body.extend(wrapped(Span::styled(g, gs.add_modifier(Modifier::BOLD)), &d.text, style, inner, 3));
+    }
+    if let Some(c) = &vm.running {
+        body.push(cmd_line("  ⧗", c, "running ", t));
+    } else if let Some(c) = &vm.latest {
+        body.push(cmd_line(if c.ok { "  ↳" } else { "  ✗" }, c, "", t));
+    }
+    if let Some(why) = &vm.why {
+        body.extend(wrapped(Span::styled("  because ", st(t.dim)), why, st(t.dim), inner, 2));
+    }
+    if let Some(c) = &vm.confidence {
+        body.extend(wrapped(Span::styled("  sure? ", st(t.dim)), c, st(t.dim), inner, 1));
+    }
+    if let Some(n) = &vm.next {
+        body.extend(wrapped(Span::styled("  next → ", st(t.accent)), n, st(t.fg), inner, 2));
+    }
+    if let Some(p) = &vm.phase {
+        let mut spans = vec![Span::raw("  ")];
+        for (i, step) in p.steps.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(" ── ", st(t.dim)));
+            }
+            let (g, s) = match p.current {
+                _ if p.all_done => ("●", st(t.sage)),
+                Some(c) if i < c => ("●", st(t.sage)),
+                Some(c) if i == c => ("◉", st(t.accent).add_modifier(Modifier::BOLD)),
+                _ => ("○", st(t.dim)),
+            };
+            spans.push(Span::styled(format!("{g} "), s));
+            spans.push(Span::styled(clean(step), if p.current == Some(i) && !p.all_done { st(t.fg).add_modifier(Modifier::BOLD) } else { st(t.dim) }));
+        }
+        let line = Line::from(spans);
+        if line_width(&line) <= inner {
+            body.push(Line::default());
+            body.push(line);
+        } else if let Some(c) = p.current {
+            body.push(Line::from(vec![
+                Span::styled(format!("  step {}/{} ", c + 1, p.steps.len()), st(t.dim)),
+                Span::styled(clean(&p.steps[c.min(p.steps.len().saturating_sub(1))]), st(t.accent).add_modifier(Modifier::BOLD)),
+            ]));
+        }
+    }
+    if body.is_empty() {
+        body.push(Line::from(Span::styled(vm.hint.clone().unwrap_or_default(), st(t.dim))));
+    }
+    let lines = card("now", "", body, width, t.dim, st(t.dim));
+    Block { min: lines.len().min(5), lines, keep: 240, fill: false }
+}
+
+fn progress(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
+    let p = vm.progress.as_ref()?;
+    let mut body = Vec::new();
+    let num = |x: f64| if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x:.1}") };
+    match (p.frac, p.total) {
+        (Some(frac), Some(total)) => {
+            let label = format!(" {:>3.0}%", frac * 100.0);
+            let bw = width.saturating_sub(4 + w(&label)).clamp(8, 48);
+            let filled = (frac * bw as f64).round() as usize;
+            let mut spans: Vec<Span<'static>> = (0..bw)
+                .map(|i| {
+                    if i < filled {
+                        Span::styled("█", st(mix(t.accent, t.gold, i as f64 / bw.max(1) as f64)))
+                    } else {
+                        Span::styled("░", st(mix(t.dim, t.bg, 0.55)))
+                    }
+                })
+                .collect();
+            spans.push(Span::styled(label, st(t.fg).add_modifier(Modifier::BOLD)));
+            body.push(Line::from(spans));
+            let mut info = vec![Span::styled(format!("{}/{} {}", num(p.done), num(total), clean(&p.unit)), st(t.fg))];
+            if p.live {
+                info.push(Span::styled(" (live)", st(t.dim)));
+            }
+            if let Some(s) = p.stale_s {
+                info.push(Span::styled(format!("  as of {} ago", ago(s)), st(t.gold)));
+            }
+            if let Some(e) = &p.eta {
+                info.push(Span::styled("  eta ", st(t.dim)));
+                info.push(Span::styled(clean(e), st(t.fg).add_modifier(Modifier::BOLD)));
+            }
+            if let Some(r) = &p.rate {
+                info.push(Span::styled(format!("  {}", clean(r)), st(t.dim)));
+            }
+            if !p.spark.is_empty() {
+                info.push(Span::styled(format!("  {}", sparkline(&p.spark)), st(t.accent)));
+            }
+            body.push(Line::from(info));
+        }
+        _ => body.push(Line::from(vec![Span::styled("▸ ", st(t.accent)), Span::styled(format!("{} {}", num(p.done), clean(&p.unit)), st(t.fg))])),
+    }
+    let lines = section("PROGRESS", "", body, width, t);
+    let n = lines.len();
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 220, fill: false })
+}
+
+fn watch(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
+    let wt = vm.watch.as_ref()?;
+    let name = std::path::Path::new(&wt.path).file_name().and_then(|n| n.to_str()).unwrap_or(&wt.path).to_string();
+    let right = match wt.age_s {
+        None => "not found".to_string(),
+        Some(a) if wt.stalled => format!("no output for {}", ago(a)),
+        Some(a) => format!("{} ago", ago(a)),
+    };
+    let body: Vec<Line<'static>> = wt.lines.iter().map(|l| Line::from(Span::styled(clean(l), st(t.dim)))).collect();
+    let border = if wt.stalled { t.gold } else { mix(t.dim, t.bg, 0.4) };
+    let lines = card(&format!("tail {}", clean(&name)), &right, body, width, border, st(if wt.stalled { t.gold } else { t.dim }));
+    let n = lines.len().min(3);
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 210, fill: false })
+}
+
+fn plan(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
+    let p = vm.plan.as_ref()?;
+    let mut body = Vec::new();
+    let done: Vec<_> = p.items.iter().filter(|i| i.mark == "done").collect();
+    if let Some(last) = done.last() {
+        let text = if done.len() == 1 { clean(&last.text) } else { format!("{} done · last: {}", done.len(), clean(&last.text)) };
+        body.push(Line::from(vec![Span::styled("✓ ", st(t.sage)), Span::styled(text, st(t.dim))]));
+    }
+    for i in p.items.iter().filter(|i| i.mark != "done") {
+        let (g, gs, ts) = match i.mark.as_str() {
+            "doing" => ("▶ ", st(t.accent).add_modifier(Modifier::BOLD), st(t.fg).add_modifier(Modifier::BOLD)),
+            "blocked" => ("■ ", st(t.error), st(t.fg)),
+            "waiting" => ("? ", st(t.gold), st(t.gold)),
+            "failed" => ("✗ ", st(t.error), st(t.fg)),
+            _ => ("○ ", st(t.dim), st(t.fg)),
+        };
+        body.extend(wrapped(Span::styled(g, gs), &i.text, ts, width.saturating_sub(2), if i.mark == "doing" { 2 } else { 1 }));
+    }
+    // a thin completion meter in the title
+    let meter: String = (0..p.total.min(12)).map(|k| if k * p.total.max(1) / p.total.min(12).max(1) < p.done { '▰' } else { '▱' }).collect();
+    let title = if p.from_todos { "PLAN · todo list" } else { "PLAN" };
+    let lines = section(title, &format!("{meter} {}/{}", p.done, p.total), body, width, t);
+    let n = lines.len().min(4);
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 180, fill: false })
+}
+
+fn investigation(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
+    let inv = vm.investigation.as_ref()?;
+    let iw = width.saturating_sub(2);
+    let mut body = Vec::new();
+    if let Some(q) = &inv.question {
+        body.extend(wrapped(Span::styled("Q  ", st(t.accent).add_modifier(Modifier::BOLD)), q, st(t.fg).add_modifier(Modifier::BOLD), iw, 3));
+    }
+    if let Some(h) = &inv.hypothesis {
+        let label = if inv.finding { "∴  " } else { "H  " };
+        body.extend(wrapped(Span::styled(label, st(t.gold).add_modifier(Modifier::BOLD)), h, st(t.fg), iw, 3));
+        if let Some(c) = &inv.confidence {
+            body.extend(wrapped(Span::styled("   sure? ", st(t.dim)), c, st(t.dim), iw, 2));
+        }
+    }
+    for e in &inv.evidence {
+        let (g, s) = match e.mark.as_str() {
+            "for" => ("+  ", st(t.sage)),
+            "against" => ("−  ", st(t.error)),
+            _ => ("·  ", st(t.dim)),
+        };
+        body.extend(wrapped(Span::styled(g, s), &e.text, st(t.fg), iw, 2));
+    }
+    let lines = section(if inv.finding { "FINDING" } else { "INVESTIGATING" }, "", body, width, t);
+    let n = lines.len().min(4);
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 190, fill: false })
+}
+
+fn agents(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
+    if vm.agents.is_empty() {
+        return None;
+    }
+    let running = vm.agents.iter().filter(|a| a.running).count();
+    let finished = vm.agents.len() - running;
+    let mut body = Vec::new();
+    let shown: Vec<_> = vm.agents.iter().filter(|a| a.running).chain(vm.agents.iter().filter(|a| !a.running).take(3)).collect();
+    let iw = width.saturating_sub(2);
+    for (k, a) in shown.iter().enumerate() {
+        let last = k + 1 == shown.len() && finished <= 3;
+        let branch = if last { "╰─" } else { "├─" };
+        if a.running {
+            let tl: Vec<Span<'static>> = a.timeline.iter().map(|on| if *on { Span::styled("━", st(t.accent)) } else { Span::styled("─", st(mix(t.dim, t.bg, 0.5))) }).collect();
+            let mut right = vec![Span::raw(" ")];
+            if a.steps_total > 1 {
+                right.push(Span::styled(format!("{}/{} ", a.steps_done, a.steps_total), st(t.dim)));
+            }
+            right.extend(tl);
+            right.push(Span::styled(format!(" {}", ago(a.age_s)), st(t.dim)));
+            if a.failures > 0 {
+                right.push(Span::styled(format!(" ✗{}", a.failures), st(t.error)));
+            }
+            let rw: usize = right.iter().map(|s| w(&s.content)).sum();
+            let left = fit(
+                Line::from(vec![Span::styled(branch, st(t.dim)), Span::styled(" ● ", st(t.accent)), Span::styled(clean(&a.name), st(t.fg).add_modifier(Modifier::BOLD))]),
+                iw.saturating_sub(rw),
+            );
+            let pad = iw.saturating_sub(line_width(&left) + rw);
+            let mut spans = left.spans;
+            spans.push(Span::raw(" ".repeat(pad)));
+            spans.extend(right);
+            body.push(Line::from(spans));
+            let indent = if last { "     " } else { "│    " };
+            body.push(fit(Line::from(vec![Span::styled(indent, st(t.dim)), Span::styled(clean(&a.detail), st(t.fg))]), iw));
+        } else {
+            let took = a.took_s.map(|x| format!("  {}", ago(x))).unwrap_or_default();
+            body.push(fit(
+                Line::from(vec![
+                    Span::styled(branch, st(t.dim)),
+                    Span::styled(" ✓ ", st(t.sage)),
+                    Span::styled(clean(&a.short), st(t.dim)),
+                    Span::styled(format!("  {}", clean(&a.detail)), st(mix(t.dim, t.bg, 0.25))),
+                    Span::styled(took, st(t.dim)),
+                ]),
+                iw,
+            ));
+        }
+    }
+    if finished > 3 {
+        body.push(Line::from(Span::styled(format!("╰─ ✓ {} more finished", finished - 3), st(t.dim))));
+    }
+    let lines = section("AGENTS", &format!("{running} running · {finished} done"), body, width, t);
+    let n = lines.len().min(1 + 2 * running.clamp(1, 3));
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 170, fill: false })
+}
+
+fn extras(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
+    let iw = width.saturating_sub(2);
+    let mut body = Vec::new();
+    for c in &vm.calls {
+        body.extend(wrapped(Span::styled("◆ ", st(t.gold)), c, st(t.fg), iw, 2));
+    }
+    for p in &vm.plots {
+        let shown = if p.caption.is_empty() { p.path.clone() } else { p.caption.clone() };
+        body.push(Line::from(vec![
+            Span::styled("▣ ", st(t.accent)),
+            Span::styled(clean(&shown), st(t.fg)),
+            Span::styled(if p.caption.is_empty() { String::new() } else { format!("  {}", clean(&p.path)) }, st(t.dim)),
+        ]));
+    }
+    if !vm.facts.is_empty() {
+        body.extend(wrapped(Span::raw(""), &vm.facts.join("  ·  "), st(t.dim), iw, 2));
+    }
+    if body.is_empty() {
+        return None;
+    }
+    let lines = section("NOTES", "", body, width, t);
+    let n = lines.len().min(3);
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 120, fill: false })
+}
+
+fn activity(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
+    let a = vm.activity.as_ref()?;
+    let spark: Vec<Span<'static>> = sparkline(&a.buckets.iter().map(|c| *c as f64).collect::<Vec<_>>())
+        .chars()
+        .enumerate()
+        .map(|(i, c)| Span::styled(c.to_string(), st(mix(t.dim, t.accent, i as f64 / 19.0))))
+        .collect();
+    let mut head = spark;
+    head.push(Span::styled(format!("  {} calls · {}", a.calls, ago(a.bucket_s * 20.0)), st(t.dim)));
+    if a.failures > 0 {
+        head.push(Span::styled(format!("  ✗ {}", a.failures), st(t.error)));
+    }
+    let mut body = vec![Line::from(head)];
+    for c in a.recent.iter().take(3) {
+        let who = if c.who.is_empty() { String::new() } else { format!("{} › ", c.who) };
+        body.push(Line::from(vec![
+            Span::styled(format!("{:>4}  ", ago(c.age_s)), st(t.dim)),
+            Span::styled(if c.ok { "" } else { "✗ " }, st(t.error)),
+            Span::styled(clean(&who), st(t.dim)),
+            Span::styled(clean(&c.summary), if c.ok { st(t.fg) } else { st(t.error) }),
+        ]));
+    }
+    let lines = section("ACTIVITY", "", body, width, t);
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: 2, keep: 100, fill: false })
+}
+
+fn history(vm: &ViewModel, scroll: usize, width: usize, t: &Theme) -> Block {
+    let mut all = Vec::new();
+    for h in &vm.history {
+        let base = match h.kind.as_str() {
+            "failure" => t.error,
+            "ask" => t.gold,
+            "note" | "phase" | "state" => t.fg,
+            _ => t.dim,
+        };
+        let mut style = st(if h.unseen { base } else { t.dim });
+        if h.flash {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        let who = if h.who.is_empty() { String::new() } else { format!("{} › ", h.who) };
+        all.push(fit(
+            Line::from(vec![
+                Span::styled(if h.unseen { "• " } else { "  " }, st(t.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{:>4}  ", ago(h.age_s)), st(t.dim)),
+                Span::styled(clean(&who), st(t.dim)),
+                Span::styled(clean(&h.text), style),
+            ]),
+            width,
+        ));
+    }
+    if !vm.previous_history.is_empty() {
+        all.push(fit(Line::from(Span::styled("  ┄┄ earlier conversation ┄┄", st(t.dim))), width));
+        for h in &vm.previous_history {
+            all.push(fit(Line::from(vec![Span::raw("  "), Span::styled(format!("{:>4}  {}", ago(h.age_s), clean(&h.text)), st(t.dim))]), width));
+        }
+    }
+    let start = scroll.min(all.len().saturating_sub(1));
+    let mut lines = vec![fit(
+        Line::from(vec![Span::styled("▌ ", st(t.dim)), Span::styled("HISTORY", st(t.dim).add_modifier(Modifier::BOLD)), Span::styled("  j/k", st(mix(t.dim, t.bg, 0.4)))]),
+        width,
+    )];
+    lines.extend(all.into_iter().skip(start));
+    Block { lines, min: 3, keep: 90, fill: true }
+}
+
+/// The whole pane, exactly `height` lines.
+pub fn view_lines(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height: usize, t: &Theme) -> Vec<Line<'static>> {
+    let mut blocks = vec![header(vm, frame, width, t)];
+    blocks.extend(ask(vm, width, t));
+    blocks.push(now_card(vm, width, t));
+    blocks.push(Block { lines: vec![Line::default()], min: 0, keep: 60, fill: false });
+    blocks.extend(progress(vm, width, t));
+    blocks.extend(watch(vm, width, t));
+    blocks.extend(plan(vm, width, t));
+    blocks.extend(investigation(vm, width, t));
+    blocks.extend(agents(vm, width, t));
+    blocks.extend(extras(vm, width, t));
+    blocks.extend(activity(vm, width, t));
+    blocks.push(history(vm, scroll, width, t));
+
+    let total = |bs: &[Block]| bs.iter().filter(|b| !b.fill).map(|b| b.lines.len()).sum::<usize>();
+    let fill_min: usize = blocks.iter().filter(|b| b.fill).map(|b| b.min).sum();
+    let budget = height.saturating_sub(fill_min);
+    let mut order: Vec<usize> = (0..blocks.len()).filter(|i| !blocks[*i].fill).collect();
+    order.sort_by_key(|i| blocks[*i].keep);
+    // first drop the blank spacer lines, then shrink sections, then drop them
+    for &i in &order {
+        if total(&blocks) <= budget {
+            break;
+        }
+        let b = &mut blocks[i];
+        if b.lines.len() > 1 && b.lines.last().is_some_and(|l| line_width(l) == 0) {
+            b.lines.pop();
+        }
+    }
+    for &i in &order {
+        if total(&blocks) <= budget {
+            break;
+        }
+        let over = total(&blocks) - budget;
+        let b = &mut blocks[i];
+        let can = b.lines.len().saturating_sub(b.min.max(1));
+        let cut = can.min(over);
+        if cut > 0 {
+            let keep = b.lines.len() - cut;
+            let is_card = b.lines.last().is_some_and(|l| l.spans.first().is_some_and(|s| s.content.starts_with('╰')));
+            let tail = if is_card { b.lines.pop() } else { None };
+            b.lines.truncate(keep.saturating_sub(if is_card { 1 } else { 0 }).max(1));
+            if let Some(tl) = tail {
+                b.lines.push(tl);
+            }
+        }
+    }
+    for &i in &order {
+        if total(&blocks) <= budget {
+            break;
+        }
+        if blocks[i].keep < 200 {
+            blocks[i].lines.clear();
+        }
+    }
+    let mut out: Vec<Line<'static>> = Vec::new();
+    for b in blocks {
+        if b.fill {
+            let room = height.saturating_sub(out.len());
+            out.extend(b.lines.into_iter().take(room));
+        } else {
+            out.extend(b.lines);
+        }
+    }
+    out.truncate(height);
+    while out.len() < height {
+        out.push(Line::default());
+    }
+    out.into_iter().map(|l| fit(l, width)).collect()
+}
+
+pub fn draw(buf: &mut Buffer, area: Rect, vm: &ViewModel, scroll: usize, frame: usize, t: &Theme) {
+    for (i, line) in view_lines(vm, scroll, frame, area.width as usize, area.height as usize, t).iter().enumerate() {
+        buf.set_line(area.x, area.y + i as u16, line, area.width);
+    }
+}
+
+pub fn plain(vm: &ViewModel, width: usize, height: usize) -> String {
+    let lines = view_lines(vm, 0, 0, width, height, &Theme::default());
+    let mut out: Vec<String> = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>().trim_end().to_string()).collect();
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format;
+    use crate::model::{MAIN, Session};
+    use crate::render::ViewState;
+    use crate::store::Event;
+    use serde_json::{Value, json};
+
+    fn ev(ts: f64, agent: &str, kind: &str, data: Value) -> Event {
+        Event { v: 2, ts, session: "s".into(), agent: agent.into(), kind: kind.into(), data }
+    }
+    fn stv(ts: f64, agent: &str, text: &str) -> Event {
+        ev(ts, agent, "status", serde_json::to_value(format::parse(text)).unwrap())
+    }
+    fn busy() -> ViewModel {
+        let mut evs = vec![
+            ev(0.0, MAIN, "prompt", json!({})),
+            stv(1.0, MAIN, "goal: Download every course video\ndoing: Downloading the rest, 8 at a time\nwhy: the site throttles each connection\nnext: verify sizes\nphase: map > [download] > verify\nprogress: 12/29 videos\nplan: [x] Map; [>] Download; [ ] Verify\nask: Re-download 2? | guess: yes | default: yes in 2m\nquestion: Why so slow?\nhypothesis: per-connection cap\nevidence:\n- [x] 4 at once kept full speed\ncalls:\n- 8 parallel\nnote: mapped 5 courses"),
+            ev(2.0, "a1", "agent_start", json!({"label": "verifier"})),
+            ev(3.0, MAIN, "command_start", json!({"id": "t", "summary": "Download remaining 17"})),
+        ];
+        for i in 0..30 {
+            evs.push(ev(4.0 + i as f64, MAIN, "command", json!({"summary": format!("cmd {i}"), "ok": i % 7 != 0})));
+        }
+        let s = Session::from_events("s", &evs);
+        crate::viewmodel::build(&s, &ViewState { now: 40.0, title: "videos".into(), ..Default::default() })
+    }
+    fn text(lines: &[Line]) -> Vec<String> {
+        lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect()
+    }
+
+    #[test]
+    fn full_frame_has_the_parts() {
+        let out = text(&view_lines(&busy(), 0, 0, 84, 60, &Theme::default()));
+        assert!(out[0].contains("NEEDS YOU") && out[0].contains("videos"), "{out:#?}");
+        assert!(out.iter().any(|l| l.starts_with("╭─ ? needs you")));
+        assert!(out.iter().any(|l| l.contains("▶ Downloading the rest, 8 at a time")));
+        assert!(out.iter().any(|l| l.contains("⧗ Download remaining 17  running 37s")), "{out:#?}");
+        assert!(out.iter().any(|l| l.contains("◉ download")));
+        assert!(out.iter().any(|l| l.contains("41%")));
+        assert!(out.iter().any(|l| l.starts_with("▌ PLAN")));
+        assert!(out.iter().any(|l| l.starts_with("▌ AGENTS") && l.contains("1 running")));
+        assert!(out.iter().any(|l| l.starts_with("▌ HISTORY")));
+    }
+
+    #[test]
+    fn fits_any_size() {
+        let vm = busy();
+        for width in [20, 40, 84, 140] {
+            for height in [3, 10, 24, 50] {
+                let lines = view_lines(&vm, 0, 3, width, height, &Theme::default());
+                assert_eq!(lines.len(), height);
+                for l in &lines {
+                    assert!(line_width(l) <= width, "{width}x{height}: {l:?}");
+                }
+                let out = text(&lines);
+                if height >= 24 {
+                    assert!(out.iter().any(|l| l.contains("Downloading")), "{width}x{height} {out:#?}");
+                    assert!(out.iter().any(|l| l.contains("HISTORY")), "{width}x{height} {out:#?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cards_stay_closed_when_shrunk() {
+        let out = text(&view_lines(&busy(), 0, 0, 60, 22, &Theme::default()));
+        let opens = out.iter().filter(|l| l.starts_with('╭')).count();
+        let closes = out.iter().filter(|l| l.starts_with('╰')).count();
+        assert_eq!(opens, closes, "{out:#?}");
+    }
+}

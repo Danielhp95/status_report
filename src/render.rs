@@ -183,7 +183,7 @@ pub fn clean(s: &str) -> String {
     s.chars().map(|c| if c == '\t' { ' ' } else { c }).filter(|c| !c.is_control()).collect()
 }
 
-fn w(s: &str) -> usize {
+pub(crate) fn w(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
 
@@ -226,7 +226,7 @@ pub fn fit(line: Line<'static>, width: usize) -> Line<'static> {
 }
 
 /// Word-wrap `text` into lines of `width` cells, at most `max` lines (the last one cut with …).
-fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
     let width = width.max(4);
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -344,7 +344,7 @@ pub fn bar(frac: f64, width: usize) -> (String, String) {
 
 // ---------- sections ----------
 
-struct Section {
+pub(crate) struct Section {
     lines: Vec<Line<'static>>,
     /// Lines to keep when space is short (0 = drop entirely).
     min: usize,
