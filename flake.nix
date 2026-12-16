@@ -15,6 +15,7 @@
     {
       packages = forAll (pkgs: {
         default = pkgs.callPackage ./nix/package.nix { };
+        view-go = pkgs.callPackage ./nix/package-go.nix { };
       });
 
       # Building it runs the tests.
