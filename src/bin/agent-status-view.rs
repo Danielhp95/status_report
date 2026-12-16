@@ -159,6 +159,8 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     let env = |k: &str| std::env::var(k).ok();
     let mut gfx = agent_status::kitty::detect(&env);
     let mut sent: HashSet<u32> = HashSet::new();
+    let tmux_pane = std::env::var("TMUX_PANE").ok();
+    let mut visible = agent_status::kitty::pane_visible(gfx.tmux, tmux_pane.as_deref());
     let mut placements: Vec<agent_status::gloss::Placement> = Vec::new();
     let mut w = Watched::open(&store, &id);
     let mut scroll = 0usize;
@@ -197,6 +199,14 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                 fs_cache = (agent_status::show::watch_for(&w.session, &w.meta, t), agent_status::show::progress_count(&w.session, &w.meta));
                 prefs = agent_status::show::read_prefs();
                 last_fs = Instant::now();
+                // pictures sent while the pane was off screen never reached kitty
+                if gfx.kitty && gfx.tmux && !placements.is_empty() {
+                    let now_visible = agent_status::kitty::pane_visible(true, tmux_pane.as_deref());
+                    if now_visible && !visible {
+                        forget_images(&mut sent, gfx.tmux);
+                    }
+                    visible = now_visible;
+                }
             }
             let v = ViewState {
                 now: t,
@@ -224,7 +234,9 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
             }) {
                 break Err(e);
             }
-            sync_images(&placements, &mut sent, gfx.tmux);
+            if visible {
+                sync_images(&placements, &mut sent, gfx.tmux);
+            }
             dirty = false;
             last_draw = Instant::now();
         }
@@ -260,7 +272,8 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
             },
             Ok(Msg::Term(TermEvent::FocusGained)) => {
                 // another kitty window may be showing this pane now: send the pictures again
-                sent.clear();
+                forget_images(&mut sent, gfx.tmux);
+                visible = true;
                 let t = now();
                 seen_at = Some(t);
                 let mut m = Map::new();
@@ -270,7 +283,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
             }
             Ok(Msg::Term(TermEvent::Resize(..))) => {
                 gfx = agent_status::kitty::detect(&env);
-                sent.clear();
+                forget_images(&mut sent, gfx.tmux);
                 dirty = true;
             }
             Ok(Msg::Term(_)) => {}
@@ -282,6 +295,11 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     let _ = execute!(std::io::stdout(), DisableFocusChange);
     ratatui::restore();
     result
+}
+
+/// Free every picture kitty holds for this view, so the next draw sends them again.
+fn forget_images(sent: &mut HashSet<u32>, tmux: bool) {
+    sync_images(&[], sent, tmux);
 }
 
 /// Tell kitty about pictures new on screen, and free the ones that left it.

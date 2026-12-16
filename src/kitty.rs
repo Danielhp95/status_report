@@ -172,6 +172,29 @@ fn cell_ratio_from_tty() -> Option<f64> {
         .then(|| (ws.ws_ypixel as f64 / ws.ws_row as f64) / (ws.ws_xpixel as f64 / ws.ws_col as f64))
 }
 
+/// tmux passes escapes on (with `allow-passthrough on`) only from a pane on screen.
+/// Reads `#{window_active} #{session_attached}` for `pane`; outside tmux, always visible.
+pub fn pane_visible(tmux: bool, pane: Option<&str>) -> bool {
+    if !tmux {
+        return true;
+    }
+    let mut cmd = std::process::Command::new("tmux");
+    cmd.args(["display", "-p"]);
+    if let Some(p) = pane {
+        cmd.args(["-t", p]);
+    }
+    cmd.arg("#{window_active} #{session_attached}");
+    match cmd.output() {
+        Ok(o) if o.status.success() => visible_from(&String::from_utf8_lossy(&o.stdout)),
+        _ => true,
+    }
+}
+
+fn visible_from(out: &str) -> bool {
+    let mut it = out.split_whitespace();
+    matches!((it.next(), it.next()), (Some("1"), Some(n)) if n != "0")
+}
+
 /// Cells for a `w`×`h` px picture within `max_cols`×`max_rows`, keeping its shape.
 pub fn fit_cells(w: u32, h: u32, max_cols: usize, max_rows: usize, cell_hw: f64) -> (usize, usize) {
     if w == 0 || h == 0 || max_cols == 0 || max_rows == 0 {
@@ -221,6 +244,15 @@ mod tests {
         assert_ne!(id, image_id("/a.png", 2.0, 10, 4, "look/0", 1));
         assert_ne!(id, image_id("/a.png", 1.0, 10, 4, "look/1", 1));
         assert_ne!(id, image_id("/a.png", 1.0, 10, 4, "look/0", 2));
+    }
+
+    #[test]
+    fn visibility() {
+        assert!(visible_from("1 1\n"));
+        assert!(visible_from("1 2"));
+        assert!(!visible_from("0 1"));
+        assert!(!visible_from("1 0"));
+        assert!(pane_visible(false, None));
     }
 
     #[test]

@@ -122,10 +122,20 @@ pub fn layout_of(m: &Agent, prefs: Option<&str>) -> Layout {
     let layout_text = m.text("layout").or_else(|| p.set.get("layout").and_then(Field::text)).unwrap_or("");
     let names_in = |rows: &Vec<Vec<String>>| -> Vec<String> { rows.iter().flatten().flat_map(|c| c.split('+').map(str::to_string)).collect() };
     for row in crate::panel::rows(layout_text) {
-        let have = names_in(&rows);
+        // each name once in the whole layout
+        let mut have = names_in(&rows);
         let row: Vec<String> = row
             .into_iter()
-            .map(|c| c.split('+').filter(|n| !have.contains(&n.to_string())).collect::<Vec<_>>().join("+"))
+            .map(|c| {
+                c.split('+')
+                    .filter(|n| {
+                        let fresh = !have.contains(&n.to_string());
+                        have.push(n.to_string());
+                        fresh
+                    })
+                    .collect::<Vec<_>>()
+                    .join("+")
+            })
             .filter(|c| !c.is_empty())
             .collect();
         if !row.is_empty() {
@@ -164,6 +174,38 @@ fn value_lines(f: &Field) -> Vec<String> {
     }
 }
 
+/// A helper's name as `layout:` writes it (`format::names` spelling).
+fn slug(name: &str) -> String {
+    name.trim().trim_end_matches('…').trim().to_lowercase().replace(char::is_whitespace, "_")
+}
+
+/// Reads of picture headers and tailed files, at most once a second per path: the view
+/// builds the view model on every frame.
+fn cached<T: Clone + 'static>(key: String, read: impl FnOnce() -> T) -> T {
+    use std::any::Any;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    type Entries = HashMap<String, (Instant, Box<dyn Any>)>;
+    thread_local! {
+        static CACHE: std::cell::RefCell<Entries> = std::cell::RefCell::new(HashMap::new());
+    }
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((at, v)) = c.get(&key)
+            && at.elapsed() < Duration::from_secs(1)
+            && let Some(v) = v.downcast_ref::<T>()
+        {
+            return v.clone();
+        }
+        if c.len() > 256 {
+            c.clear();
+        }
+        let v = read();
+        c.insert(key, (Instant::now(), Box::new(v.clone())));
+        v
+    })
+}
+
 /// One declared panel's view.
 fn panel_of(a: &Agent, owner: &str, id: &str, spec: &crate::panel::Spec, now: f64) -> Panel {
     use crate::panel::Kind;
@@ -172,7 +214,7 @@ fn panel_of(a: &Agent, owner: &str, id: &str, spec: &crate::panel::Spec, now: f6
     let age_s = a.set_at.get(&key).or_else(|| a.set_at.get(&format!("panel.{id}"))).map_or(0.0, |t| (now - t).max(0.0));
     let title = spec.title.clone().unwrap_or_else(|| id.replace('_', " "));
     let mut p = Panel {
-        id: if owner.is_empty() { id.to_string() } else { format!("{owner}/{id}") },
+        id: if owner.is_empty() { id.to_string() } else { format!("{}/{id}", slug(owner)) },
         owner: owner.to_string(),
         kind: spec.kind.name().into(),
         title: if owner.is_empty() { title } else { format!("{owner} · {title}") },
@@ -186,7 +228,7 @@ fn panel_of(a: &Agent, owner: &str, id: &str, spec: &crate::panel::Spec, now: f6
         }
         Kind::Image => {
             for (label, path) in crate::panel::pictures(spec, value.as_deref()) {
-                match png_size(&path) {
+                match cached(format!("png {path}"), || png_size(&path)) {
                     Some((w, h, mtime)) => p.images.push(Picture { label, path, w, h, mtime }),
                     None => {
                         let why = if std::path::Path::new(&path).is_file() { "not a PNG" } else { "no file" };
@@ -200,7 +242,7 @@ fn panel_of(a: &Agent, owner: &str, id: &str, spec: &crate::panel::Spec, now: f6
             let path = value.as_ref().and_then(|v| v.first().cloned()).or_else(|| spec.args.first().cloned()).unwrap_or_default();
             let path = crate::panel::expand_home(path.trim());
             let n = spec.num("n").or(spec.num("lines")).unwrap_or(8).clamp(1, 200);
-            let t = crate::render::tail_file(std::path::Path::new(&path), n, now);
+            let t = cached(format!("tail {n} {path}"), || crate::render::tail_file(std::path::Path::new(&path), n, now));
             if t.age.is_none() {
                 p.problem = Some(format!("no file: {path}"));
             }
@@ -807,6 +849,21 @@ mod tests {
         let s2 = Session::from_events("s", &[st(1.0, MAIN, "doing: x")]);
         let vm = build(&s2, &ViewState { now: 10.0, prefs: Some("layout: plan | agents".into()), ..Default::default() });
         assert_eq!(vm.layout.rows, vec![vec!["plan".to_string(), "agents".into()]]);
+    }
+
+    #[test]
+    fn helper_panels_by_layout_name_and_no_repeats() {
+        let s = Session::from_events(
+            "s",
+            &[
+                ev(1.0, "h1", "agent_start", json!({"label": "Verifier Lane"})),
+                st(2.0, "h1", "panel dl: bars\ndl: a 40%"),
+                st(3.0, MAIN, "layout: verifier lane/dl | plan + plan + now"),
+            ],
+        );
+        let vm = build(&s, &ViewState { now: 10.0, ..Default::default() });
+        assert_eq!(vm.panels[0].id, "verifier_lane/dl");
+        assert_eq!(vm.layout.rows, vec![vec!["verifier_lane/dl".to_string(), "plan+now".into()]]);
     }
 
     #[test]
