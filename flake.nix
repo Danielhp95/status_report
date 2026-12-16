@@ -24,13 +24,25 @@
 
       # The `hooks` object for Claude Code's settings, pointing at a given
       # agent-status package; and the lines for CLAUDE.md.
+      # (fromJSON refuses a string that names a store path, so the path goes
+      # into each command after parsing.)
       lib.hooksWith =
         package:
-        builtins.fromJSON (
-          builtins.replaceStrings [ "@agentStatus@" ] [ "${package}/bin/agent-status" ] (
-            builtins.readFile ./nix/hooks.json
+        builtins.mapAttrs (
+          _: map (
+            entry:
+            entry
+            // {
+              hooks = map (
+                h:
+                h
+                // {
+                  command = builtins.replaceStrings [ "@agentStatus@" ] [ "${package}/bin/agent-status" ] h.command;
+                }
+              ) entry.hooks;
+            }
           )
-        );
+        ) (builtins.fromJSON (builtins.readFile ./nix/hooks.json));
       lib.contextSnippet = builtins.readFile ./nix/context.md;
 
       homeManagerModules.default = {
