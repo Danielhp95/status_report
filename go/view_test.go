@@ -186,3 +186,145 @@ func TestThemeFile(t *testing.T) {
 		t.Errorf("theme = %+v", th)
 	}
 }
+
+func layoutVM(show, hide []string) *ViewModel {
+	vm := busyVM()
+	vm.Layout = &Layout{Show: show, Hide: hide}
+	vm.Custom = []Custom{
+		{Key: "tests", Title: "tests", Lines: []string{"41/43 passing", "2 flaky in test_io"}, AgeS: ptr(12.0)},
+		{Key: "spare", Title: "spare", Lines: []string{"only drawn when shown"}},
+	}
+	return vm
+}
+
+// order checks that each want appears, after the one before it
+func order(t *testing.T, p string, wants ...string) {
+	t.Helper()
+	at := -1
+	for _, want := range wants {
+		i := strings.Index(p, want)
+		if i < 0 {
+			t.Errorf("missing %q\n%s", want, p)
+			return
+		}
+		if i <= at {
+			t.Errorf("%q out of order\n%s", want, p)
+		}
+		at = i
+	}
+}
+
+func TestLayoutOrderFollowsShow(t *testing.T) {
+	vm := layoutVM([]string{"agents", "tests", "nosuchpanel", "plan", "agents"}, nil)
+	out := Render(vm, opts(84, 80))
+	checkFrame(t, out, 84, 80)
+	p := plain(out)
+	order(t, p, "NEEDS YOU", "╭─ NOW", "62%", "AGENTS", "TESTS", "PLAN", "WATCHING", "INVESTIGATING", "NOTES", "ACTIVITY", "HISTORY")
+	if strings.Count(p, "AGENTS") != 1 || strings.Contains(p, "SPARE") || strings.Contains(p, "NOSUCHPANEL") {
+		t.Errorf("duplicate, unshown custom or unknown key drawn:\n%s", p)
+	}
+	// history stays last even when shown first
+	p = plain(Render(layoutVM([]string{"history", "plan"}, nil), opts(84, 80)))
+	order(t, p, "╭─ NOW", "PLAN", "WATCHING", "ACTIVITY", "HISTORY")
+}
+
+func TestLayoutHide(t *testing.T) {
+	vm := layoutVM(nil, []string{"activity", "notes", "progress", "watch", "history"})
+	for _, sz := range [][2]int{{84, 60}, {84, 30}, {40, 20}, {30, 8}} {
+		out := Render(vm, opts(sz[0], sz[1]))
+		checkFrame(t, out, sz[0], sz[1])
+		p := plain(out)
+		for _, gone := range []string{"ACTIVITY", "NOTES", "62%", "31/50", "WATCHING", "HISTORY", "earlier conversation"} {
+			if strings.Contains(p, gone) {
+				t.Errorf("%dx%d: hidden %q drawn\n%s", sz[0], sz[1], gone, p)
+			}
+		}
+	}
+	p := plain(Render(vm, opts(84, 60)))
+	for _, want := range []string{"NEEDS YOU", "╭─ NOW", "◉ build", "PLAN", "AGENTS", "INVESTIGATING"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("missing %q\n%s", want, p)
+		}
+	}
+	// header, ask and NOW cannot be hidden
+	vm = layoutVM(nil, []string{"header", "ask", "now"})
+	p = plain(Render(vm, opts(84, 60)))
+	for _, want := range []string{"waiting on you", "NEEDS YOU", "╭─ NOW"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("missing %q\n%s", want, p)
+		}
+	}
+}
+
+func TestCustomPanel(t *testing.T) {
+	out := Render(layoutVM([]string{"tests"}, nil), opts(84, 60))
+	checkFrame(t, out, 84, 60)
+	p := plain(out)
+	order(t, p, "╭─ NOW", "╭─ TESTS", "41/43 passing", "2 flaky in test_io", "WATCHING")
+	lines := strings.Split(p, "\n")
+	for _, l := range lines {
+		if strings.Contains(l, "TESTS") && !strings.HasSuffix(strings.TrimRight(l, " "), "12s ago ─╮") {
+			t.Errorf("custom title line lacks its right-aligned age: %q", l)
+		}
+	}
+}
+
+func TestShownSurviveShortPane(t *testing.T) {
+	for _, sz := range [][2]int{{84, 30}, {84, 24}, {60, 20}} {
+		out := Render(layoutVM([]string{"activity", "tests"}, nil), opts(sz[0], sz[1]))
+		checkFrame(t, out, sz[0], sz[1])
+		p := plain(out)
+		for _, want := range []string{"ACTIVITY", "18 calls", "TESTS", "41/43 passing", "Wiring the", "HISTORY"} {
+			if !strings.Contains(p, want) {
+				t.Errorf("%dx%d: shown %q dropped\n%s", sz[0], sz[1], want, p)
+			}
+		}
+		for _, gone := range []string{"NOTES", "AGENTS"} {
+			if strings.Contains(p, gone) {
+				t.Errorf("%dx%d: unshown %q should drop first\n%s", sz[0], sz[1], gone, p)
+			}
+		}
+	}
+}
+
+func TestAbsentLayoutKeepsDefault(t *testing.T) {
+	for _, name := range []string{"feature", "setup", "videos", "investigate"} {
+		vm := loadVM(t, name)
+		if vm.Layout != nil || vm.Custom != nil {
+			t.Fatalf("%s: old snapshot grew a layout", name)
+		}
+		for _, sz := range [][2]int{{84, 50}, {40, 20}} {
+			want := Render(vm, opts(sz[0], sz[1]))
+			vm.Layout = &Layout{}
+			vm.Custom = []Custom{{Key: "x", Title: "x", Lines: []string{"unshown"}}}
+			if got := Render(vm, opts(sz[0], sz[1])); got != want {
+				t.Errorf("%s %dx%d: empty layout changed the frame", name, sz[0], sz[1])
+			}
+			vm.Layout, vm.Custom = nil, nil
+		}
+	}
+	// and the default order itself
+	p := plain(Render(busyVM(), opts(84, 80)))
+	order(t, p, "╭─ NOW", "62%", "WATCHING", "PLAN", "INVESTIGATING", "AGENTS", "NOTES", "ACTIVITY", "HISTORY")
+}
+
+func TestLayoutFixture(t *testing.T) {
+	vm := loadVM(t, "layout")
+	if vm.Layout == nil || len(vm.Custom) != 2 {
+		t.Fatalf("layout fixture not decoded: %+v %+v", vm.Layout, vm.Custom)
+	}
+	for _, sz := range [][2]int{{84, 50}, {84, 40}, {60, 24}, {40, 20}, {30, 8}} {
+		out := Render(vm, opts(sz[0], sz[1]))
+		checkFrame(t, out, sz[0], sz[1])
+		if d := os.Getenv("PREVIEW_DIR"); d != "" {
+			os.WriteFile(fmt.Sprintf("%s/layout-%dx%d.txt", d, sz[0], sz[1]), []byte(plain(out)+"\n"), 0o644)
+		}
+		p := plain(out)
+		if strings.Contains(p, "ACTIVITY") || strings.Contains(p, "NOT SHOWN") {
+			t.Errorf("%dx%d: hidden or unshown panel drawn\n%s", sz[0], sz[1], p)
+		}
+		if sz[1] >= 24 {
+			order(t, p, "NEEDS YOU", "NOW", "TESTS", "41/43 passing", "PLAN", "HISTORY")
+		}
+	}
+}

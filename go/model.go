@@ -31,6 +31,25 @@ type ViewModel struct {
 	Activity        *Activity      `json:"activity"`
 	History         []Hist         `json:"history"`
 	PreviousHistory []Hist         `json:"previous_history"`
+	// how the user reshaped the pane; both absent in older snapshots (= empty)
+	Layout *Layout  `json:"layout"`
+	Custom []Custom `json:"custom"`
+}
+
+// Layout names sections (progress, watch, plan, investigation, agents, notes,
+// activity, history) to put first (Show, in order) or never draw (Hide). Any other
+// name in Show is the key of a Custom panel.
+type Layout struct {
+	Show []string `json:"show"`
+	Hide []string `json:"hide"`
+}
+
+// Custom is a panel the agent defined: a titled card of plain lines.
+type Custom struct {
+	Key   string   `json:"key"`
+	Title string   `json:"title"`
+	Lines []string `json:"lines"`
+	AgeS  *float64 `json:"age_s"`
 }
 
 type Header struct {

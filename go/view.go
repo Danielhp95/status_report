@@ -6,6 +6,8 @@ package main
 // filling the rest. When the cards don't fit, the same sections are drawn as
 // compact titled blocks; when even those don't fit, the least important shrink,
 // then go (activity, then notes, then agents/plan detail), as in the Rust view.
+// The user's layout (vm.Layout) moves named sections and custom panels up under
+// NOW and makes them the last to go, or hides sections; see buildSections.
 
 import (
 	"fmt"
@@ -845,7 +847,55 @@ func rule(text string, w int, s Styles) string {
 
 // ---------- fitting and framing ----------
 
+// sectionNames is the default order of the optional sections (after NOW).
+var sectionNames = []string{"progress", "watch", "plan", "investigation", "agents", "notes", "activity", "history"}
+
+func isSectionName(n string) bool {
+	for _, x := range sectionNames {
+		if x == n {
+			return true
+		}
+	}
+	return false
+}
+
+func customSection(c *Custom, iw int, s Styles) *section {
+	title := clean(c.Title)
+	if strings.TrimSpace(title) == "" {
+		title = clean(c.Key)
+	}
+	var lines []string
+	for _, l := range c.Lines {
+		lines = append(lines, cut(s.FG.Render(clean(l)), iw))
+	}
+	if len(lines) == 0 {
+		lines = append(lines, s.Faint.Render("(empty)"))
+	}
+	extra := ""
+	if c.AgeS != nil {
+		extra = s.Dim.Render(ago(*c.AgeS) + " ago")
+	}
+	return &section{title: strings.ToUpper(title), extra: extra, lines: lines, min: mini(len(lines), 2), keep: 100}
+}
+
+// buildSections: the ask band and NOW (with its phase and progress) first, then
+// the sections the layout shows, in its order, then the rest in the default order
+// minus the hidden ones; history, when not hidden, always last (it fills). Shown
+// sections rank just below NOW: they are the last to shrink and to go.
 func buildSections(vm *ViewModel, o Opts, iw int) []*section {
+	var show, hide []string
+	if vm.Layout != nil {
+		show, hide = vm.Layout.Show, vm.Layout.Hide
+	}
+	shown, hidden := map[string]bool{}, map[string]bool{}
+	for _, n := range show {
+		shown[n] = true
+	}
+	for _, n := range hide {
+		if !shown[n] { // named in both: show wins
+			hidden[n] = true
+		}
+	}
 	var secs []*section
 	add := func(x *section) {
 		if x != nil {
@@ -855,14 +905,61 @@ func buildSections(vm *ViewModel, o Opts, iw int) []*section {
 	add(askBand(vm, o))
 	add(situation(vm, iw, o.S))
 	add(phaseSection(vm, iw, o.S))
-	add(progressSection(vm, o, iw))
-	add(watchSection(vm, iw, o.S))
-	add(planSection(vm, iw, o.S))
-	add(investigationSection(vm, iw, o.S))
-	add(agentsSection(vm, iw, o.S))
-	add(extrasSection(vm, iw, o.S))
-	add(activitySection(vm, iw, o.S))
-	add(historySection(vm, o, iw))
+	if !hidden["progress"] {
+		add(progressSection(vm, o, iw))
+	}
+	build := func(n string) *section {
+		switch n {
+		case "watch":
+			return watchSection(vm, iw, o.S)
+		case "plan":
+			return planSection(vm, iw, o.S)
+		case "investigation":
+			return investigationSection(vm, iw, o.S)
+		case "agents":
+			return agentsSection(vm, iw, o.S)
+		case "notes":
+			return extrasSection(vm, iw, o.S)
+		case "activity":
+			return activitySection(vm, iw, o.S)
+		}
+		return nil // progress lives in NOW; history is added last
+	}
+	done := map[string]bool{}
+	rank := 0
+	for _, n := range show {
+		if done[n] {
+			continue
+		}
+		done[n] = true
+		var x *section
+		if isSectionName(n) {
+			x = build(n)
+		} else {
+			for i := range vm.Custom {
+				if vm.Custom[i].Key == n {
+					x = customSection(&vm.Custom[i], iw, o.S)
+					break
+				}
+			}
+		}
+		if x != nil {
+			// below NOW (240), above its attached progress (220) and phase (200);
+			// earlier in the list outranks later
+			x.keep = 235 - mini(rank, 10)
+			x.hard = 0
+			rank++
+			add(x)
+		}
+	}
+	for _, n := range sectionNames {
+		if !done[n] && !hidden[n] {
+			add(build(n))
+		}
+	}
+	if !hidden["history"] {
+		add(historySection(vm, o, iw))
+	}
 	return secs
 }
 
@@ -900,7 +997,8 @@ func chrome(secs []*section, boxed bool) int {
 }
 
 // fit shrinks the least important sections to their minimum, then drops them
-// (activity, notes, agents, investigation, plan). If that is not enough, an
+// (activity, notes, agents, investigation, plan; never a section the layout
+// shows: those rank just below NOW). If that is not enough, an
 // emergency pass cuts everything to its hard minimum: the header, the ask's
 // first line, the doing line and the history's title always stay.
 // Returns false when it had to drop or cut hard.
