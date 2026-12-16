@@ -116,7 +116,7 @@ def _history(events, labels, seen, now):
     return items[::-1]
 
 
-def load(session, now=None, _depth=0):
+def load(session, now=None, _visited=None):
     now = time.time() if now is None else now
     events = store.read_events(session)
     meta = store.read_meta(session)
@@ -148,15 +148,17 @@ def load(session, now=None, _depth=0):
         labels[agent] = str(label)
         kind = "nested" if (meta_a.get("spawnDepth") or 1) > 1 else "workflow" if group else "agent"
         cur = store.read_current(session, agent) if store.SAFE_NAME.match(agent) else None
-        helpers.append(HelperView(agent, str(label), agent not in stopped and (agent in started or cur is not None),
+        ended = agent in stopped or meta_a.get("finished") or meta_a.get("stoppedByUser")
+        helpers.append(HelperView(agent, str(label), not ended and (agent in started or cur is not None),
                                   headline_of((cur or {}).get("blocks")), last_cmd.get(agent), group, kind))
 
     seen = _seen_ts(events, meta)
     history = _history(events, labels, seen, now)
     previous = meta.get("previous")
-    if previous and _depth < 3 and store.SAFE_NAME.match(previous):
+    visited = (_visited or set()) | {session}
+    if previous and previous not in visited and len(visited) < 4 and store.SAFE_NAME.match(previous):
         history.append(HistoryItem("", "main", "earlier conversation", False, "divider"))
-        history += load(previous, now, _depth + 1).history
+        history += load(previous, now, visited).history
 
     title = os.path.basename(meta.get("cwd", "").rstrip("/")) or session[:8]
     return View(session, title, main, helpers, history, seen, phase_of(main.blocks))

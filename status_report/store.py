@@ -7,6 +7,7 @@
     view.alive           touched by a running view: its heartbeat
 """
 
+import fcntl
 import json
 import os
 import re
@@ -123,10 +124,22 @@ def read_meta(session):
 
 
 def update_meta(session, **fields):
-    meta = read_meta(session)
-    meta.update(fields)
-    _write_json(session_dir(session) / "meta.json", meta)
-    return meta
+    """Merge fields into meta.json under a lock (hooks, puts and the view write it at once); None removes a key."""
+    d = session_dir(session)
+    d.mkdir(parents=True, exist_ok=True)
+    fd = os.open(d / ".meta.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        meta = read_meta(session)
+        for k, v in fields.items():
+            if v is None:
+                meta.pop(k, None)
+            else:
+                meta[k] = v
+        _write_json(d / "meta.json", meta)
+        return meta
+    finally:
+        os.close(fd)
 
 
 def touch_heartbeat(session):
@@ -163,9 +176,9 @@ def last_touched(session):
     return max(times, default=0.0)
 
 
-def prune(max_age_days=14):
+def prune(max_age_days=14, now=None):
     """Remove sessions untouched for max_age_days; returns their ids."""
-    cutoff = time.time() - max_age_days * 86400
+    cutoff = (time.time() if now is None else now) - max_age_days * 86400
     gone = []
     for s in list_sessions():
         if last_touched(s) < cutoff:

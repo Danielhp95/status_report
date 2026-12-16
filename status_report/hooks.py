@@ -11,6 +11,8 @@ from status_report import store
 from status_report.blocks import tool_summary
 
 REMIND_AFTER = 600  # seconds since the agent's last post, and between reminders
+PRUNE_EVERY = 86400
+PRUNE_DAYS = 14
 
 
 def _ensure_meta(session, payload, env):
@@ -50,13 +52,13 @@ def _reminder(session, agent, meta, now):
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}
 
 
-def _post_tool(session, agent, payload, meta, now):
+def _post_tool(session, agent, payload, meta, now, failed=False):
     name = payload.get("tool_name")
     ti = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
     own = name == "Bash" and "agent-status" in str(ti.get("command", ""))
     if name != "SubagentHandback" and not own:
         summary, ok = tool_summary(name, ti, payload.get("tool_response"))
-        store.append_event(session, agent, "command", {"tool": name, "summary": summary, "ok": ok})
+        store.append_event(session, agent, "command", {"tool": name, "summary": summary, "ok": ok and not failed})
     return _reminder(session, agent, meta, now)
 
 
@@ -74,8 +76,22 @@ def _link_previous(session, env):
     fields = {"previous": old}
     if old_meta.get("view_pane"):
         fields["view_pane"] = old_meta["view_pane"]
+    fields["next"] = None  # a resumed conversation is the newest in its pane again
     store.update_meta(session, **fields)
     store.update_meta(old, next=session)
+
+
+def _prune_daily(now):
+    stamp = store.state_root() / ".last-prune"
+    try:
+        last = float(stamp.read_text())
+    except (OSError, ValueError):
+        last = 0.0
+    if now - last < PRUNE_EVERY:
+        return
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(str(now))
+    store.prune(PRUNE_DAYS, now)
 
 
 def handle(event_name, payload, env, now):
@@ -88,8 +104,8 @@ def handle(event_name, payload, env, now):
     if event_name == "PreToolUse":
         return _pre_tool(session, agent, payload)
     meta = _ensure_meta(session, payload, env)
-    if event_name == "PostToolUse":
-        return _post_tool(session, agent, payload, meta, now)
+    if event_name in ("PostToolUse", "PostToolUseFailure"):
+        return _post_tool(session, agent, payload, meta, now, failed=event_name == "PostToolUseFailure")
     if event_name == "SubagentStart":
         store.append_event(session, agent, "agent_start", {"agent": agent, "agent_type": payload.get("agent_type")})
     elif event_name == "SubagentStop":
@@ -98,6 +114,8 @@ def handle(event_name, payload, env, now):
         store.append_event(session, agent, "turn_end", {})
     elif event_name == "UserPromptSubmit":
         store.append_event(session, agent, "prompt", {})
-    elif event_name == "SessionStart" and payload.get("source") in ("clear", "resume"):
-        _link_previous(session, env)
+    elif event_name == "SessionStart":
+        if payload.get("source") in ("clear", "resume"):
+            _link_previous(session, env)
+        _prune_daily(now)
     return None

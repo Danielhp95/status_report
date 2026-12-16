@@ -82,5 +82,17 @@
         }
       ]
     }
+  ],
+  "PostToolUseFailure": [
+    {
+      "matcher": "",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "@agentStatus@ hook PostToolUseFailure",
+          "timeout": 5
+        }
+      ]
+    }
   ]
 }

@@ -141,11 +141,11 @@ class HookCliTest(StateDirTest):
         self.assertEqual(rc, 0)
         self.assertIn("updatedInput", json.loads(out)["hookSpecificOutput"])
 
-    def test_hooks_json_lists_seven_events(self):
+    def test_hooks_json_lists_eight_events(self):
         import pathlib
         spec = json.loads((pathlib.Path(__file__).parent.parent / "nix" / "hooks.json").read_text())
         self.assertEqual(set(spec), {"PreToolUse", "PostToolUse", "SubagentStart", "SubagentStop", "Stop",
-                                     "UserPromptSubmit", "SessionStart"})
+                                     "UserPromptSubmit", "SessionStart", "PostToolUseFailure"})
         self.assertEqual(spec["PreToolUse"][0]["matcher"], "Bash")
         for event, entries in spec.items():
             self.assertEqual(entries[0]["hooks"][0]["command"], f"@agentStatus@ hook {event}")

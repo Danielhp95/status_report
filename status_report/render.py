@@ -6,6 +6,7 @@ pane elsewhere) turns segments into its own colours.
 """
 
 import json
+import math
 import unicodedata
 from datetime import datetime
 
@@ -122,9 +123,10 @@ def _s(v):
 
 def _num(v):
     try:
-        return float(v)
-    except (TypeError, ValueError):
+        x = float(v)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return x if math.isfinite(x) else None
 
 
 def _fmt_num(x):
@@ -164,7 +166,8 @@ def _progress(b, width, _):
     if not total:
         return [[("fg", f"{_fmt_num(done)} {unit}".strip() + eta)]]
     bar_w = max(5, min(30, width - 30))
-    filled = max(0, min(bar_w, round(bar_w * done / total)))
+    ratio = done / total
+    filled = max(0, min(bar_w, round(bar_w * ratio))) if math.isfinite(ratio) else bar_w
     label = f" {_fmt_num(done)}/{_fmt_num(total)} {unit}".rstrip() + eta
     return [[("accent", "█" * filled), ("dim", "░" * (bar_w - filled)), ("fg", label)]]
 
@@ -258,7 +261,10 @@ BLOCKS = {"headline": _headline, "phase": _phase, "progress": _progress, "checkl
 def block_lines(block, width, commands):
     """One block as lines no wider than width. commands: this agent's command events, newest last."""
     fn = BLOCKS.get(block.get("type"), _unknown)
-    return [fit(line, width) for line in fn(block, width, commands)]
+    try:
+        return [fit(line, width) for line in fn(block, width, commands)]
+    except Exception:  # noqa: BLE001 - one odd block must not take the pane down
+        return [fit([("error", f"⚠ cannot draw {clean(block.get('type'))} block")], width)]
 
 
 def ago(ts, now):
@@ -328,22 +334,25 @@ def view_lines(view, width, height, scroll, now):
     width, height = max(width, 1), max(height, 0)
     out = [_header(view, width, now)] if height else []
 
+    helpers = _helper_lines(view.helpers, width) if view.helpers else []
+    keep_history = 4  # the history rule and three rows always stay visible
+    keep_helpers = min(len(helpers) + 1, 6) if helpers else 0
+
     main = []
     for b in view.main.blocks:
         if isinstance(b, dict):
             main += block_lines(b, width, view.main.commands)
-    cap = max(1, height - 4)
+    cap = max(1, height - 1 - keep_helpers - keep_history)
     if len(main) > cap:
         hidden = len(main) - (cap - 1)
-        main = main[:cap - 1] + [[("dim", f"… {hidden} more lines")]]
+        main = main[:cap - 1] + [fit([("dim", f"… {hidden} more lines")], width)]
     out += main
 
-    helpers = _helper_lines(view.helpers, width) if view.helpers else []
     if helpers:
-        room = height - len(out) - 3
+        room = height - len(out) - keep_history
         if room >= 2:
             if len(helpers) > room - 1:
-                helpers = helpers[:room - 2] + [[("dim", f"… {len(helpers) - room + 2} more")]]
+                helpers = helpers[:room - 2] + [fit([("dim", f"… {len(helpers) - room + 2} more")], width)]
             out += [rule("helpers", width)] + helpers
 
     if height - len(out) >= 2:
