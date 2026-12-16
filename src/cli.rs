@@ -79,6 +79,9 @@ pub fn put(store: &Store, env: Env, input: &str) -> (i32, String) {
             }
         }
     }
+    if let Ok(cwd) = std::env::current_dir() {
+        absolutize(&mut patch, &cwd);
+    }
     for w in panel_warnings(&patch) {
         msg.push_str(&format!("agent-status: {w}\n"));
     }
@@ -96,6 +99,61 @@ pub fn put(store: &Store, env: Env, input: &str) -> (i32, String) {
     let _ = store.update_meta(&session, m);
     msg.push_str(&format!("status posted ({})\n", patch.summary()));
     (0, msg)
+}
+
+/// The pane runs elsewhere: a relative path to a file that exists here, in a panel's
+/// declaration or value, becomes absolute. Quoted text (titles) is left alone.
+pub fn absolutize(patch: &mut format::Patch, cwd: &std::path::Path) {
+    let fix_word = |w: &str| -> String {
+        let (label, path) = match w.split_once('=') {
+            Some((l, p)) if !l.contains('/') => (Some(l), p),
+            _ => (None, w),
+        };
+        if path.is_empty() || path.starts_with('/') || path.starts_with('~') || !cwd.join(path).is_file() {
+            return w.to_string();
+        }
+        let abs = cwd.join(path).display().to_string();
+        match label {
+            Some(l) => format!("{l}={abs}"),
+            None => abs,
+        }
+    };
+    let fix = |text: &str| -> String {
+        let mut out = String::new();
+        let mut word = String::new();
+        let mut quote: Option<char> = None;
+        for c in text.chars() {
+            match quote {
+                Some(q) => {
+                    out.push(c);
+                    if c == q {
+                        quote = None;
+                    }
+                }
+                None if c == '"' || c == '\'' || c == '“' => {
+                    out.push_str(&fix_word(&std::mem::take(&mut word)));
+                    out.push(c);
+                    quote = Some(if c == '“' { '”' } else { c });
+                }
+                None if c.is_whitespace() => {
+                    out.push_str(&fix_word(&std::mem::take(&mut word)));
+                    out.push(c);
+                }
+                None => word.push(c),
+            }
+        }
+        out.push_str(&fix_word(&word));
+        out
+    };
+    for (k, v) in patch.set.iter_mut() {
+        if !(k.starts_with("panel.") || k.starts_with("x.")) {
+            continue;
+        }
+        match v {
+            format::Field::Text(t) => *t = fix(t),
+            format::Field::List(items) => items.iter_mut().for_each(|i| *i = fix(i)),
+        }
+    }
 }
 
 /// Saved panel sets: `$XDG_CONFIG_HOME/agent-status/templates/<name>`, beside the prefs.
@@ -448,6 +506,21 @@ mod tests {
         assert!(out.contains("panel cmp: no file at"), "{out}");
         assert!(out.contains("panel x: unknown kind `sparkles`"), "{out}");
         assert!(out.contains("status posted"));
+    }
+
+    #[test]
+    fn relative_paths_become_absolute_for_the_pane() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("shots")).unwrap();
+        std::fs::write(d.path().join("shots/a.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(d.path().join("train.log"), b"x").unwrap();
+        let mut p = format::parse("panel look: image shots/a.png \"the look\"\npanel log: tail train.log n=3\nlook: target=shots/a.png other=missing.png\nnote: shots/a.png stays\n");
+        absolutize(&mut p, d.path());
+        let abs = d.path().join("shots/a.png").display().to_string();
+        assert_eq!(p.set.get("panel.look"), Some(&format::Field::Text(format!("image {abs} \"the look\""))));
+        assert_eq!(p.set.get("panel.log"), Some(&format::Field::Text(format!("tail {} n=3", d.path().join("train.log").display()))));
+        assert_eq!(p.set.get("x.look"), Some(&format::Field::Text(format!("target={abs} other=missing.png"))));
+        assert_eq!(p.note.as_deref(), Some("shots/a.png stays"));
     }
 
     #[test]
