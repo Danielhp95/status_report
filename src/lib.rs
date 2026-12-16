@@ -7,7 +7,9 @@
 pub mod cli;
 pub mod format;
 pub mod gloss;
+pub mod graphics;
 pub mod hooks;
+pub mod host;
 pub mod kitty;
 pub mod model;
 pub mod panel;

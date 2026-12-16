@@ -8,8 +8,6 @@ use notify_debouncer_full::{DebounceEventResult, new_debouncer, notify::Recursiv
 use ratatui::crossterm::event::{self, DisableFocusChange, EnableFocusChange, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::execute;
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -155,13 +153,11 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
 
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableFocusChange);
-    // pictures: kitty reads each PNG itself; `sent` are the images it holds for us
+    // where the pane lives, and how pictures reach the terminal from there
     let env = |k: &str| std::env::var(k).ok();
-    let mut gfx = agent_status::kitty::detect(&env);
-    let mut sent: HashSet<u32> = HashSet::new();
-    let tmux_pane = std::env::var("TMUX_PANE").ok();
-    let mut visible = agent_status::kitty::pane_visible(gfx.tmux, tmux_pane.as_deref());
-    let mut placements: Vec<agent_status::gloss::Placement> = Vec::new();
+    let host = agent_status::host::Host::detect(&env);
+    let mut pictures = agent_status::graphics::detect(&env, &host);
+    let mut placements: Vec<agent_status::graphics::Placement> = Vec::new();
     let mut w = Watched::open(&store, &id);
     let mut scroll = 0usize;
     let mut frame = 0usize;
@@ -199,14 +195,6 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                 fs_cache = (agent_status::show::watch_for(&w.session, &w.meta, t), agent_status::show::progress_count(&w.session, &w.meta));
                 prefs = agent_status::show::read_prefs();
                 last_fs = Instant::now();
-                // pictures sent while the pane was off screen never reached kitty
-                if gfx.kitty && gfx.tmux && !placements.is_empty() {
-                    let now_visible = agent_status::kitty::pane_visible(true, tmux_pane.as_deref());
-                    if now_visible && !visible {
-                        forget_images(&mut sent, gfx.tmux);
-                    }
-                    visible = now_visible;
-                }
             }
             let v = ViewState {
                 now: t,
@@ -225,7 +213,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                     render::draw(f.buffer_mut(), area, &w.session, &v, &theme)
                 } else {
                     let vm = agent_status::viewmodel::build(&w.session, &v);
-                    let (lines, places) = agent_status::gloss::render(&vm, scroll, frame, area.width as usize, area.height as usize, &theme, gfx);
+                    let (lines, places) = agent_status::gloss::render(&vm, scroll, frame, area.width as usize, area.height as usize, &theme, pictures.graphics.as_ref());
                     for (i, line) in lines.iter().enumerate() {
                         f.buffer_mut().set_line(area.x, area.y + i as u16, line, area.width);
                     }
@@ -234,9 +222,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
             }) {
                 break Err(e);
             }
-            if visible {
-                sync_images(&placements, &mut sent, gfx.tmux);
-            }
+            pictures.sink.frame(&placements);
             dirty = false;
             last_draw = Instant::now();
         }
@@ -271,9 +257,8 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                 _ => {}
             },
             Ok(Msg::Term(TermEvent::FocusGained)) => {
-                // another kitty window may be showing this pane now: send the pictures again
-                forget_images(&mut sent, gfx.tmux);
-                visible = true;
+                // another terminal window may be showing this pane now: send the pictures again
+                pictures.sink.forget();
                 let t = now();
                 seen_at = Some(t);
                 let mut m = Map::new();
@@ -282,8 +267,9 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                 dirty = true;
             }
             Ok(Msg::Term(TermEvent::Resize(..))) => {
-                gfx = agent_status::kitty::detect(&env);
-                forget_images(&mut sent, gfx.tmux);
+                // the cell size may have changed (font size, another client)
+                pictures.sink.forget();
+                pictures = agent_status::graphics::detect(&env, &host);
                 dirty = true;
             }
             Ok(Msg::Term(_)) => {}
@@ -291,34 +277,8 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
             Err(RecvTimeoutError::Disconnected) => break Ok(()),
         }
     };
-    sync_images(&[], &mut sent, gfx.tmux);
+    drop(pictures); // frees what the terminal holds for us
     let _ = execute!(std::io::stdout(), DisableFocusChange);
     ratatui::restore();
     result
-}
-
-/// Free every picture kitty holds for this view, so the next draw sends them again.
-fn forget_images(sent: &mut HashSet<u32>, tmux: bool) {
-    sync_images(&[], sent, tmux);
-}
-
-/// Tell kitty about pictures new on screen, and free the ones that left it.
-fn sync_images(placements: &[agent_status::gloss::Placement], sent: &mut HashSet<u32>, tmux: bool) {
-    use agent_status::kitty::{delete, transmit, wrap};
-    let mut out = String::new();
-    let now_ids: HashSet<u32> = placements.iter().map(|p| p.id).collect();
-    for p in placements {
-        if sent.insert(p.id) {
-            out.push_str(&wrap(&transmit(p.id, &p.path, p.cols, p.rows), tmux));
-        }
-    }
-    for id in sent.iter().filter(|id| !now_ids.contains(id)).copied().collect::<Vec<_>>() {
-        out.push_str(&wrap(&delete(id), tmux));
-        sent.remove(&id);
-    }
-    if !out.is_empty() {
-        let mut so = std::io::stdout();
-        let _ = so.write_all(out.as_bytes());
-        let _ = so.flush();
-    }
 }

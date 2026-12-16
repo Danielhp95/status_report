@@ -1,0 +1,132 @@
+//! Where the pane lives: today a tmux pane or a bare terminal. This module is the only
+//! code that knows tmux exists. Opening the pane (`cli::open`), reaching the outer
+//! terminal through it (passthrough), and asking whether the pane is on screen all go
+//! through here, so a different host (no multiplexer, or a rex block) replaces this
+//! module and nothing else.
+
+use std::process::{Command, Output};
+
+pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Host {
+    /// Inside tmux; `pane` is `$TMUX_PANE` when known.
+    Tmux { pane: Option<String> },
+    /// Straight in a terminal.
+    Bare,
+}
+
+impl Host {
+    pub fn detect(env: Env) -> Host {
+        if env("TMUX").is_some_and(|v| !v.is_empty()) { Host::Tmux { pane: env("TMUX_PANE").filter(|p| !p.is_empty()) } } else { Host::Bare }
+    }
+
+    pub fn is_tmux(&self) -> bool {
+        matches!(self, Host::Tmux { .. })
+    }
+
+    /// An escape sequence for the outer terminal, wrapped so the host lets it through
+    /// (tmux needs `allow-passthrough on`).
+    pub fn passthrough(&self, seq: &str) -> String {
+        match self {
+            Host::Tmux { .. } => format!("\x1bPtmux;{}\x1b\\", seq.replace('\x1b', "\x1b\x1b")),
+            Host::Bare => seq.to_string(),
+        }
+    }
+
+    /// Whether what this pane writes reaches the terminal now: tmux passes escapes on
+    /// only from a pane on screen in an attached session.
+    pub fn visible(&self) -> bool {
+        match self {
+            Host::Tmux { pane } => {
+                let mut args = vec!["display", "-p"];
+                if let Some(p) = pane {
+                    args.extend(["-t", p.as_str()]);
+                }
+                args.push("#{window_active} #{session_attached}");
+                match tmux::run(&args) {
+                    Some(o) if o.status.success() => tmux::visible_from(&String::from_utf8_lossy(&o.stdout)),
+                    _ => true,
+                }
+            }
+            Host::Bare => true,
+        }
+    }
+
+    /// The outer terminal's name (`xterm-kitty`): tmux hides it behind its own TERM.
+    pub fn terminal(&self, env: Env) -> Option<String> {
+        match self {
+            Host::Tmux { .. } => tmux::format("#{client_termname}"),
+            Host::Bare => env("TERM"),
+        }
+    }
+
+    /// Cell height / cell width in pixels, for keeping a picture's shape.
+    pub fn cell_ratio(&self) -> Option<f64> {
+        tty_cell_ratio().or_else(|| match self {
+            Host::Tmux { .. } => tmux::format("#{client_cell_width}x#{client_cell_height}").and_then(|s| {
+                let (w, h) = s.split_once('x')?;
+                let (w, h): (f64, f64) = (w.parse().ok()?, h.parse().ok()?);
+                (w > 0.0 && h > 0.0).then_some(h / w)
+            }),
+            Host::Bare => None,
+        })
+    }
+}
+
+fn tty_cell_ratio() -> Option<f64> {
+    // SAFETY: TIOCGWINSZ fills a winsize; a failed call leaves it zeroed.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
+    (ok && ws.ws_xpixel > 0 && ws.ws_ypixel > 0 && ws.ws_col > 0 && ws.ws_row > 0)
+        .then(|| (ws.ws_ypixel as f64 / ws.ws_row as f64) / (ws.ws_xpixel as f64 / ws.ws_col as f64))
+}
+
+/// The tmux commands the CLI and the view use.
+pub mod tmux {
+    use super::*;
+
+    pub fn run(args: &[&str]) -> Option<Output> {
+        Command::new("tmux").args(args).output().ok()
+    }
+
+    /// `tmux display -p FORMAT`, trimmed; None when empty or tmux is missing.
+    pub fn format(f: &str) -> Option<String> {
+        let out = run(&["display", "-p", f])?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    }
+
+    pub(super) fn visible_from(out: &str) -> bool {
+        let mut it = out.split_whitespace();
+        matches!((it.next(), it.next()), (Some("1"), Some(n)) if n != "0")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_and_passthrough() {
+        let env = |k: &str| match k {
+            "TMUX" => Some("/tmp/tmux-1000/default,1,0".to_string()),
+            "TMUX_PANE" => Some("%4".to_string()),
+            _ => None,
+        };
+        let h = Host::detect(&env);
+        assert_eq!(h, Host::Tmux { pane: Some("%4".into()) });
+        assert_eq!(h.passthrough("\x1b_Gx\x1b\\"), "\x1bPtmux;\x1b\x1b_Gx\x1b\x1b\\\x1b\\");
+        let bare = Host::detect(&|_| None);
+        assert_eq!(bare, Host::Bare);
+        assert_eq!(bare.passthrough("\x1b_Gx\x1b\\"), "\x1b_Gx\x1b\\");
+        assert!(bare.visible());
+    }
+
+    #[test]
+    fn visibility() {
+        assert!(tmux::visible_from("1 1\n"));
+        assert!(tmux::visible_from("1 2"));
+        assert!(!tmux::visible_from("0 1"));
+        assert!(!tmux::visible_from("1 0"));
+    }
+}

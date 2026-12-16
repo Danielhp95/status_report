@@ -3,7 +3,7 @@
 //! progress bar, accent-ruled section titles, generous padding.
 
 use crate::render::{Theme, ago, clean, fit, line_width, sparkline, w, wrap};
-use crate::kitty::Gfx;
+use crate::graphics::{Graphics, Placement, TextOnly};
 use crate::viewmodel::{Cmd, ViewModel};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -485,18 +485,9 @@ fn history(vm: &ViewModel, scroll: usize, width: usize, t: &Theme) -> Block {
     Block { lines, min: 3, keep: 90, fill: true }
 }
 
-/// Where a picture goes: kitty is told to read `path` into image `id`, `cols`×`rows` cells.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Placement {
-    pub id: u32,
-    pub path: String,
-    pub cols: usize,
-    pub rows: usize,
-}
-
 struct Cx<'a> {
     t: &'a Theme,
-    gfx: Gfx,
+    gfx: &'a dyn Graphics,
     height: usize,
 }
 
@@ -760,13 +751,10 @@ fn image_lines(p: &crate::viewmodel::Panel, iw: usize, cx: &Cx, out: &mut Vec<Pl
             let label = if pic.label.is_empty() { std::path::Path::new(&pic.path).file_name().map_or(String::new(), |f| f.to_string_lossy().to_string()) } else { pic.label.clone() };
             lines.push(Line::from(vec![Span::styled(clean(&label), st(t.fg).add_modifier(Modifier::BOLD))]));
         }
-        let (cols, rows) = crate::kitty::fit_cells(pic.w, pic.h, cw, max_rows.saturating_sub(lines.len()), cx.gfx.cell_hw);
-        if cx.gfx.kitty && cols > 0 {
-            let id = crate::kitty::image_id(&pic.path, pic.mtime, cols, rows, &format!("{}/{k}", p.id), cx.gfx.salt);
-            for r in 0..rows {
-                lines.push(Line::from(Span::styled(crate::kitty::placeholder_row(r, cols), st(crate::kitty::id_color(id)))));
-            }
-            out.push(Placement { id, path: pic.path.clone(), cols, rows });
+        let (cols, rows) = crate::graphics::fit_cells(pic.w, pic.h, cw, max_rows.saturating_sub(lines.len()), cx.gfx.cell_hw());
+        if let Some((placement, cells)) = cx.gfx.draw(pic, &format!("{}/{k}", p.id), cols, rows) {
+            lines.extend(cells);
+            out.push(placement);
         } else {
             let name = std::path::Path::new(&pic.path).file_name().map_or(pic.path.clone(), |f| f.to_string_lossy().to_string());
             let size = if pic.w > 0 { format!("  {}×{}", pic.w, pic.h) } else { String::new() };
@@ -815,11 +803,11 @@ fn panel(p: &crate::viewmodel::Panel, width: usize, cx: &Cx, out: &mut Vec<Place
 
 /// The whole pane, exactly `height` lines, without pictures (text in their place).
 pub fn view_lines(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height: usize, t: &Theme) -> Vec<Line<'static>> {
-    render(vm, scroll, frame, width, height, t, Gfx::default()).0
+    render(vm, scroll, frame, width, height, t, &TextOnly).0
 }
 
 /// The whole pane, and the pictures kitty must place in it.
-pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height: usize, t: &Theme, gfx: Gfx) -> (Vec<Line<'static>>, Vec<Placement>) {
+pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height: usize, t: &Theme, gfx: &dyn Graphics) -> (Vec<Line<'static>>, Vec<Placement>) {
     let cx = Cx { t, gfx, height };
     let mut placements: Vec<Placement> = Vec::new();
     let hidden = |n: &str| vm.layout.hide.iter().any(|h| h == n);
@@ -970,10 +958,7 @@ pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height:
     let out: Vec<Line<'static>> = out.into_iter().map(|l| fit(l, width)).collect();
     // only pictures still whole on screen after shrinking; a cut one would be torn,
     // so its rows give way to a one-line stand-in
-    let id_of = |s: &Span| match s.style.fg {
-        Some(Color::Rgb(r, g, b)) if s.content.starts_with(crate::kitty::PLACEHOLDER) => Some((r as u32) << 16 | (g as u32) << 8 | b as u32),
-        _ => None,
-    };
+    let id_of = |s: &Span| gfx.placement_of(s);
     let mut rows_seen: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     for l in &out {
         for id in l.spans.iter().filter_map(id_of).collect::<std::collections::HashSet<_>>() {
@@ -1171,29 +1156,29 @@ mod tests {
         pic.title = "the look".into();
         pic.images = vec![crate::viewmodel::Picture { label: String::new(), path: "/x/target.png".into(), w: 390, h: 844, mtime: 5.0 }];
         vm.panels = vec![pic.clone()];
-        let gfx = Gfx { kitty: true, tmux: true, cell_hw: 2.0, salt: 1 };
-        let (lines, places) = render(&vm, 0, 0, 60, 60, &Theme::default(), gfx);
+        let gfx = crate::kitty::Kitty::new(Some(2.0), 1);
+        let (lines, places) = render(&vm, 0, 0, 60, 60, &Theme::default(), &gfx);
         assert_eq!(places.len(), 1);
         let pl = &places[0];
         assert_eq!(pl.path, "/x/target.png");
         assert!(pl.rows <= 27 && pl.cols >= 5, "{pl:?}");
-        let ph: Vec<&Line> = lines.iter().filter(|l| l.spans.iter().any(|s| s.content.starts_with(crate::kitty::PLACEHOLDER))).collect();
+        let ph: Vec<&Line> = lines.iter().filter(|l| l.spans.iter().any(|s| gfx.placement_of(s).is_some())).collect();
         assert_eq!(ph.len(), pl.rows);
         // without kitty: a text stand-in, no placements
-        let (lines, places) = render(&vm, 0, 0, 60, 60, &Theme::default(), Gfx::default());
+        let (lines, places) = render(&vm, 0, 0, 60, 60, &Theme::default(), &TextOnly);
         assert!(places.is_empty());
         assert!(text(&lines).iter().any(|l| l.contains("▣ target.png") && l.contains("390×844")));
         // options side by side
         pic.images = ["a", "b", "c"].iter().map(|l| crate::viewmodel::Picture { label: l.to_string(), path: format!("/x/{l}.png"), w: 390, h: 844, mtime: 1.0 }).collect();
         vm.panels = vec![pic];
-        let (lines, places) = render(&vm, 0, 0, 90, 60, &Theme::default(), gfx);
+        let (lines, places) = render(&vm, 0, 0, 90, 60, &Theme::default(), &gfx);
         assert_eq!(places.len(), 3);
         let labels = text(&lines).into_iter().find(|l| l.trim_start().starts_with('a') && l.contains(" b ") || l.contains("b  ")).unwrap_or_default();
         assert!(labels.contains('a') && labels.contains('b') && labels.contains('c'), "{labels:?}");
         // a short pane keeps the picture whole or drops it; never a torn placement
-        let (lines, places) = render(&vm, 0, 0, 90, 16, &Theme::default(), gfx);
+        let (lines, places) = render(&vm, 0, 0, 90, 16, &Theme::default(), &gfx);
         for p in &places {
-            let n = lines.iter().filter(|l| l.spans.iter().any(|s| s.style.fg == Some(crate::kitty::id_color(p.id)))).count();
+            let n = lines.iter().filter(|l| l.spans.iter().any(|s| gfx.placement_of(s) == Some(p.id))).count();
             assert_eq!(n, p.rows, "{p:?}");
         }
     }
@@ -1223,12 +1208,12 @@ mod tests {
             p
         };
         vm.panels = vec![pic("a1"), pic("a2")];
-        let gfx = Gfx { kitty: true, tmux: false, cell_hw: 2.0, salt: 7 };
-        let (_, places) = render(&vm, 0, 0, 60, 120, &Theme::default(), gfx);
+        let gfx = crate::kitty::Kitty::new(Some(2.0), 7);
+        let (_, places) = render(&vm, 0, 0, 60, 120, &Theme::default(), &gfx);
         assert_eq!(places.len(), 2, "{places:?}");
         assert_ne!(places[0].id, places[1].id);
         // another view (another salt) gets other ids for the same picture
-        let (_, other) = render(&vm, 0, 0, 60, 120, &Theme::default(), Gfx { salt: 8, ..gfx });
+        let (_, other) = render(&vm, 0, 0, 60, 120, &Theme::default(), &crate::kitty::Kitty::new(Some(2.0), 8));
         assert_ne!(other[0].id, places[0].id);
     }
 

@@ -3,9 +3,17 @@
 //! (U+10EEEE, the image id in the foreground colour, row and column in diacritics) where
 //! the picture goes. Text cells survive tmux pane switches, scrolling and clipping.
 //!
-//! Only the transport knows about tmux (`wrap`): leaving tmux means dropping that wrap.
+//! `Kitty` is the `graphics::Graphics` (cells), `KittySink` the `graphics::Sink`
+//! (escapes, through `host::Host::passthrough`). Nothing here knows about tmux.
 
-use ratatui::style::Color;
+use crate::graphics::{Graphics, Placement, Sink};
+use crate::host::Host;
+use crate::viewmodel::Picture;
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use std::collections::HashSet;
+use std::io::Write;
+use std::time::{Duration, Instant};
 
 pub const PLACEHOLDER: char = '\u{10EEEE}';
 
@@ -109,113 +117,117 @@ pub fn delete(id: u32) -> String {
     format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\")
 }
 
-/// Inside tmux, escapes reach kitty only through passthrough (`allow-passthrough on`).
-pub fn wrap(seq: &str, tmux: bool) -> String {
-    if tmux { format!("\x1bPtmux;{}\x1b\\", seq.replace('\x1b', "\x1b\x1b")) } else { seq.to_string() }
+/// Pictures as kitty Unicode placeholders.
+pub struct Kitty {
+    cell_hw: f64,
+    /// Mixed into ids: this view's own, so two views never free each other's pictures.
+    salt: u32,
 }
 
-/// Where the pane runs: whether kitty draws the pictures, whether escapes need the tmux
-/// wrap, and how tall a cell is for its width (for the picture's aspect ratio).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Gfx {
-    pub kitty: bool,
-    pub tmux: bool,
-    /// cell height / cell width in pixels
-    pub cell_hw: f64,
-    /// Mixed into image ids: this view's own (the process id).
-    pub salt: u32,
-}
-
-impl Default for Gfx {
-    fn default() -> Self {
-        Gfx { kitty: false, tmux: false, cell_hw: 2.0, salt: 0 }
+impl Kitty {
+    pub fn new(cell_hw: Option<f64>, salt: u32) -> Kitty {
+        Kitty { cell_hw: cell_hw.filter(|r| (0.8..=4.0).contains(r)).unwrap_or(2.0), salt }
     }
 }
 
-/// Detect the terminal. `AGENT_STATUS_IMAGES=off|kitty` overrides.
-pub fn detect(env: &dyn Fn(&str) -> Option<String>) -> Gfx {
-    let tmux = env("TMUX").is_some_and(|v| !v.is_empty());
-    let tmux_fmt = |f: &str| -> Option<String> {
-        if !tmux {
+impl Graphics for Kitty {
+    fn cell_hw(&self) -> f64 {
+        self.cell_hw
+    }
+    fn draw(&self, pic: &Picture, slot: &str, cols: usize, rows: usize) -> Option<(Placement, Vec<Line<'static>>)> {
+        let (cols, rows) = (cols.min(MAX_CELLS), rows.min(MAX_CELLS));
+        if cols == 0 || rows == 0 || pic.w == 0 {
             return None;
         }
-        let out = std::process::Command::new("tmux").args(["display", "-p", f]).output().ok()?;
-        Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
-    };
-    let kitty = match env("AGENT_STATUS_IMAGES").as_deref() {
-        Some("off") | Some("0") | Some("no") | Some("none") => false,
-        Some("kitty") | Some("on") | Some("1") => true,
-        _ => {
-            if tmux {
-                tmux_fmt("#{client_termname}").is_some_and(|t| t.contains("kitty"))
-            } else {
-                env("KITTY_WINDOW_ID").is_some() || env("TERM").is_some_and(|t| t.contains("kitty"))
+        let id = image_id(&pic.path, pic.mtime, cols, rows, slot, self.salt);
+        let style = Style::default().fg(id_color(id));
+        let lines = (0..rows).map(|r| Line::from(Span::styled(placeholder_row(r, cols), style))).collect();
+        Some((Placement { id, path: pic.path.clone(), cols, rows }, lines))
+    }
+    fn placement_of(&self, span: &Span) -> Option<u32> {
+        match span.style.fg {
+            Some(Color::Rgb(r, g, b)) if span.content.starts_with(PLACEHOLDER) => Some((r as u32) << 16 | (g as u32) << 8 | b as u32),
+            _ => None,
+        }
+    }
+}
+
+/// Sends pictures to kitty: kitty reads each file itself, so only paths travel.
+pub struct KittySink {
+    host: Host,
+    out: Box<dyn Write>,
+    /// Images kitty holds for this view.
+    sent: HashSet<u32>,
+    /// Whether the host passes escapes on now, checked at most once a second.
+    visible: bool,
+    checked: Option<Instant>,
+}
+
+impl KittySink {
+    pub fn new(host: Host, out: Box<dyn Write>) -> KittySink {
+        KittySink { host, out, sent: HashSet::new(), visible: true, checked: None }
+    }
+
+    fn write(&mut self, s: &str) {
+        if !s.is_empty() {
+            let _ = self.out.write_all(s.as_bytes());
+            let _ = self.out.flush();
+        }
+    }
+
+    fn free_all(&mut self) {
+        let out: String = self.sent.drain().map(|id| self.host.passthrough(&delete(id))).collect();
+        self.write(&out);
+    }
+}
+
+impl Sink for KittySink {
+    fn frame(&mut self, placements: &[Placement]) {
+        // what is sent while the host hides the pane is lost: hold it, and send it all
+        // again when the pane is back
+        if !placements.is_empty() && self.checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            let now = self.host.visible();
+            self.checked = Some(Instant::now());
+            if now && !self.visible {
+                self.free_all();
+            }
+            self.visible = now;
+        }
+        if !self.visible {
+            return;
+        }
+        let mut out = String::new();
+        for p in placements {
+            if self.sent.insert(p.id) {
+                out.push_str(&self.host.passthrough(&transmit(p.id, &p.path, p.cols, p.rows)));
             }
         }
-    };
-    let mut cell_hw = cell_ratio_from_tty();
-    if cell_hw.is_none() {
-        cell_hw = tmux_fmt("#{client_cell_width}x#{client_cell_height}").and_then(|s| {
-            let (w, h) = s.split_once('x')?;
-            let (w, h): (f64, f64) = (w.parse().ok()?, h.parse().ok()?);
-            (w > 0.0 && h > 0.0).then_some(h / w)
-        });
+        let keep: HashSet<u32> = placements.iter().map(|p| p.id).collect();
+        let gone: Vec<u32> = self.sent.iter().filter(|id| !keep.contains(id)).copied().collect();
+        for id in gone {
+            out.push_str(&self.host.passthrough(&delete(id)));
+            self.sent.remove(&id);
+        }
+        self.write(&out);
     }
-    Gfx { kitty, tmux, cell_hw: cell_hw.filter(|r| (0.8..=4.0).contains(r)).unwrap_or(2.0), salt: std::process::id() }
-}
 
-fn cell_ratio_from_tty() -> Option<f64> {
-    // SAFETY: TIOCGWINSZ fills a winsize; a failed call leaves it zeroed.
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
-    (ok && ws.ws_xpixel > 0 && ws.ws_ypixel > 0 && ws.ws_col > 0 && ws.ws_row > 0)
-        .then(|| (ws.ws_ypixel as f64 / ws.ws_row as f64) / (ws.ws_xpixel as f64 / ws.ws_col as f64))
-}
-
-/// tmux passes escapes on (with `allow-passthrough on`) only from a pane on screen.
-/// Reads `#{window_active} #{session_attached}` for `pane`; outside tmux, always visible.
-pub fn pane_visible(tmux: bool, pane: Option<&str>) -> bool {
-    if !tmux {
-        return true;
-    }
-    let mut cmd = std::process::Command::new("tmux");
-    cmd.args(["display", "-p"]);
-    if let Some(p) = pane {
-        cmd.args(["-t", p]);
-    }
-    cmd.arg("#{window_active} #{session_attached}");
-    match cmd.output() {
-        Ok(o) if o.status.success() => visible_from(&String::from_utf8_lossy(&o.stdout)),
-        _ => true,
+    fn forget(&mut self) {
+        self.free_all();
+        self.checked = None;
     }
 }
 
-fn visible_from(out: &str) -> bool {
-    let mut it = out.split_whitespace();
-    matches!((it.next(), it.next()), (Some("1"), Some(n)) if n != "0")
-}
-
-/// Cells for a `w`×`h` px picture within `max_cols`×`max_rows`, keeping its shape.
-pub fn fit_cells(w: u32, h: u32, max_cols: usize, max_rows: usize, cell_hw: f64) -> (usize, usize) {
-    if w == 0 || h == 0 || max_cols == 0 || max_rows == 0 {
-        return (0, 0);
+impl Drop for KittySink {
+    fn drop(&mut self) {
+        self.free_all();
     }
-    let max_cols = max_cols.min(MAX_CELLS);
-    let max_rows = max_rows.min(MAX_CELLS);
-    let aspect = h as f64 / w as f64 / cell_hw; // rows per column
-    let mut cols = max_cols;
-    let mut rows = (cols as f64 * aspect).round().max(1.0) as usize;
-    if rows > max_rows {
-        rows = max_rows;
-        cols = ((rows as f64 / aspect).round() as usize).clamp(1, max_cols);
-    }
-    (cols, rows)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::render::w;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn placeholders_are_one_cell_each_and_carry_row_and_column() {
@@ -237,7 +249,6 @@ mod tests {
         assert_eq!(base64(b"/a.png"), "L2EucG5n");
         assert_eq!(base64(b"ab"), "YWI=");
         assert_eq!(transmit(7, "/a.png", 10, 4), "\x1b_Ga=T,t=f,f=100,i=7,U=1,c=10,r=4,q=2;L2EucG5n\x1b\\");
-        assert_eq!(wrap("\x1b_Gx\x1b\\", true), "\x1bPtmux;\x1b\x1b_Gx\x1b\x1b\\\x1b\\");
         assert_eq!(id_color(0x0a0b0c), Color::Rgb(10, 11, 12));
         let id = image_id("/a.png", 1.0, 10, 4, "look/0", 1);
         assert!(id > 0 && id < 1 << 24);
@@ -247,20 +258,46 @@ mod tests {
     }
 
     #[test]
-    fn visibility() {
-        assert!(visible_from("1 1\n"));
-        assert!(visible_from("1 2"));
-        assert!(!visible_from("0 1"));
-        assert!(!visible_from("1 0"));
-        assert!(pane_visible(false, None));
+    fn draw_and_find_placements() {
+        let k = Kitty::new(Some(2.0), 3);
+        let pic = Picture { path: "/a.png".into(), w: 10, h: 10, mtime: 1.0, ..Default::default() };
+        let (p, lines) = k.draw(&pic, "look/0", 4, 2).unwrap();
+        assert_eq!((p.cols, p.rows, lines.len()), (4, 2, 2));
+        assert_eq!(k.placement_of(&lines[1].spans[0]), Some(p.id));
+        assert_eq!(k.placement_of(&Span::raw("text")), None);
+        assert!(k.draw(&Picture { w: 0, ..pic }, "look/0", 4, 2).is_none());
+    }
+
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]
-    fn fit_keeps_the_shape() {
-        // a phone screenshot 390×844 in 40 columns of 1:2 cells is tall: rows cap it
-        assert_eq!(fit_cells(390, 844, 40, 20, 2.0), (18, 20));
-        // a wide plot fills the width
-        assert_eq!(fit_cells(1200, 400, 40, 20, 2.0), (40, 7));
-        assert_eq!(fit_cells(0, 10, 40, 20, 2.0), (0, 0));
+    fn sink_sends_new_frees_gone_and_resends_after_forget() {
+        let buf = Buf::default();
+        let take = |b: &Buf| String::from_utf8(std::mem::take(&mut *b.0.lock().unwrap())).unwrap();
+        let mut s = KittySink::new(Host::Bare, Box::new(buf.clone()));
+        let p = |id| Placement { id, path: "/a.png".into(), cols: 2, rows: 1 };
+        s.frame(&[p(1), p(2)]);
+        let out = take(&buf);
+        assert!(out.contains("i=1,") && out.contains("i=2,") && out.contains("a=T"));
+        s.frame(&[p(1), p(2)]);
+        assert_eq!(take(&buf), "", "nothing new, nothing sent");
+        s.frame(&[p(2)]);
+        assert_eq!(take(&buf), delete(1));
+        s.forget();
+        assert_eq!(take(&buf), delete(2));
+        s.frame(&[p(2)]);
+        assert!(take(&buf).contains("a=T,t=f,f=100,i=2,"));
+        drop(s);
+        assert_eq!(take(&buf), delete(2), "freed on exit");
     }
 }

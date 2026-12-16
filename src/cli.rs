@@ -230,9 +230,7 @@ fn panel_warnings(patch: &format::Patch) -> Vec<String> {
     out
 }
 
-fn tmux(args: &[&str]) -> Option<std::process::Output> {
-    Command::new("tmux").args(args).output().ok()
-}
+use crate::host::tmux::run as tmux;
 
 fn sibling(exe: &str) -> String {
     std::env::current_exe()
