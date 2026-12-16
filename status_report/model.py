@@ -112,6 +112,7 @@ def _history(events, labels, seen, now):
         elif kind in ("agent_start", "agent_stop"):
             verb = "started" if kind == "agent_start" else "done"
             items.append(HistoryItem(ts, agent, f"{labels.get(agent, agent)} {verb}", _is_new(ts, seen, now), "agent"))
+    items.sort(key=lambda h: h.ts)
     return items[::-1]
 
 

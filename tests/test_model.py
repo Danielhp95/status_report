@@ -152,3 +152,11 @@ class LayoutTest(StateDirTest):
         t = time.perf_counter()
         view_lines(model.load(s), 80, 50, 10, time.time())
         self.assertLess(time.perf_counter() - t, 0.3)
+
+
+class OrderTest(StateDirTest):
+    def test_history_sorted_by_time_even_when_written_out_of_order(self):
+        s = "ooo"
+        store.append_event(s, "main", "status", {"blocks": [], "note": "late"}, ts=fixtures.at(1))
+        store.append_event(s, "main", "status", {"blocks": [], "note": "early"}, ts=fixtures.at(30))
+        self.assertEqual([h.text for h in model.load(s).history], ["late", "early"])
