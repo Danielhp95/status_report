@@ -100,15 +100,21 @@ pub fn open(store: &Store, env: Env) -> (i32, String) {
     {
         return (0, format!("status pane already open ({existing})"));
     }
-    // AGENT_STATUS_VIEW picks the view: "go" (agent-status-view-go), a program name or a path.
-    let view = match env("AGENT_STATUS_VIEW").filter(|v| !v.is_empty()).as_deref() {
-        None | Some("rust") => sibling("agent-status-view"),
-        Some("go") => sibling("agent-status-view-go"),
-        Some(other) => other.to_string(),
+    // AGENT_STATUS_VIEW picks the view: gloss (default) or classic (the Rust view's two
+    // looks), go (agent-status-view-go), or any program name or path.
+    let choice = env("AGENT_STATUS_VIEW").filter(|v| !v.is_empty());
+    let (view, style) = match choice.as_deref() {
+        None | Some("rust") | Some("gloss") => (sibling("agent-status-view"), "gloss"),
+        Some("classic") => (sibling("agent-status-view"), "classic"),
+        Some("go") => (sibling("agent-status-view-go"), "gloss"),
+        Some(other) => (other.to_string(), "gloss"),
     };
     let cmd = format!("{} {}", shell_quote(&view), shell_quote(&session));
     let root = format!("AGENT_STATUS_DIR={}", store.root.display());
-    let Some(out) = tmux(&["split-window", "-h", "-d", "-l", "42%", "-t", &here, "-e", &root, "-P", "-F", "#{pane_id}", &cmd]) else {
+    let style = format!("AGENT_STATUS_STYLE={style}");
+    // the Go view finds agent-status here when it isn't beside it
+    let bin = format!("AGENT_STATUS_BIN={}", sibling("agent-status"));
+    let Some(out) = tmux(&["split-window", "-h", "-d", "-l", "42%", "-t", &here, "-e", &root, "-e", &style, "-e", &bin, "-P", "-F", "#{pane_id}", &cmd]) else {
         return (1, "agent-status: tmux not found".into());
     };
     if !out.status.success() {

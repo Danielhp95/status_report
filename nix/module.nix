@@ -14,9 +14,21 @@ in
 {
   options.programs.agent-status = {
     enable = lib.mkEnableOption "agent-status, a live status pane for Claude Code sessions";
+    view = lib.mkOption {
+      type = lib.types.enum [
+        "gloss"
+        "classic"
+        "go"
+      ];
+      default = "gloss";
+      description = ''
+        The pane `agent-status open` starts: the Rust view in the gloss or classic look,
+        or the Bubble Tea view. AGENT_STATUS_VIEW still overrides it per session.
+      '';
+    };
     package = lib.mkOption {
       type = lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.default.override { defaultView = cfg.view; };
       description = "The agent-status package.";
     };
     hooks = lib.mkOption {
