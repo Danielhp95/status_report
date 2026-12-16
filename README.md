@@ -172,6 +172,9 @@ tmux -L as-compare attach
 
 ## Developing
 
+The layers, the view model contract other front ends read, and where a new panel
+kind, picture protocol or host goes: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ```sh
 nix develop -c cargo test
 nix build                       # runs the tests too

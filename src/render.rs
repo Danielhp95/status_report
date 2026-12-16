@@ -952,7 +952,7 @@ pub fn view_lines(s: &Session, v: &ViewState, width: usize, height: usize, t: &T
     for c in &panels {
         let mut lines = vec![rule(&c.title.to_uppercase(), &format!("{} ago", ago(c.age_s)), width, t)];
         let text = crate::viewmodel::panel_text(c);
-        let list = text.len() > 1 && matches!(c.kind.as_str(), "checklist" | "text");
+        let list = text.len() > 1 && matches!(c.kind, crate::panel::Kind::Checklist | crate::panel::Kind::Text);
         for l in &text {
             if !list {
                 lines.extend(labelled(Span::raw(""), l, t.fg(), width, 3));

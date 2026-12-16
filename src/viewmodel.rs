@@ -8,7 +8,9 @@ use crate::model::{Agent, HistKind, MAIN, Session, State};
 use crate::render::{FLASH_SECS, NEW_SECS, ViewState};
 use serde::Serialize;
 
-pub const VERSION: u32 = 1;
+/// The view model's version, `v` in its JSON (`agent-status snapshot`): bumped when a
+/// field changes meaning or goes away. 2: panels (typed kinds, pictures) and layout rows.
+pub const VERSION: u32 = 2;
 const QUIET_SECS: f64 = 300.0;
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -66,8 +68,7 @@ pub struct Panel {
     pub id: String,
     /// The helper that declared it; empty for the main agent.
     pub owner: String,
-    /// text | kv | bars | chart | checklist | table | tail | image
-    pub kind: String,
+    pub kind: crate::panel::Kind,
     pub title: String,
     pub age_s: f64,
     /// The value, one item per line (text, kv, bars, checklist, table, tail).
@@ -216,7 +217,7 @@ fn panel_of(a: &Agent, owner: &str, id: &str, spec: &crate::panel::Spec, now: f6
     let mut p = Panel {
         id: if owner.is_empty() { id.to_string() } else { format!("{}/{id}", slug(owner)) },
         owner: owner.to_string(),
-        kind: spec.kind.name().into(),
+        kind: spec.kind,
         title: if owner.is_empty() { title } else { format!("{owner} · {title}") },
         age_s,
         rows: spec.num("rows").or(spec.num("height")),
@@ -298,8 +299,9 @@ pub fn panels_of(s: &Session, layout: &Layout, now: f64) -> (Vec<Panel>, Vec<Str
 
 /// A panel as plain text lines, for views that can't draw it (classic, `show`).
 pub fn panel_text(p: &Panel) -> Vec<String> {
-    let mut out = match p.kind.as_str() {
-        "chart" => p
+    use crate::panel::Kind;
+    let mut out = match p.kind {
+        Kind::Chart => p
             .series
             .iter()
             .map(|s| {
@@ -308,7 +310,7 @@ pub fn panel_text(p: &Panel) -> Vec<String> {
                 format!("{name}{} {}", crate::render::sparkline(&s.points.iter().rev().take(24).rev().copied().collect::<Vec<_>>()), fmt_num(last))
             })
             .collect(),
-        "image" => p.images.iter().map(|i| format!("▣ {}{}", if i.label.is_empty() { String::new() } else { format!("{}: ", i.label) }, i.path)).collect(),
+        Kind::Image => p.images.iter().map(|i| format!("▣ {}{}", if i.label.is_empty() { String::new() } else { format!("{}: ", i.label) }, i.path)).collect(),
         _ => p.lines.clone(),
     };
     if let Some(pr) = &p.problem {
@@ -864,6 +866,24 @@ mod tests {
         let vm = build(&s, &ViewState { now: 10.0, ..Default::default() });
         assert_eq!(vm.panels[0].id, "verifier_lane/dl");
         assert_eq!(vm.layout.rows, vec![vec!["verifier_lane/dl".to_string(), "plan+now".into()]]);
+    }
+
+    /// The JSON other front ends (a rex block) read: these names are the contract.
+    #[test]
+    fn snapshot_contract() {
+        let s = Session::from_events("s", &[st(1.0, MAIN, "doing: x\npanel loss: chart\nloss: 1\npanel look: image /nope.png \"the look\"\nlayout: now | look")]);
+        let vm = build(&s, &ViewState { now: 5.0, ..Default::default() });
+        let j = serde_json::to_value(&vm).unwrap();
+        assert_eq!(j["v"], 2);
+        assert_eq!(j["layout"]["rows"], json!([["now", "look"]]));
+        assert_eq!(j["panels"][0]["kind"], "chart");
+        assert_eq!(j["panels"][0]["series"][0]["points"], json!([1.0]));
+        let look = &j["panels"][1];
+        assert_eq!((look["kind"].as_str(), look["title"].as_str()), (Some("image"), Some("the look")));
+        for k in ["label", "path", "w", "h", "mtime"] {
+            assert!(look["images"][0].get(k).is_some(), "picture field {k}");
+        }
+        assert!(look["problem"].as_str().unwrap().starts_with("no file"));
     }
 
     #[test]

@@ -4,9 +4,12 @@
 
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Serialized lowercase (`"chart"`), the view model's panel `kind`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Kind {
     /// Free text, one line per item.
+    #[default]
     Text,
     /// `key: value` pairs, aligned.
     Kv,
