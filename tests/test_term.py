@@ -74,7 +74,8 @@ class OpenTest(StateDirTest):
         self.assertIn("agent-status view s1", buf.getvalue())
 
     def test_open_without_session_returns_2(self):
-        self.assertEqual(pane.open_pane({"TMUX_PANE": "%1"}), 2)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(pane.open_pane({"TMUX_PANE": "%1"}), 2)
 
     def test_open_splits_and_records(self):
         with redirect_stdout(io.StringIO()):

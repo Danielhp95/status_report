@@ -19,6 +19,7 @@ buildPythonApplication {
       ../pyproject.toml
       ../status_report
       ../tests
+      ../nix/hooks.json
     ];
   };
   build-system = [ setuptools ];

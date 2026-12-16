@@ -22,6 +22,22 @@
         default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
       });
 
+      # The `hooks` object for Claude Code's settings, pointing at a given
+      # agent-status package; and the lines for CLAUDE.md.
+      lib.hooksWith =
+        package:
+        builtins.fromJSON (
+          builtins.replaceStrings [ "@agentStatus@" ] [ "${package}/bin/agent-status" ] (
+            builtins.readFile ./nix/hooks.json
+          )
+        );
+      lib.contextSnippet = builtins.readFile ./nix/context.md;
+
+      homeManagerModules.default = {
+        key = "agent-status";
+        imports = [ (import ./nix/module.nix self) ];
+      };
+
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
           packages = [
