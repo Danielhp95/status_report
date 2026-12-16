@@ -10,6 +10,9 @@ finishes, your guess changes, you make a call I'll notice or you need
 me, and at least every ~10 minutes of work. When you start helper
 agents, tell each to post its own status the same way (who posted is
 filled in automatically). A reminder may appear in your context when a
-post is overdue. When I describe how I want the pane to look or what
-it should track, change it with the skill's `show:`/`hide:` keys (and
-`agent-status prefs` when I say it should always be so).
+post is overdue. Shape the pane for the task with panels (a chart,
+bars, a table, pictures): when I show you a picture of the look I'm
+going for, pin it in an `image` panel. When I describe how I want the
+pane to look or what it should track, change it with `panel`/`layout:`/
+`show:`/`hide:` (and `agent-status prefs` or a template when I say it
+should always be so).

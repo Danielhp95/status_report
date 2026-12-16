@@ -72,8 +72,51 @@ STATUS
 | `evidence` | `- [x] for the guess` / `- [-] against it` / `- neutral` | under the hypothesis |
 | `calls` | `- decision, with its reason` | decisions the user will notice |
 | `facts` | `- branch: fix/x`, `- run: 4411` | one dim line |
-| `plots` | `- /path/to/plot.png — what it shows` | a caption with the path |
-| any other key | `tests: 41/43 passing`, or a `- item` list (items may carry `[x]`/`[>]`/`[!]` marks) | kept under its own name; a later post updates or clears (`tests: -`) just that key. Shown with the notes, or as its own panel when `show:` names it |
+| `plots` | `- /path/to/plot.png — what it shows` | a caption with the path (to *show* a picture, declare an `image` panel, below) |
+| any other key | `tests: 41/43 passing`, or a `- item` list (items may carry `[x]`/`[>]`/`[!]` marks) | kept under its own name; a later post updates or clears (`tests: -`) just that key. Shown with the notes, or as its own panel when `show:`/`layout:` names it |
+
+## Panels: shape the pane for the task
+
+Declare a panel once, then update it by its id. Pick what lets the user see the
+task at a glance: a training run wants a loss chart, a download a bar per file,
+a UI task the look you're aiming for.
+
+```bash
+agent-status <<'STATUS'
+panel look: image ~/shots/target-390.png "the look I'm going for"
+panel pick: options a=q4-a.png b=q4-b.png c=q4-c.png "which header?"
+panel loss: chart rows=6 "loss"
+loss: train=0.412 val=0.530
+panel files: bars
+files: model.bin 40%, tokenizer.json 3/3
+layout: now + plan | look; loss
+STATUS
+```
+
+| kind | value | draws |
+|---|---|---|
+| `image` (also `compare`, `options`) | paths, or `label=path` pairs | the pictures themselves, side by side (kitty); PNG only. Use it for the target look, target vs current, options for the user to pick from, a rendered plot |
+| `chart` | numbers: `loss: 0.41`, or named series `loss: train=0.41 val=0.53` | a line chart; **each post appends a point**; `- item` lists replace the series; `max=N` points kept (300) |
+| `bars` | `name 40%`, `name 3/10`, one per item or comma-separated | a bar per item |
+| `kv` | `step=1200, acc=0.913` or `- key: value` items | aligned keys and values |
+| `table` | `- a \| b \| c` rows; the first is the header | columns |
+| `checklist` | `- [x] item` / `- [!] item` | marks |
+| `tail` | a file path; `n=8` | the file's last lines, live |
+| `text` | anything | the text |
+
+- Options: `rows=N` (height), `"a title"` (else the id). `panel look: -` removes it.
+- A picture's file can change: the pane redraws it when its mtime changes, so
+  re-render to the same path. Convert other formats first (`magick a.jpg a.png`).
+  Relative paths are made absolute when you post.
+- `put` tells you what it can't draw (missing file, not a PNG, unknown kind): fix it.
+- `layout:` arranges rows: `;` or `,` between rows, `|` between columns, `+`
+  stacks blocks in one column. Names: `now`, your panel ids, and the sections
+  below. Unnamed panels come after the now card; sections after them.
+- Helpers can declare their own panels; they show as `<helper> · <title>`,
+  and `layout:` names them as `<helper>/<id>`.
+- **Templates** save a set of panels/layout for a kind of task:
+  `agent-status template caracole-ui <<'T' … T`, then `use: caracole-ui` in a
+  post. `agent-status template` lists them.
 
 ## When the user wants the pane different
 
@@ -84,8 +127,9 @@ layout keys and, where needed, a key of your own that you keep current:
 
 | key | does |
 |---|---|
+| `layout: now + plan \| look; loss` | rows and columns, as above; what it names is drawn first and shrinks last |
 | `show: tests, plan` | these come first, right under the now card, in this order, and are the last to shrink when the pane is short. A name that isn't a section is one of your own keys: it gets its own panel |
-| `hide: activity, notes` | these sections are not drawn |
+| `hide: activity, notes` | these sections and panels are not drawn |
 
 Sections: `progress`, `watch` (the log tail), `plan`, `investigation`,
 `agents` (helpers), `notes` (calls, facts, plots, unshown keys of your
@@ -96,7 +140,7 @@ So "show me GPU memory while it trains" becomes `gpu_memory: 18.2/24 GB`
 plus `show: gpu_memory`, and you post the new number whenever you check
 it (or, for numbers a job writes to a log, `watch:` that log instead).
 
-`show`/`hide` last for this session. When the user says it should
+`layout`/`show`/`hide` last for this session. When the user says it should
 always be so ("from now on", "always", "never show me…"), save it for
 every session as well:
 
@@ -107,8 +151,13 @@ L
 ```
 
 `agent-status prefs` with no input prints the saved layout; `show: -`
-or `hide: -` there removes a line. A session's own `show`/`hide` win
+or `hide: -` there removes a line. Prefs keep `show`, `hide` and `layout`;
+panels for a kind of task go in a template instead. A session's own keys win
 over the saved ones. Tell the user in one line what you changed.
+
+When the user shows you a picture of what they want ("this is the look I'm
+going for"), pin it: `panel look: image <path> "the look"`, so it stays in
+view while you work.
 
 ## How to write it
 
@@ -147,5 +196,5 @@ each helper's prompt:
 > step and when you finish: `doing:` (and `plan:` if you have steps). See the
 > agent-status skill.
 
-Each helper gets its own row under yours in the pane. Your own status should
+Each helper gets its own row under yours in the pane, and any panels it declares. Your own status should
 summarize the helpers rather than repeat their detail.

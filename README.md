@@ -100,6 +100,7 @@ An agent's status is the fold of its `status` patches.
 | `agent-status-view [SESSION]` | the live view (`j`/`k` scroll, `g` top, `r` reload, `q` quit) |
 | `agent-status hook <Event>` | the Claude Code hook handler; never fails |
 | `agent-status prune [--days 14]` | remove old sessions |
+| `agent-status prefs` / `template [NAME]` | the lasting layout; saved panel sets |
 
 ## Installing (Nix)
 
@@ -116,21 +117,38 @@ Colours come from `~/.config/claude-sessions/theme.json` when it exists.
 
 ## Shaping the pane
 
-You can tell the agent how you want the pane: "keep the test count on top",
-"hide the activity list", "track GPU memory while it trains". The skill turns that
-into two keys it posts, plus keys of its own:
+Each agent shapes the pane for its task with **panels**: declared once, then
+updated by id. A training run gets a loss chart, a download a bar per file, a UI
+task the look it's aiming for:
 
 ```
-tests:
-- [x] 41/43 passing
-- [!] read_partial flaky
-show: tests, plan        # first under the now card, last to shrink; own keys get a panel
-hide: activity           # not drawn
+panel look: image ~/shots/target-390.png "the look I'm going for"
+panel pick: options a=q4-a.png b=q4-b.png c=q4-c.png "which header?"
+panel loss: chart rows=6
+loss: train=0.412 val=0.530      # each post appends a point
+panel files: bars
+files: model.bin 40%, tokenizer.json 3/3
+layout: now + plan | look; loss  # rows ; columns | stacked +
 ```
 
-That lasts for the session. For every session (`"from now on…"`), the agent saves
-it with `agent-status prefs <<'L' … L` to `~/.config/agent-status/layout`. A
-session's own `show`/`hide` win over the saved ones.
+Kinds: `image` (`compare`, `options`), `chart`, `bars`, `kv`, `table`,
+`checklist`, `tail`, `text`. Helpers' panels appear as `<helper> · <title>`.
+`put` reports what it can't draw (missing file, not a PNG, unknown kind).
+
+**Pictures** use kitty's graphics protocol with Unicode placeholders: kitty reads
+the PNG from disk itself (`t=f`), and the pane prints placeholder cells where
+it goes, so pictures survive tmux pane switches and scrolling. Inside tmux this
+needs `allow-passthrough on`. Elsewhere, and in `show`, a picture is a line with
+its path. `AGENT_STATUS_IMAGES=off|kitty` overrides the detection. A redrawn
+file (same path, new mtime) is sent again.
+
+You can also tell the agent how you want the pane: "keep the test count on top",
+"hide the activity list", "track GPU memory while it trains". It posts
+`layout:`, `show: tests, plan` (first, last to shrink) or `hide: activity`. That
+lasts for the session. For every session (`"from now on…"`), the agent saves it
+with `agent-status prefs <<'L' … L` to `~/.config/agent-status/layout`; a set of
+panels for a kind of task goes in a template (`agent-status template NAME <<'T'
+… T`, loaded with `use: NAME`). A session's own keys win over the saved ones.
 
 ## Two looks
 
