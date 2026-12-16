@@ -484,20 +484,71 @@ fn history(vm: &ViewModel, scroll: usize, width: usize, t: &Theme) -> Block {
     Block { lines, min: 3, keep: 90, fill: true }
 }
 
+/// A panel for one of the agent's own keys that the user asked to see.
+fn custom(c: &crate::viewmodel::Custom, width: usize, t: &Theme) -> Block {
+    let iw = width.saturating_sub(2);
+    let mut body = Vec::new();
+    let many = c.lines.len() > 1;
+    for l in &c.lines {
+        let item = crate::format::plan_item(l);
+        let (g, gs) = if !many {
+            ("", st(t.fg))
+        } else {
+            match item.mark {
+                crate::format::Mark::Done => ("✓ ", st(t.sage)),
+                crate::format::Mark::Failed => ("✗ ", st(t.error)),
+                crate::format::Mark::Doing => ("▶ ", st(t.accent)),
+                crate::format::Mark::Blocked => ("■ ", st(t.error)),
+                crate::format::Mark::Waiting => ("? ", st(t.gold)),
+                crate::format::Mark::Todo if l.trim_start().starts_with('[') => ("○ ", st(t.dim)),
+                _ => ("· ", st(t.dim)),
+            }
+        };
+        let text = if many { item.text.clone() } else { l.clone() };
+        body.extend(wrapped(Span::styled(g, gs), &text, st(t.fg), iw, 3));
+    }
+    let lines = section(&c.title.to_uppercase(), &format!("{} ago", ago(c.age_s)), body, width, t);
+    let n = lines.len().min(6);
+    Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 150, fill: false }
+}
+
 /// The whole pane, exactly `height` lines.
 pub fn view_lines(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height: usize, t: &Theme) -> Vec<Line<'static>> {
     let mut blocks = vec![header(vm, frame, width, t)];
     blocks.extend(ask(vm, width, t));
     blocks.push(now_card(vm, width, t));
     blocks.push(Block { lines: vec![Line::default()], min: 0, keep: 60, fill: false });
-    blocks.extend(progress(vm, width, t));
-    blocks.extend(watch(vm, width, t));
-    blocks.extend(plan(vm, width, t));
-    blocks.extend(investigation(vm, width, t));
-    blocks.extend(agents(vm, width, t));
-    blocks.extend(extras(vm, width, t));
-    blocks.extend(activity(vm, width, t));
-    blocks.push(history(vm, scroll, width, t));
+    // sections by name, in the default order; the user's `show:` moves some first
+    let mut named: Vec<(String, Option<Block>)> = vec![
+        ("progress".into(), progress(vm, width, t)),
+        ("watch".into(), watch(vm, width, t)),
+        ("plan".into(), plan(vm, width, t)),
+        ("investigation".into(), investigation(vm, width, t)),
+        ("agents".into(), agents(vm, width, t)),
+        ("notes".into(), extras(vm, width, t)),
+        ("activity".into(), activity(vm, width, t)),
+    ];
+    for c in &vm.custom {
+        named.push((c.key.clone(), Some(custom(c, width, t))));
+    }
+    let hidden = |n: &str| vm.layout.hide.iter().any(|h| h == n);
+    for n in &vm.layout.show {
+        if let Some(i) = named.iter().position(|(k, _)| k == n)
+            && let Some(mut b) = named.remove(i).1
+        {
+            b.keep = 230;
+            blocks.push(b);
+        }
+    }
+    for (n, b) in named {
+        let is_custom = vm.custom.iter().any(|c| c.key == n);
+        if !hidden(&n) && !is_custom {
+            blocks.extend(b);
+        }
+    }
+    if !hidden("history") {
+        blocks.push(history(vm, scroll, width, t));
+    }
 
     let total = |bs: &[Block]| bs.iter().filter(|b| !b.fill).map(|b| b.lines.len()).sum::<usize>();
     let fill_min: usize = blocks.iter().filter(|b| b.fill).map(|b| b.min).sum();
@@ -634,6 +685,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn layout_reorders_hides_and_adds_panels() {
+        let mut vm = busy();
+        vm.layout.show = vec!["tests".into(), "agents".into()];
+        vm.layout.hide = vec!["activity".into(), "plan".into()];
+        vm.custom = vec![crate::viewmodel::Custom { key: "tests".into(), title: "tests".into(), lines: vec!["41/43 passing".into()], age_s: 3.0 }];
+        let out = text(&view_lines(&vm, 0, 0, 84, 70, &Theme::default()));
+        let pos = |p: &str| out.iter().position(|l| l.starts_with(p));
+        assert!(pos("▌ TESTS").is_some() && out.iter().any(|l| l.contains("41/43 passing")), "{out:#?}");
+        assert!(pos("▌ TESTS") < pos("▌ AGENTS") && pos("▌ AGENTS") < pos("▌ PROGRESS"), "{out:#?}");
+        assert!(pos("▌ ACTIVITY").is_none() && pos("▌ PLAN").is_none());
+        // shown sections outlive the others in a short pane
+        let out = text(&view_lines(&vm, 0, 0, 84, 26, &Theme::default()));
+        assert!(out.iter().any(|l| l.contains("41/43 passing")), "{out:#?}");
     }
 
     #[test]

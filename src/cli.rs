@@ -20,6 +20,8 @@ pub const USAGE: &str = "usage: agent-status [command]
   seen SESSION                  mark everything up to now as seen (for views)
   hook <Event>                  Claude Code hook handler (JSON on stdin)
   prune [--days N]              remove sessions untouched for N days (14)
+  prefs <<'L' … L               the user's lasting layout: `show: a, b` / `hide: c` (`-` clears);
+                                with no input, print it
 ";
 
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -139,6 +141,34 @@ pub fn hook(store: &Store, env: Env, event: &str, stdin: &str) -> Option<String>
 }
 
 /// Run the command line; returns the exit code.
+/// Merge `show:`/`hide:` lines into the prefs file; `key: -` removes one.
+fn prefs(path: &std::path::Path, current: &str, input: &str) -> (i32, String) {
+    let old = crate::format::parse(current);
+    let new = crate::format::parse(input);
+    let mut lines = Vec::new();
+    for key in ["show", "hide"] {
+        if new.clear.iter().any(|k| k == key) {
+            continue;
+        }
+        let v = new.set.get(key).or_else(|| old.set.get(key)).and_then(crate::format::Field::text);
+        if let Some(v) = v {
+            lines.push(format!("{key}: {}", crate::format::names(v).join(", ")));
+        }
+    }
+    let other: Vec<&String> = new.set.keys().filter(|k| *k != "show" && *k != "hide").collect();
+    if !other.is_empty() {
+        return (2, format!("agent-status prefs: only show: and hide: are kept (got {})", other.iter().map(|k| k.trim_start_matches("x.")).collect::<Vec<_>>().join(", ")));
+    }
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let text = if lines.is_empty() { String::new() } else { lines.join("\n") + "\n" };
+    match std::fs::write(path, &text) {
+        Ok(()) => (0, if text.is_empty() { "layout prefs cleared".into() } else { format!("layout prefs saved:\n{}", text.trim_end()) }),
+        Err(e) => (1, format!("agent-status prefs: {}: {e}", path.display())),
+    }
+}
+
 pub fn main_with(args: Vec<String>, env: Env, stdin: &mut dyn Read, stdout: &mut dyn Write, stderr: &mut dyn Write, stdin_is_tty: bool) -> i32 {
     let store = Store::new(crate::store::root_from(env));
     let mut args = args.into_iter();
@@ -175,6 +205,21 @@ pub fn main_with(args: Vec<String>, env: Env, stdin: &mut dyn Read, stdout: &mut
         Some("open") => {
             let (code, msg) = open(&store, env);
             let _ = writeln!(stdout, "{msg}");
+            code
+        }
+        Some("prefs") => {
+            let path = crate::show::prefs_path(env);
+            let current = std::fs::read_to_string(&path).unwrap_or_default();
+            if stdin_is_tty {
+                let _ = write!(stdout, "{}", if current.is_empty() { "(no layout prefs)\n" } else { current.as_str() });
+                return 0;
+            }
+            let (code, msg) = prefs(&path, &current, &read_stdin());
+            if code == 0 {
+                let _ = writeln!(stdout, "{msg}");
+            } else {
+                let _ = writeln!(stderr, "{msg}");
+            }
             code
         }
         Some("prune") => {

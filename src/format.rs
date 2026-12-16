@@ -12,11 +12,72 @@ pub const LIST_KEYS: &[&str] = &["plan", "evidence", "calls", "facts", "plots"];
 /// Keys with a single text value.
 pub const TEXT_KEYS: &[&str] = &[
     "goal", "doing", "why", "next", "state", "confidence", "ask", "progress", "phase", "question",
-    "hypothesis", "watch",
+    "hypothesis", "watch", "show", "hide",
 ];
 /// Values that mean "nothing" for keys where nothing is the absence of the key.
 const EMPTY_WORDS: &[&str] = &["none", "no", "n/a", "na", "nothing", "-", "null", "nil", "(none)"];
-const CLEAR_ON_EMPTY: &[&str] = &["ask", "question", "hypothesis", "watch", "progress", "phase"];
+const CLEAR_ON_EMPTY: &[&str] = &["ask", "question", "hypothesis", "watch", "progress", "phase", "show", "hide"];
+/// The pane's sections, by the names `show:` and `hide:` use.
+pub const SECTIONS: &[&str] = &["progress", "watch", "plan", "investigation", "agents", "notes", "activity", "history"];
+const SECTION_ALIASES: &[(&str, &str)] = &[
+    ("finding", "investigation"),
+    ("findings", "investigation"),
+    ("question", "investigation"),
+    ("hypothesis", "investigation"),
+    ("evidence", "investigation"),
+    ("investigating", "investigation"),
+    ("helpers", "agents"),
+    ("helper", "agents"),
+    ("subagents", "agents"),
+    ("agent", "agents"),
+    ("log", "watch"),
+    ("logs", "watch"),
+    ("tail", "watch"),
+    ("decisions", "notes"),
+    ("calls", "notes"),
+    ("facts", "notes"),
+    ("plots", "notes"),
+    ("todo", "plan"),
+    ("todos", "plan"),
+    ("steps", "plan"),
+    ("bar", "progress"),
+    ("commands", "activity"),
+];
+
+/// `Tests, the plan; activity and helpers` → `["tests", "plan", "activity", "agents"]`:
+/// section names (aliases resolved) or custom keys, as the parser stores them.
+pub fn names(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.split([',', ';', '|']).flat_map(|p| p.split(" and ")) {
+        let mut n = raw.trim().to_ascii_lowercase();
+        if let Some(rest) = n.strip_prefix("the ") {
+            n = rest.to_string();
+        }
+        let n = n.trim().replace(' ', "_");
+        if n.is_empty() {
+            continue;
+        }
+        let n = SECTION_ALIASES.iter().find(|(a, _)| *a == n).map_or(n, |(_, to)| to.to_string());
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+fn known(key: &str) -> bool {
+    TEXT_KEYS.contains(&key) || LIST_KEYS.contains(&key) || matches!(key, "note" | "done" | "start" | "eta")
+}
+
+/// Keys the agent made up are stored as `x.<key>`, so one can be updated or cleared alone.
+fn finish(mut patch: Patch) -> Patch {
+    for k in patch.clear.iter_mut() {
+        if !known(k) && !k.starts_with("x.") {
+            *k = format!("x.{k}");
+        }
+    }
+    patch
+}
 const ALIASES: &[(&str, &str)] = &[
     ("headline", "doing"),
     ("now", "doing"),
@@ -75,8 +136,9 @@ impl Patch {
     }
     /// The keys this patch touches, for the confirmation line.
     pub fn summary(&self) -> String {
-        let mut parts: Vec<String> = self.set.keys().cloned().collect();
-        parts.extend(self.clear.iter().map(|k| format!("-{k}")));
+        let bare = |k: &String| k.strip_prefix("x.").unwrap_or(k).to_string();
+        let mut parts: Vec<String> = self.set.keys().map(bare).collect();
+        parts.extend(self.clear.iter().map(|k| format!("-{}", bare(k))));
         if self.note.is_some() {
             parts.push("note".into());
         }
@@ -158,19 +220,10 @@ fn put(patch: &mut Patch, key: String, value: Field) {
             };
             patch.set.insert(key, value);
         }
-        // Anything else is kept as a fact, so nothing the agent wrote is lost.
+        // Anything else is kept by name: shown with the notes, or as its own panel
+        // when `show:` names it.
         other => {
-            let text = match value {
-                Field::Text(t) => t,
-                Field::List(items) => items.join("; "),
-            };
-            let entry = format!("{other}: {text}");
-            match patch.set.get_mut("facts") {
-                Some(Field::List(items)) => items.push(entry),
-                _ => {
-                    patch.set.insert("facts".into(), Field::List(vec![entry]));
-                }
-            }
+            patch.set.insert(format!("x.{other}"), value);
         }
     }
 }
@@ -232,6 +285,10 @@ fn parse_json(obj: &Map<String, Value>) -> Patch {
 
 /// Read a post. Never fails: what can't be read becomes a warning.
 pub fn parse(input: &str) -> Patch {
+    finish(parse_raw(input))
+}
+
+fn parse_raw(input: &str) -> Patch {
     let trimmed = input.trim();
     if trimmed.starts_with('{') {
         return match serde_json::from_str::<Value>(trimmed) {
@@ -476,7 +533,22 @@ mod tests {
         let p = parse("ask: -\nheadline: Testing\nbranch: fix/x\nurl: https://a.b/c#d\n");
         assert_eq!(p.clear, vec!["ask"]);
         assert_eq!(p.set["doing"], Field::Text("Testing".into()));
-        assert_eq!(p.set["facts"].list(), &["branch: fix/x".to_string(), "url: https://a.b/c#d".to_string()]);
+        // unknown keys are kept by name, so a later post can update or clear just one
+        assert_eq!(p.set["x.branch"], Field::Text("fix/x".into()));
+        assert_eq!(p.set["x.url"], Field::Text("https://a.b/c#d".into()));
+        let p = parse("Test results:\n- 41/43 passing\n- 2 flaky\nbranch: -\n");
+        assert_eq!(p.set["x.test_results"].list().len(), 2);
+        assert_eq!(p.clear, vec!["x.branch"]);
+    }
+
+    #[test]
+    fn layout_keys() {
+        let p = parse("show: tests, plan\nhide: activity\n");
+        assert_eq!(p.set["show"], Field::Text("tests, plan".into()));
+        assert_eq!(p.set["hide"], Field::Text("activity".into()));
+        assert_eq!(parse("hide: none\n").clear, vec!["hide"]);
+        assert_eq!(names("Tests, the plan; Activity and helpers"), vec!["tests", "plan", "activity", "agents"]);
+        assert_eq!(names("findings, log, decisions, todo"), vec!["investigation", "watch", "notes", "plan"]);
     }
 
     #[test]

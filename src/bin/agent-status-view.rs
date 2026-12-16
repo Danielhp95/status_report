@@ -162,6 +162,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     let mut last_draw = Instant::now();
     let mut last_fs = Instant::now() - Duration::from_secs(10);
     let mut fs_cache: (Option<agent_status::render::WatchTail>, Option<f64>) = (None, None);
+    let mut prefs: Option<String> = None;
 
     let result = loop {
         if last_beat.elapsed() >= Duration::from_secs(2) {
@@ -187,6 +188,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
             // the file-system reads (a watched log, a counted glob) at most once a second
             if last_fs.elapsed() >= Duration::from_secs(1) || dirty {
                 fs_cache = (agent_status::show::watch_for(&w.session, &w.meta, t), agent_status::show::progress_count(&w.session, &w.meta));
+                prefs = agent_status::show::read_prefs();
                 last_fs = Instant::now();
             }
             let v = ViewState {
@@ -198,6 +200,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                 previous: w.previous.clone(),
                 watch: fs_cache.0.clone(),
                 count: fs_cache.1,
+                prefs: prefs.clone(),
             };
             if let Err(e) = terminal.draw(|f| {
                 let area = f.area();

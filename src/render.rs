@@ -121,6 +121,8 @@ pub struct ViewState {
     pub watch: Option<WatchTail>,
     /// The live count of files for `progress: … | count: <glob>`.
     pub count: Option<f64>,
+    /// The user's lasting layout (`show:` / `hide:` lines from ~/.config/agent-status/layout).
+    pub prefs: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -764,12 +766,11 @@ fn agents_section(s: &Session, now: f64, width: usize, t: &Theme) -> Option<Sect
     Some(Section { lines, min, keep: 170, fill: false })
 }
 
-fn extras(m: &Agent, width: usize, t: &Theme) -> Option<Section> {
+fn extras(m: &Agent, facts: &[String], width: usize, t: &Theme) -> Option<Section> {
     let mut lines = Vec::new();
     for c in m.list("calls") {
         lines.extend(labelled(Span::styled("◆ ", t.gold()), c, t.fg(), width, 2));
     }
-    let facts = m.list("facts");
     if !facts.is_empty() {
         let joined = facts.iter().map(|f| clean(f)).collect::<Vec<_>>().join(" · ");
         lines.extend(labelled(Span::styled("  ", t.dim()), &joined, t.dim(), width, 2));
@@ -909,14 +910,54 @@ pub fn view_lines(s: &Session, v: &ViewState, width: usize, height: usize, t: &T
     sections.extend(ask_band(m, width, t));
     sections.push(situation(s, v, width, t));
     sections.extend(phase_line(m, width, t));
-    sections.extend(progress_section(m, v.now, v.count, width, t));
-    sections.extend(watch_section(v, s.idle(), width, t));
-    sections.extend(plan_section(m, width, t));
-    sections.extend(investigation(m, width, t));
-    sections.extend(agents_section(s, v.now, width, t));
-    sections.extend(extras(m, width, t));
-    sections.extend(activity(s, v.now, width, t));
-    sections.push(history(s, v, width, t));
+    let layout = crate::viewmodel::layout_of(m, v.prefs.as_deref());
+    let (custom, facts) = crate::viewmodel::custom_of(m, &layout, v.now);
+    let mut named: Vec<(String, Option<Section>)> = vec![
+        ("progress".into(), progress_section(m, v.now, v.count, width, t)),
+        ("watch".into(), watch_section(v, s.idle(), width, t)),
+        ("plan".into(), plan_section(m, width, t)),
+        ("investigation".into(), investigation(m, width, t)),
+        ("agents".into(), agents_section(s, v.now, width, t)),
+        ("notes".into(), extras(m, &facts, width, t)),
+        ("activity".into(), activity(s, v.now, width, t)),
+    ];
+    for c in &custom {
+        let mut lines = vec![rule(&c.title.to_uppercase(), &format!("{} ago", ago(c.age_s)), width, t)];
+        for l in &c.lines {
+            if c.lines.len() == 1 {
+                lines.extend(labelled(Span::raw(""), l, t.fg(), width, 3));
+                continue;
+            }
+            let item = crate::format::plan_item(l);
+            let g = match item.mark {
+                Mark::Done => Span::styled("✓ ", t.sage()),
+                Mark::Failed => Span::styled("✗ ", t.error()),
+                Mark::Doing => Span::styled("▶ ", t.accent()),
+                Mark::Blocked => Span::styled("■ ", t.error()),
+                Mark::Waiting => Span::styled("? ", t.gold()),
+                Mark::Todo => Span::styled("· ", t.dim()),
+            };
+            lines.extend(labelled(g, &item.text, t.fg(), width, 3));
+        }
+        let min = lines.len().min(5);
+        named.push((c.key.clone(), Some(Section { lines, min, keep: 150, fill: false })));
+    }
+    for n in &layout.show {
+        if let Some(i) = named.iter().position(|(k, _)| k == n)
+            && let Some(mut sec) = named.remove(i).1
+        {
+            sec.keep = 230;
+            sections.push(sec);
+        }
+    }
+    for (n, sec) in named {
+        if !layout.hide.contains(&n) && !custom.iter().any(|c| c.key == n) {
+            sections.extend(sec);
+        }
+    }
+    if !layout.hide.iter().any(|h| h == "history") {
+        sections.push(history(s, v, width, t));
+    }
 
     // Fit: shrink the least important sections to their minimum, then drop them.
     let total = |secs: &[Section]| secs.iter().filter(|s| !s.fill).map(|s| s.lines.len()).sum::<usize>();

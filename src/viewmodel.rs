@@ -3,7 +3,7 @@
 //! `agent-status snapshot SESSION` prints it as JSON for other views (the Go one,
 //! a future rex block).
 
-use crate::format::{self, Mark};
+use crate::format::{self, Field, Mark};
 use crate::model::{Agent, HistKind, MAIN, Session, State};
 use crate::render::{FLASH_SECS, NEW_SECS, ViewState};
 use serde::Serialize;
@@ -43,6 +43,73 @@ pub struct ViewModel {
     pub activity: Option<Activity>,
     pub history: Vec<Hist>,
     pub previous_history: Vec<Hist>,
+    /// How the user wants the pane arranged.
+    pub layout: Layout,
+    /// Panels for the agent's own keys that `show:` names, in that order.
+    pub custom: Vec<Custom>,
+}
+
+/// Section names (`format::SECTIONS`) or custom keys. Header, ask and now are always shown.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Layout {
+    /// Shown first, under the now card, in this order; the last to shrink.
+    pub show: Vec<String>,
+    pub hide: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Custom {
+    pub key: String,
+    pub title: String,
+    pub lines: Vec<String>,
+    pub age_s: f64,
+}
+
+/// The layout: the session's `show:`/`hide:` first, then the user's lasting prefs.
+pub fn layout_of(m: &Agent, prefs: Option<&str>) -> Layout {
+    let p = prefs.map(format::parse).unwrap_or_default();
+    let pick = |f: Option<&Field>| f.and_then(Field::text).map(format::names).unwrap_or_default();
+    let mut show = format::names(m.text("show").unwrap_or(""));
+    for n in pick(p.set.get("show")) {
+        if !show.contains(&n) {
+            show.push(n);
+        }
+    }
+    let session_show = format::names(m.text("show").unwrap_or(""));
+    let mut hide: Vec<String> = Vec::new();
+    for n in format::names(m.text("hide").unwrap_or("")).into_iter().chain(pick(p.set.get("hide")).into_iter().filter(|n| !session_show.contains(n))) {
+        if !hide.contains(&n) && !matches!(n.as_str(), "now" | "ask" | "header") {
+            hide.push(n);
+        }
+    }
+    show.retain(|n| !hide.contains(n));
+    Layout { show, hide }
+}
+
+/// The agent's own keys: those `show:` names become panels, the rest stay notes.
+pub fn custom_of(m: &Agent, layout: &Layout, now: f64) -> (Vec<Custom>, Vec<String>) {
+    let mut custom = Vec::new();
+    for n in &layout.show {
+        if let Some(f) = m.fields.get(&format!("x.{n}")) {
+            let lines = match f {
+                Field::Text(t) => vec![t.clone()],
+                Field::List(items) => items.clone(),
+            };
+            let age_s = m.set_at.get(&format!("x.{n}")).map_or(0.0, |t| (now - t).max(0.0));
+            custom.push(Custom { key: n.clone(), title: n.replace('_', " "), lines, age_s });
+        }
+    }
+    let mut facts = m.list("facts").to_vec();
+    let mut own: Vec<(&String, &Field)> = m.fields.iter().filter(|(k, _)| k.starts_with("x.") && !layout.show.iter().any(|n| **k == format!("x.{n}"))).collect();
+    own.sort_by(|a, b| m.set_at.get(a.0).unwrap_or(&0.0).total_cmp(m.set_at.get(b.0).unwrap_or(&0.0)));
+    for (k, f) in own {
+        let v = match f {
+            Field::Text(t) => t.clone(),
+            Field::List(items) => items.join("; "),
+        };
+        facts.push(format!("{}: {v}", k[2..].replace('_', " ")));
+    }
+    (custom, facts)
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -404,7 +471,8 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
     agents.sort_by(|a, b| b.running.cmp(&a.running).then(if a.running { b.age_s.total_cmp(&a.age_s) } else { (a.age_s - a.took_s.unwrap_or(0.0)).total_cmp(&(b.age_s - b.took_s.unwrap_or(0.0))) }));
 
     let calls = m.list("calls").to_vec();
-    let facts = m.list("facts").to_vec();
+    let layout = layout_of(m, v.prefs.as_deref());
+    let (custom, facts) = custom_of(m, &layout, now);
     let plots = m
         .list("plots")
         .iter()
@@ -475,6 +543,8 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         agents,
         calls,
         facts,
+        layout,
+        custom,
         plots,
         activity,
         history: hist(s, true),
@@ -517,6 +587,27 @@ mod tests {
         assert!(vm.agents[0].running);
         let json = serde_json::to_string(&vm).unwrap();
         assert!(json.contains("\"state\":\"waiting_on_you\""));
+    }
+
+    #[test]
+    fn layout_and_custom_panels() {
+        let s = Session::from_events(
+            "s",
+            &[st(1.0, MAIN, "doing: x\ntests: 41/43 passing\nbranch: fix/x\nshow: tests, plan\nhide: activity, history")],
+        );
+        let prefs = "show: agents\nhide: notes\n".to_string();
+        let vm = build(&s, &ViewState { now: 10.0, prefs: Some(prefs), ..Default::default() });
+        assert_eq!(vm.layout.show, vec!["tests", "plan", "agents"]);
+        assert_eq!(vm.layout.hide, vec!["activity", "history", "notes"]);
+        assert_eq!(vm.custom.len(), 1);
+        assert_eq!((vm.custom[0].key.as_str(), vm.custom[0].lines.clone()), ("tests", vec!["41/43 passing".to_string()]));
+        // an unshown custom key is still a fact
+        assert_eq!(vm.facts, vec!["branch: fix/x".to_string()]);
+        // the session can bring back what the prefs hide
+        let s2 = Session::from_events("s", &[st(1.0, MAIN, "show: notes")]);
+        let vm = build(&s2, &ViewState { now: 10.0, prefs: Some("hide: notes, activity".into()), ..Default::default() });
+        assert_eq!(vm.layout.hide, vec!["activity"]);
+        assert_eq!(vm.layout.show, vec!["notes"]);
     }
 
     #[test]

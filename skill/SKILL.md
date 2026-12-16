@@ -73,6 +73,42 @@ STATUS
 | `calls` | `- decision, with its reason` | decisions the user will notice |
 | `facts` | `- branch: fix/x`, `- run: 4411` | one dim line |
 | `plots` | `- /path/to/plot.png — what it shows` | a caption with the path |
+| any other key | `tests: 41/43 passing`, or a `- item` list (items may carry `[x]`/`[>]`/`[!]` marks) | kept under its own name; a later post updates or clears (`tests: -`) just that key. Shown with the notes, or as its own panel when `show:` names it |
+
+## When the user wants the pane different
+
+The user may describe what they want the pane to show: "keep the test
+count on top", "I don't care about the activity list", "show me GPU
+memory while it trains", "put the helpers first". Turn that into the
+layout keys and, where needed, a key of your own that you keep current:
+
+| key | does |
+|---|---|
+| `show: tests, plan` | these come first, right under the now card, in this order, and are the last to shrink when the pane is short. A name that isn't a section is one of your own keys: it gets its own panel |
+| `hide: activity, notes` | these sections are not drawn |
+
+Sections: `progress`, `watch` (the log tail), `plan`, `investigation`,
+`agents` (helpers), `notes` (calls, facts, plots, unshown keys of your
+own), `activity`, `history`. The header, the NEEDS YOU band and the now
+card are always shown. `show: -` / `hide: -` go back to the default.
+
+So "show me GPU memory while it trains" becomes `gpu_memory: 18.2/24 GB`
+plus `show: gpu_memory`, and you post the new number whenever you check
+it (or, for numbers a job writes to a log, `watch:` that log instead).
+
+`show`/`hide` last for this session. When the user says it should
+always be so ("from now on", "always", "never show me…"), save it for
+every session as well:
+
+```sh
+agent-status prefs <<'L'
+hide: activity
+L
+```
+
+`agent-status prefs` with no input prints the saved layout; `show: -`
+or `hide: -` there removes a line. A session's own `show`/`hide` win
+over the saved ones. Tell the user in one line what you changed.
 
 ## How to write it
 

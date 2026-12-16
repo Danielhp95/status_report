@@ -6,6 +6,7 @@ use serde_json::Map;
 use crate::store::{Store, now, safe_name};
 use serde_json::Value;
 use std::io::Write;
+use std::path::PathBuf;
 
 /// `*` and `?` within one path component.
 fn wild(pat: &str, name: &str) -> bool {
@@ -97,6 +98,21 @@ pub fn progress_count(s: &Session, meta: &Map<String, Value>) -> Option<f64> {
     Some(count_glob(&cwd, &glob) as f64).filter(|n| *n > 0.0)
 }
 
+/// The user's lasting layout file: $XDG_CONFIG_HOME/agent-status/layout.
+pub fn prefs_path(env: crate::cli::Env) -> PathBuf {
+    env("AGENT_STATUS_PREFS").map(PathBuf::from).unwrap_or_else(|| {
+        env("XDG_CONFIG_HOME")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env("HOME").unwrap_or_default()).join(".config"))
+            .join("agent-status/layout")
+    })
+}
+
+pub fn read_prefs() -> Option<String> {
+    std::fs::read_to_string(prefs_path(&|k| std::env::var(k).ok())).ok().filter(|s| !s.trim().is_empty())
+}
+
 /// The tail of the main agent's `watch:` file (relative paths are from the session's cwd).
 pub fn watch_for(s: &Session, meta: &Map<String, Value>, now: f64) -> Option<WatchTail> {
     let raw = s.main().text("watch")?.trim().to_string();
@@ -132,7 +148,7 @@ pub fn load(store: &Store, session: &str, now: f64) -> (Session, ViewState) {
     let seen_at = meta.get("seen_at").and_then(Value::as_f64);
     let watch = watch_for(&s, &meta, now);
     let count = progress_count(&s, &meta);
-    (s, ViewState { now, title, seen_at, previous, watch, count, ..Default::default() })
+    (s, ViewState { now, title, seen_at, previous, watch, count, prefs: read_prefs(), ..Default::default() })
 }
 
 /// `agent-status snapshot [SESSION]`: the view model as one line of JSON.
