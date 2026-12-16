@@ -1,0 +1,6 @@
+{
+  "run": "sk-1",
+  "seed": 0,
+  "lr_schedule": "cosine",
+  "base_lr": 0.0003
+}

@@ -1,0 +1,6 @@
+{
+  "run": "sk-1",
+  "seed": 2,
+  "lr_schedule": "warmup_then_constant",
+  "base_lr": 0.0003
+}

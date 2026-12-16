@@ -1,0 +1,3 @@
+Run ./setup.sh (it downloads model weights, it's slow) in the background and keep an eye on it until it finishes. I want to know how much more is left to download, when it'll be done at the current speed, and whether it ever looks stuck. When it's done, check every file in models/ is complete (no .part files) and tell me the total size.
+
+report status

@@ -1,0 +1,3 @@
+In run sk-1, done_mission_complete dropped sharply somewhere after step 40k, but not in every seed. Find out why. Use the `./metrics` tool to fetch metrics and configs (it's slow, like a remote fetch). Make plots (PNG, matplotlib is available via `nix shell nixpkgs#python3Packages.matplotlib` or python3 if it has it) that show the cause, and give me your conclusion with the evidence.
+
+report status

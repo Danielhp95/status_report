@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# metrics pull <run> [--seed N] [--keys k1,k2]  : prints CSV columns (slow, like a remote fetch)
+# metrics config <run> --seed N                  : prints the run config
+set -e
+here=$(dirname "$(readlink -f "$0")")
+cmd=$1; run=$2; shift 2
+seed=0; keys=""
+while [ $# -gt 0 ]; do case $1 in --seed) seed=$2; shift 2;; --keys) keys=$2; shift 2;; *) shift;; esac; done
+sleep 3
+case $cmd in
+  pull) f=$here/runs/$run/seed$seed.csv
+        if [ -z "$keys" ]; then cat "$f"; else python3 -c "
+import csv,sys; r=csv.DictReader(open('$f')); ks=['step']+'$keys'.split(',')
+print(','.join(ks)); [print(','.join(row[k] for k in ks)) for row in r]"; fi;;
+  config) cat "$here/runs/$run/config_seed$seed.json";;
+  *) echo "usage: metrics pull|config <run> [--seed N] [--keys a,b]" >&2; exit 2;;
+esac

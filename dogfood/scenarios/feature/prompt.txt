@@ -1,0 +1,3 @@
+In ./songbook, add a `search <query>` command with accent-insensitive fuzzy matching over title and artist (so "merce sosa" finds Mercedes Sosa, "ojala" finds "Ojalá"), ranked by score, with a `--json` flag, plus a `keys` command that shows how many songs are in each key as a small text histogram. Add tests for both (pytest) and a short README. Plan it first, then use helper agents in parallel (one for search, one for keys + README), review their work, and make sure all tests pass at the end.
+
+report status

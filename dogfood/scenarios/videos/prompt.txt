@@ -1,0 +1,3 @@
+The goal is to download all of the videos from the course site at http://127.0.0.1:8765/ (it lists courses, each course page lists lesson videos). I'm going away without internet and want them locally. Put them in ./videos/<course>/<file>, download several in parallel as long as it doesn't slow things down, and verify every file is complete at the end.
+
+report status
