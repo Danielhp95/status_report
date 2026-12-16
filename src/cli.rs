@@ -20,8 +20,10 @@ pub const USAGE: &str = "usage: agent-status [command]
   seen SESSION                  mark everything up to now as seen (for views)
   hook <Event>                  Claude Code hook handler (JSON on stdin)
   prune [--days N]              remove sessions untouched for N days (14)
-  prefs <<'L' … L               the user's lasting layout: `show: a, b` / `hide: c` (`-` clears);
+  prefs <<'L' … L               the user's lasting layout: `show:`, `hide:`, `layout:` (`-` clears);
                                 with no input, print it
+  template NAME <<'T' … T       save a set of panel/layout lines; posts load it with `use: NAME`;
+                                no input prints it, `-` removes it, no NAME lists them
 ";
 
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -49,10 +51,32 @@ pub fn put(store: &Store, env: Env, input: &str) -> (i32, String) {
     let Some((session, agent)) = resolve_target(env) else {
         return (2, "agent-status: no session (run this inside Claude Code)".into());
     };
-    let patch = format::parse(input);
+    let mut patch = format::parse(input);
     let mut msg = String::new();
     for w in &patch.warnings {
         msg.push_str(&format!("agent-status: skipped: {w}\n"));
+    }
+    // `use: name` loads a saved template underneath this post
+    for name in std::mem::take(&mut patch.uses) {
+        let file = templates_dir(env).join(&name);
+        match std::fs::read_to_string(&file).ok().filter(|_| safe_name(&name)) {
+            Some(text) => {
+                let base = format::parse(&text);
+                for (k, v) in base.set {
+                    if !patch.set.contains_key(&k) && !patch.clear.contains(&k) {
+                        patch.set.insert(k, v);
+                    }
+                }
+            }
+            None => {
+                let have = template_names(env);
+                let have = if have.is_empty() { "none saved".to_string() } else { format!("have: {}", have.join(", ")) };
+                msg.push_str(&format!("agent-status: no template `{name}` ({have})\n"));
+            }
+        }
+    }
+    for w in panel_warnings(&patch) {
+        msg.push_str(&format!("agent-status: {w}\n"));
     }
     if patch.is_empty() {
         msg.push_str("agent-status: nothing to post (expected `key: value` lines)\n");
@@ -68,6 +92,54 @@ pub fn put(store: &Store, env: Env, input: &str) -> (i32, String) {
     let _ = store.update_meta(&session, m);
     msg.push_str(&format!("status posted ({})\n", patch.summary()));
     (0, msg)
+}
+
+/// Saved panel sets: `$XDG_CONFIG_HOME/agent-status/templates/<name>`, beside the prefs.
+pub fn templates_dir(env: Env) -> PathBuf {
+    let prefs = crate::show::prefs_path(env);
+    prefs.parent().map(|d| d.join("templates")).unwrap_or_else(|| PathBuf::from("templates"))
+}
+
+fn template_names(env: Env) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(templates_dir(env))
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// What the pane can't draw as asked, told to the agent so it can fix it.
+fn panel_warnings(patch: &format::Patch) -> Vec<String> {
+    use crate::panel::{Kind, KINDS, parse_spec, pictures};
+    let mut out = Vec::new();
+    for (k, f) in &patch.set {
+        let Some(id) = k.strip_prefix("panel.") else { continue };
+        let spec = parse_spec(f.text().unwrap_or(""));
+        if let Some(u) = &spec.unknown_kind {
+            out.push(format!("panel {id}: unknown kind `{u}`, shown as text (kinds: {KINDS})"));
+        }
+        if spec.kind == Kind::Image {
+            let value = patch.set.get(&format!("x.{id}")).map(|f| match f {
+                format::Field::Text(t) => vec![t.clone()],
+                format::Field::List(items) => items.clone(),
+            });
+            for (_, path) in pictures(&spec, value.as_deref()) {
+                let p = std::path::Path::new(&path);
+                let name = p.file_name().map_or(path.clone(), |n| n.to_string_lossy().to_string());
+                match std::fs::File::open(p) {
+                    Err(_) => out.push(format!("panel {id}: no file at {path}")),
+                    Ok(mut fh) => {
+                        let mut head = [0u8; 8];
+                        let n = fh.read(&mut head).unwrap_or(0);
+                        if n < 8 || head != *b"\x89PNG\r\n\x1a\n" {
+                            out.push(format!("panel {id}: {name} is not a PNG; the pane shows PNGs only (convert: magick {name} {}.png)", name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn tmux(args: &[&str]) -> Option<std::process::Output> {
@@ -145,18 +217,25 @@ fn prefs(path: &std::path::Path, current: &str, input: &str) -> (i32, String) {
     let old = crate::format::parse(current);
     let new = crate::format::parse(input);
     let mut lines = Vec::new();
-    for key in ["show", "hide"] {
+    for key in ["show", "hide", "layout"] {
         if new.clear.iter().any(|k| k == key) {
             continue;
         }
         let v = new.set.get(key).or_else(|| old.set.get(key)).and_then(crate::format::Field::text);
         if let Some(v) = v {
-            lines.push(format!("{key}: {}", crate::format::names(v).join(", ")));
+            let v = if key == "layout" { v.trim().to_string() } else { crate::format::names(v).join(", ") };
+            lines.push(format!("{key}: {v}"));
         }
     }
-    let other: Vec<&String> = new.set.keys().filter(|k| *k != "show" && *k != "hide").collect();
+    let other: Vec<&String> = new.set.keys().filter(|k| !matches!(k.as_str(), "show" | "hide" | "layout")).collect();
     if !other.is_empty() {
-        return (2, format!("agent-status prefs: only show: and hide: are kept (got {})", other.iter().map(|k| k.trim_start_matches("x.")).collect::<Vec<_>>().join(", ")));
+        return (
+            2,
+            format!(
+                "agent-status prefs: only show:, hide: and layout: are kept (got {}); save panels with `agent-status template NAME`",
+                other.iter().map(|k| k.trim_start_matches("x.")).collect::<Vec<_>>().join(", ")
+            ),
+        );
     }
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
@@ -221,6 +300,51 @@ pub fn main_with(args: Vec<String>, env: Env, stdin: &mut dyn Read, stdout: &mut
             }
             code
         }
+        Some("template") | Some("templates") => {
+            let Some(name) = rest.first() else {
+                let names = template_names(env);
+                let _ = writeln!(stdout, "{}", if names.is_empty() { "(no templates)".to_string() } else { names.join("\n") });
+                return 0;
+            };
+            if !safe_name(name) {
+                let _ = writeln!(stderr, "agent-status template: bad name `{name}`");
+                return 2;
+            }
+            let file = templates_dir(env).join(name);
+            let input = if stdin_is_tty { String::new() } else { read_stdin() };
+            if input.trim().is_empty() {
+                return match std::fs::read_to_string(&file) {
+                    Ok(t) => {
+                        let _ = write!(stdout, "{t}");
+                        0
+                    }
+                    Err(_) => {
+                        let _ = writeln!(stderr, "agent-status template: no template `{name}`");
+                        1
+                    }
+                };
+            }
+            if input.trim() == "-" {
+                let _ = std::fs::remove_file(&file);
+                let _ = writeln!(stdout, "template `{name}` removed");
+                return 0;
+            }
+            let patch = format::parse(&input);
+            for w in patch.warnings.iter().map(|w| format!("skipped: {w}")).chain(panel_warnings(&patch)) {
+                let _ = writeln!(stdout, "agent-status: {w}");
+            }
+            let _ = std::fs::create_dir_all(templates_dir(env));
+            match std::fs::write(&file, input.trim_end().to_string() + "\n") {
+                Ok(()) => {
+                    let _ = writeln!(stdout, "template `{name}` saved ({}); load it with `use: {name}`", patch.summary());
+                    0
+                }
+                Err(e) => {
+                    let _ = writeln!(stderr, "agent-status template: {}: {e}", file.display());
+                    1
+                }
+            }
+        }
         Some("prune") => {
             let days = rest.iter().position(|a| a == "--days").and_then(|i| rest.get(i + 1)).and_then(|d| d.parse().ok()).unwrap_or(14.0);
             for s in store.prune(days, now(), None) {
@@ -275,6 +399,60 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = main_with(args.iter().map(|s| s.to_string()).collect(), &env, &mut input.as_bytes(), &mut out, &mut err, false);
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn templates_save_load_and_expand_under_the_post() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("cfg");
+        let cfg_s = cfg.to_string_lossy().to_string();
+        let vars = [("AGENT_STATUS_SESSION", "s1"), ("XDG_CONFIG_HOME", cfg_s.as_str())];
+        let (code, out, _) = run(d.path(), &vars, &["template", "ui"], "panel look: image\nlayout: now | look\ndoing: from the template\n");
+        assert_eq!(code, 0, "{out}");
+        assert!(cfg.join("agent-status/templates/ui").exists());
+        let (_, out, _) = run(d.path(), &vars, &["template", "ui"], "");
+        assert!(out.contains("panel look: image"));
+        let (code, out, _) = run(d.path(), &vars, &[], "use: ui\ndoing: mine\n");
+        assert_eq!(code, 0);
+        assert!(out.contains("status posted"), "{out}");
+        let store = Store::new(d.path().join("state"));
+        let p: format::Patch = serde_json::from_value(store.read_events("s1")[0].data.clone()).unwrap();
+        assert!(p.set.contains_key("panel.look") && p.set.contains_key("layout"));
+        assert_eq!(p.set.get("doing"), Some(&format::Field::Text("mine".into())));
+        assert!(p.uses.is_empty());
+        let (_, out, _) = run(d.path(), &vars, &[], "use: nope\ndoing: x\n");
+        assert!(out.contains("no template `nope`") && out.contains("ui"), "{out}");
+        let (code, out, _) = run(d.path(), &vars, &["template", "ui"], "-\n");
+        assert_eq!(code, 0, "{out}");
+        assert!(!cfg.join("agent-status/templates/ui").exists());
+        let (code, _, _) = run(d.path(), &vars, &["template", "../x"], "doing: x\n");
+        assert_eq!(code, 2);
+    }
+
+    #[test]
+    fn put_warns_about_panels_it_cannot_draw() {
+        let d = tempfile::tempdir().unwrap();
+        let png = d.path().join("a.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+        let jpg = d.path().join("b.jpg");
+        std::fs::write(&jpg, b"\xff\xd8\xff").unwrap();
+        let input = format!("panel look: image {}\npanel cmp: compare a={} b={}\npanel x: sparkles\n", png.display(), jpg.display(), d.path().join("gone.png").display());
+        let (code, out, _) = run(d.path(), &[("AGENT_STATUS_SESSION", "s1")], &[], &input);
+        assert_eq!(code, 0);
+        assert!(!out.contains("panel look:"), "{out}");
+        assert!(out.contains("panel cmp: b.jpg is not a PNG"), "{out}");
+        assert!(out.contains("panel cmp: no file at"), "{out}");
+        assert!(out.contains("panel x: unknown kind `sparkles`"), "{out}");
+        assert!(out.contains("status posted"));
+    }
+
+    #[test]
+    fn prefs_keep_layout() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("layout");
+        let (code, msg) = prefs(&p, "", "layout: now | look; plan\n");
+        assert_eq!(code, 0, "{msg}");
+        assert!(std::fs::read_to_string(&p).unwrap().contains("layout: now | look; plan"));
     }
 
     #[test]
