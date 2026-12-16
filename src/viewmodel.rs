@@ -120,13 +120,19 @@ pub fn layout_of(m: &Agent, prefs: Option<&str>) -> Layout {
     let pick = |f: Option<&Field>| f.and_then(Field::text).map(format::names).unwrap_or_default();
     let mut rows: Vec<Vec<String>> = Vec::new();
     let layout_text = m.text("layout").or_else(|| p.set.get("layout").and_then(Field::text)).unwrap_or("");
+    let names_in = |rows: &Vec<Vec<String>>| -> Vec<String> { rows.iter().flatten().flat_map(|c| c.split('+').map(str::to_string)).collect() };
     for row in crate::panel::rows(layout_text) {
-        let row: Vec<String> = row.into_iter().filter(|n| !rows.iter().flatten().any(|x| x == n)).collect();
+        let have = names_in(&rows);
+        let row: Vec<String> = row
+            .into_iter()
+            .map(|c| c.split('+').filter(|n| !have.contains(&n.to_string())).collect::<Vec<_>>().join("+"))
+            .filter(|c| !c.is_empty())
+            .collect();
         if !row.is_empty() {
             rows.push(row);
         }
     }
-    let mut show: Vec<String> = rows.iter().flatten().cloned().collect();
+    let mut show: Vec<String> = names_in(&rows);
     for n in format::names(m.text("show").unwrap_or("")).into_iter().chain(pick(p.set.get("show"))) {
         if !show.contains(&n) {
             show.push(n.clone());
@@ -142,7 +148,10 @@ pub fn layout_of(m: &Agent, prefs: Option<&str>) -> Layout {
     }
     show.retain(|n| !hide.contains(n));
     for r in rows.iter_mut() {
-        r.retain(|n| !hide.contains(n));
+        for c in r.iter_mut() {
+            *c = c.split('+').filter(|n| !hide.contains(&n.to_string())).collect::<Vec<_>>().join("+");
+        }
+        r.retain(|c| !c.is_empty());
     }
     rows.retain(|r| !r.is_empty());
     Layout { rows, show, hide }

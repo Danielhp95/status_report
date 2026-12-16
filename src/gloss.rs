@@ -839,7 +839,18 @@ pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height:
     };
     let mut blocks = vec![header(vm, frame, width, t)];
     blocks.extend(ask(vm, width, t));
-    let now_placed = vm.layout.rows.iter().flatten().any(|n| n == "now");
+    let now_placed = vm.layout.show.iter().any(|n| n == "now");
+    // a column may stack several blocks: `now+plan`
+    let stack_for = |col: &str, width: usize, out: &mut Vec<Placement>| -> Option<Block> {
+        let mut parts = col.split('+').filter(|n| *n != "history").filter_map(|n| block_for(n, width, out));
+        let mut first = parts.next()?;
+        for b in parts {
+            first.keep = first.keep.max(b.keep);
+            first.min = first.lines.len() + b.min;
+            first.lines.extend(b.lines);
+        }
+        Some(first)
+    };
     if !now_placed {
         blocks.push(now_card(vm, width, t));
         blocks.push(Block { lines: vec![Line::default()], min: 0, keep: 60, fill: false });
@@ -847,7 +858,7 @@ pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height:
     for row in &vm.layout.rows {
         let names: Vec<&String> = row.iter().filter(|n| n.as_str() != "history").collect();
         if names.len() == 1 {
-            if let Some(mut b) = block_for(names[0], width, &mut placements) {
+            if let Some(mut b) = stack_for(names[0], width, &mut placements) {
                 b.keep = b.keep.max(230);
                 blocks.push(b);
             }
@@ -860,7 +871,7 @@ pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height:
             for (k, name) in names.iter().enumerate() {
                 // the last column takes the rounding remainder
                 let wk = if k + 1 == n { width - (cw + gap) * (n - 1) } else { cw };
-                if let Some(mut b) = block_for(name, wk, &mut placements) {
+                if let Some(mut b) = stack_for(name, wk, &mut placements) {
                     keep = keep.max(b.keep);
                     while b.lines.last().is_some_and(|l| line_width(l) == 0) {
                         b.lines.pop();
@@ -874,7 +885,7 @@ pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height:
             blocks.push(Block { lines, min, keep, fill: false });
         }
     }
-    let placed: Vec<&String> = vm.layout.rows.iter().flatten().collect();
+    let placed: Vec<&String> = vm.layout.show.iter().collect();
     for p in &vm.panels {
         if !placed.contains(&&p.id) && !hidden(&p.id) {
             blocks.push(panel(p, width, &cx, &mut placements));
@@ -1129,6 +1140,13 @@ mod tests {
         let line = out.iter().find(|l| l.contains("LEFT-TEXT")).expect("left panel");
         assert!(line.contains("RIGHT-TEXT"), "{out:#?}");
         assert!(line.find("RIGHT-TEXT").unwrap() >= 40, "{line}");
+        // a column of the now card and a panel, beside another panel
+        vm.layout.rows = vec![vec!["now+right".into(), "left".into()]];
+        vm.layout.show = vec!["now".into(), "right".into(), "left".into()];
+        let out = text(&view_lines(&vm, 0, 0, 80, 60, &Theme::default()));
+        let r = out.iter().position(|l| l.contains("RIGHT-TEXT")).unwrap();
+        let n = out.iter().position(|l| l.starts_with("╭─ now")).expect("now card");
+        assert!(n < r && !out[r].contains("LEFT") && out[n].contains("LEFT"), "{out:#?}");
         // now card in a row with a picture panel
         vm.layout.rows = vec![vec!["now".into(), "left".into()]];
         let out = text(&view_lines(&vm, 0, 0, 80, 60, &Theme::default()));

@@ -212,12 +212,17 @@ pub fn expand_home(p: &str) -> String {
     }
 }
 
-/// The `layout:` value: rows split by `;`, `,` or new lines, panels in a row by `|`.
-/// `now | look, plan` → `[["now","look"],["plan"]]`. Names as `format::names` stores them.
+/// The `layout:` value: rows split by `;`, `,` or new lines, columns by `|`, and blocks
+/// stacked in one column by `+`. `now + plan | look, loss` → `[["now+plan","look"],["loss"]]`.
+/// Names as `format::names` stores them.
 pub fn rows(text: &str) -> Vec<Vec<String>> {
     let mut out: Vec<Vec<String>> = Vec::new();
     for row in text.split([';', ',', '\n']) {
-        let cols: Vec<String> = row.split('|').flat_map(crate::format::names).collect();
+        let cols: Vec<String> = row
+            .split('|')
+            .map(|col| col.split('+').flat_map(crate::format::names).collect::<Vec<_>>().join("+"))
+            .filter(|c| !c.is_empty())
+            .collect();
         if !cols.is_empty() {
             out.push(cols);
         }
@@ -285,5 +290,6 @@ mod tests {
         assert_eq!(rows("now | look, plan; the loss"), vec![vec!["now".to_string(), "look".into()], vec!["plan".into()], vec!["loss".into()]]);
         assert_eq!(rows("findings | helpers"), vec![vec!["investigation".to_string(), "agents".into()]]);
         assert!(rows(" , ; ").is_empty());
+        assert_eq!(rows("now + plan | look"), vec![vec!["now+plan".to_string(), "look".into()]]);
     }
 }
