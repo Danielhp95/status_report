@@ -25,11 +25,33 @@ fn basename(p: &str) -> &str {
     Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p)
 }
 
+/// The first line of a command that says what it does: our own `export AGENT_STATUS_…`
+/// prefix skipped, `cat > f <<EOF` read as "write f".
+pub fn bash_summary(cmd: &str) -> String {
+    let line = cmd
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("export AGENT_STATUS_") && !l.starts_with('#'))
+        .unwrap_or("");
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if let [cmd0, op, file, rest @ ..] = words.as_slice()
+        && (*cmd0 == "cat" || *cmd0 == "tee")
+        && (*op == ">" || *op == ">>")
+        && rest.first().is_some_and(|r| r.starts_with("<<"))
+    {
+        return format!("write {}", basename(file));
+    }
+    if words.first() == Some(&"agent-status") {
+        return "post status".into();
+    }
+    line.to_string()
+}
+
 /// (one-line summary, ok) for a finished tool call.
 pub fn tool_summary(tool: &str, input: &Value, response: &Value) -> (String, bool) {
     let short = tool.rsplit("__").next().unwrap_or(tool); // mcp__server__tool → tool
     let text = match tool {
-        "Bash" => s(input, "description").map(str::to_string).unwrap_or_else(|| first_line(s(input, "command").unwrap_or(""))),
+        "Bash" => s(input, "description").map(str::to_string).unwrap_or_else(|| bash_summary(s(input, "command").unwrap_or(""))),
         "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => match s(input, "file_path").or(s(input, "notebook_path")) {
             Some(p) => format!("{tool} {}", basename(p)),
             None => tool.to_string(),
@@ -123,6 +145,19 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
     }
     let store = ctx.store;
     if event == "PreToolUse" {
+        // a Bash command that does real work: log its start, so the pane can show what runs now
+        if s(payload, "tool_name") == Some("Bash")
+            && let Some(cmd) = payload.get("tool_input").and_then(|i| s(i, "command"))
+            && !status_only(cmd)
+        {
+            let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
+            let (summary, _) = tool_summary("Bash", &input, &Value::Null);
+            let mut data = obj(&[("tool", json!("Bash")), ("summary", json!(summary))]);
+            if let Some(id) = s(payload, "tool_use_id") {
+                data.insert("id".into(), json!(id));
+            }
+            let _ = store.append(session, agent, "command_start", Value::Object(data), Some(ctx.now));
+        }
         return pre_tool(session, agent, payload);
     }
     let meta = ensure_meta(store, session, payload, ctx);
@@ -199,6 +234,9 @@ fn post_tool(session: &str, agent: &str, payload: &Value, meta: &Map<String, Val
     } else if tool != "SubagentHandback" && !own {
         let (summary, ok) = tool_summary(tool, &input, &response);
         let mut data = obj(&[("tool", json!(tool)), ("summary", json!(summary)), ("ok", json!(ok && !failed))]);
+        if let Some(id) = s(payload, "tool_use_id") {
+            data.insert("id".into(), json!(id));
+        }
         if failed && let Some(err) = s(payload, "error") {
             data.insert("error".into(), json!(cap(err.chars().take(400).collect())));
         }
@@ -321,6 +359,12 @@ mod tests {
         let ev = t.store.read_events("s1");
         let kinds: Vec<&str> = ev.iter().map(|e| e.kind.as_str()).collect();
         assert_eq!(kinds, ["command", "command", "todo"]);
+        // starts are logged for real work only
+        run(&t, "PreToolUse", 5.0, json!({"tool_name": "Bash", "tool_use_id": "tu1", "tool_input": {"command": "make", "description": "Build it"}}));
+        run(&t, "PreToolUse", 5.0, bash("agent-status <<'S'\ndoing: x\nS"));
+        let ev = t.store.read_events("s1");
+        assert_eq!(ev.iter().filter(|e| e.kind == "command_start").count(), 1);
+        assert_eq!(ev.last().unwrap().data["id"], "tu1");
         assert_eq!(ev[1].data["ok"], false);
         assert!(ev[1].data["error"].as_str().unwrap().starts_with("Exit code 1"));
         assert_eq!(t.store.read_meta("s1")["tmux_pane"], "%4");
@@ -380,6 +424,13 @@ mod tests {
         let t = t();
         assert!(handle("Stop", &json!({"session_id": "../x"}), &Ctx { store: &t.store, env: &env, now: 1.0 }).is_none());
         assert!(t.store.sessions().is_empty());
+    }
+
+    #[test]
+    fn bash_summaries_skip_our_prefix() {
+        assert_eq!(bash_summary("export AGENT_STATUS_SESSION=s AGENT_STATUS_AGENT=a;\npytest -q tests"), "pytest -q tests");
+        assert_eq!(bash_summary("export AGENT_STATUS_SESSION=s;\nexport AGENT_STATUS_SESSION=s;\ncat > /w/README.md <<'EOF'\nx\nEOF"), "write README.md");
+        assert_eq!(bash_summary("agent-status <<'S'\ndoing: x\nS\npytest"), "post status");
     }
 
     #[test]

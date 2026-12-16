@@ -119,6 +119,8 @@ pub struct ViewState {
     pub previous: Option<Box<Session>>,
     /// The tail of the file the main agent asked the pane to watch.
     pub watch: Option<WatchTail>,
+    /// The live count of files for `progress: … | count: <glob>`.
+    pub count: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -457,12 +459,30 @@ fn situation(s: &Session, v: &ViewState, width: usize, t: &Theme) -> Section {
         .values()
         .filter_map(|a| a.commands.back().map(|c| (a, c)))
         .max_by(|x, y| x.1.ts.total_cmp(&y.1.ts));
-    if let Some((a, c)) = newest
+    let running = s
+        .agents
+        .values()
+        .filter(|a| a.running())
+        .chain(std::iter::once(m))
+        .flat_map(|a| a.running_cmds.iter().map(move |r| (a, r)))
+        .filter(|(_, (_, ts, _))| v.now - ts >= 2.0)
+        .min_by(|x, y| x.1.1.total_cmp(&y.1.1));
+    if let Some((a, (_, ts, summary))) = running {
+        let who = if a.id == crate::model::MAIN { String::new() } else { format!("{}: ", a.short_name()) };
+        lines.push(fit(
+            Line::from(vec![
+                Span::styled("  ⧗ ", t.accent()),
+                Span::styled(clean(&format!("{who}{summary}")), t.fg()),
+                Span::styled(format!(" · running {}", ago(v.now - ts)), t.accent()),
+            ]),
+            width,
+        ));
+    } else if let Some((a, c)) = newest
         && m.text("doing").is_some()
         && m.last_post.is_none_or(|p| c.ts > p + 2.0)
         && !(s.idle() && state != State::Working)
     {
-        let who = if a.id == crate::model::MAIN { String::new() } else { format!("{}: ", a.display_name()) };
+        let who = if a.id == crate::model::MAIN { String::new() } else { format!("{}: ", a.short_name()) };
         let (g, st) = if c.ok { ("  ↳ ", t.dim()) } else { ("  ✗ ", t.error()) };
         let line = Line::from(vec![
             Span::styled(g, st),
@@ -499,7 +519,9 @@ fn phase_line(m: &Agent, width: usize, t: &Theme) -> Option<Section> {
         if i > 0 {
             spans.push(Span::styled(" ━ ", t.dim()));
         }
+        let all_done = m.state() == State::Done;
         let (g, st) = match cur {
+            _ if all_done => ("● ", t.dim()),
             Some(c) if i < c => ("● ", t.dim()),
             Some(c) if i == c => ("◉ ", t.accent().add_modifier(Modifier::BOLD)),
             _ => ("○ ", t.dim()),
@@ -518,9 +540,10 @@ fn phase_line(m: &Agent, width: usize, t: &Theme) -> Option<Section> {
     Some(Section { lines: vec![fit(line, width)], min: 1, keep: 200, fill: false })
 }
 
-fn progress_section(m: &Agent, now: f64, width: usize, t: &Theme) -> Option<Section> {
+fn progress_section(m: &Agent, now: f64, count: Option<f64>, width: usize, t: &Theme) -> Option<Section> {
     let p = format::progress(m.text("progress")?);
-    let done = p.done?;
+    // a live file count wins over the posted number (it can't lag)
+    let done = count.or(p.done)?;
     let mut lines = Vec::new();
     // rate from the posted samples (per minute), over the last ~10 minutes
     let samples: Vec<&(f64, f64)> = m.progress_samples.iter().filter(|(ts, _)| now - ts < 600.0).collect();
@@ -563,7 +586,7 @@ fn progress_section(m: &Agent, now: f64, width: usize, t: &Theme) -> Option<Sect
         info.push(Span::styled("  rate ", t.dim()));
         info.push(Span::styled(r, t.fg()));
     }
-    if m.progress_samples.len() >= 3 {
+    if m.progress_samples.len() >= 3 && !complete {
         let deltas: Vec<f64> = m.progress_samples.windows(2).rev().take(16).map(|w| (w[1].1 - w[0].1).max(0.0) / (w[1].0 - w[0].0).max(1.0)).collect();
         let mut d = deltas;
         d.reverse();
@@ -619,11 +642,12 @@ fn investigation(m: &Agent, width: usize, t: &Theme) -> Option<Section> {
         lines.extend(labelled(Span::styled("Q ", t.accent().add_modifier(Modifier::BOLD)), q, t.bold(), width, 3));
     }
     if let Some(h) = h {
-        let text = match m.text("confidence") {
-            Some(c) => format!("{h} ({c})"),
-            None => h.to_string(),
-        };
-        lines.extend(labelled(Span::styled("H ", t.gold().add_modifier(Modifier::BOLD)), &text, t.fg(), width, 3));
+        // once the work is done, the hypothesis is the finding
+        let label = if m.state() == State::Done { "∴ " } else { "H " };
+        lines.extend(labelled(Span::styled(label, t.gold().add_modifier(Modifier::BOLD)), h, t.fg(), width, 3));
+        if let Some(c) = m.text("confidence") {
+            lines.extend(labelled(Span::styled("  sure? ", t.dim()), c, t.dim(), width, 2));
+        }
     }
     for e in ev {
         let item = format::plan_item(e);
@@ -768,7 +792,7 @@ fn activity(s: &Session, now: f64, width: usize, t: &Theme) -> Option<Section> {
     recent.sort_by(|x, y| y.1.ts.total_cmp(&x.1.ts));
     for (a, c) in recent.into_iter().take(4) {
         let (g, st) = if c.ok { ("  ", t.dim()) } else { ("✗ ", t.error()) };
-        let who = if a.id == crate::model::MAIN { String::new() } else { format!("{}: ", a.display_name()) };
+        let who = if a.id == crate::model::MAIN { String::new() } else { format!("{}: ", a.short_name()) };
         lines.push(fit(
             Line::from(vec![
                 Span::styled(format!("{:>4} ", ago(now - c.ts)), t.dim()),
@@ -808,14 +832,21 @@ fn watch_section(v: &ViewState, idle: bool, width: usize, t: &Theme) -> Option<S
 
 fn history(s: &Session, v: &ViewState, width: usize, t: &Theme) -> Section {
     let seen = s.seen(v.seen_at);
-    let mut items: Vec<_> = s.history.iter().filter(|h| h.kind != HistKind::Agent || s.order.len() <= 12).collect();
+    // A helper's plan ticks and state changes live in the agents panel; the history keeps
+    // its start, finish, notes and failures.
+    let mut items: Vec<_> = s
+        .history
+        .iter()
+        .filter(|h| h.kind != HistKind::Agent || s.order.len() <= 12)
+        .filter(|h| h.agent == crate::model::MAIN || !matches!(h.kind, HistKind::PlanDone | HistKind::State | HistKind::Phase))
+        .collect();
     items.sort_by(|a, b| b.ts.total_cmp(&a.ts));
     let mut lines = vec![rule("HISTORY", "j/k", width, t)];
     let mut all: Vec<Line<'static>> = Vec::new();
     for h in items {
         let age = v.now - h.ts;
         let unseen = seen.is_none_or(|x| h.ts > x) && age < NEW_SECS;
-        let who = if h.agent == "main" || h.kind == HistKind::Agent { String::new() } else { format!("{}: ", s.agents.get(&h.agent).map(|a| a.display_name()).unwrap_or_default()) };
+        let who = if h.agent == "main" || h.kind == HistKind::Agent { String::new() } else { format!("{}: ", s.agents.get(&h.agent).map(|a| a.short_name()).unwrap_or_default()) };
         let base = match h.kind {
             HistKind::Failure => t.error(),
             HistKind::Ask => t.gold(),
@@ -855,7 +886,7 @@ pub fn view_lines(s: &Session, v: &ViewState, width: usize, height: usize, t: &T
     sections.extend(ask_band(m, width, t));
     sections.push(situation(s, v, width, t));
     sections.extend(phase_line(m, width, t));
-    sections.extend(progress_section(m, v.now, width, t));
+    sections.extend(progress_section(m, v.now, v.count, width, t));
     sections.extend(watch_section(v, s.idle(), width, t));
     sections.extend(plan_section(m, width, t));
     sections.extend(investigation(m, width, t));
@@ -1014,7 +1045,8 @@ mod tests {
         );
         let out = text(&view_lines(&s, &vs(2.0), 70, 20, &Theme::default()));
         assert!(out.iter().any(|l| l.starts_with("Q Why did")));
-        assert!(out.iter().any(|l| l.starts_with("H lr warmup ends at 40k (likely")));
+        assert!(out.iter().any(|l| l.starts_with("H lr warmup ends at 40k")));
+        assert!(out.iter().any(|l| l.starts_with("  sure? likely")));
         assert!(out.iter().any(|l| l.starts_with("+ drop only")));
         assert!(out.iter().any(|l| l.starts_with("− not a data bug")));
     }
@@ -1103,6 +1135,21 @@ mod tests {
         assert!(out.iter().any(|l| l.starts_with("─ WATCHING setup.log") && l.contains("no output for")), "{out:#?}");
         assert!(out.iter().any(|l| l.contains("filter 50% (2/4)")));
         assert!(tail_file(&d.path().join("missing"), 3, 0.0).age.is_none());
+    }
+
+    #[test]
+    fn running_command_and_live_count() {
+        let s = Session::from_events(
+            "s",
+            &[
+                st(1.0, MAIN, "doing: Downloading the rest\nprogress: 12/29 videos | count: videos/*/*.mp4"),
+                ev(5.0, MAIN, "command_start", json!({"id": "t", "summary": "Download the remaining 17 videos"})),
+            ],
+        );
+        let v = ViewState { count: Some(20.0), ..vs(50.0) };
+        let out = text(&view_lines(&s, &v, 70, 14, &Theme::default()));
+        assert!(out[2].contains("⧗ Download the remaining 17 videos · running 45s"), "{out:#?}");
+        assert!(out.iter().any(|l| l.contains("20/29 videos")), "{out:#?}");
     }
 
     #[test]

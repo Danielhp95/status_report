@@ -7,6 +7,91 @@ use crate::store::{Store, now, safe_name};
 use serde_json::Value;
 use std::io::Write;
 
+/// `*` and `?` within one path component.
+fn wild(pat: &str, name: &str) -> bool {
+    let (p, n): (Vec<char>, Vec<char>) = (pat.chars().collect(), name.chars().collect());
+    let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
+    while j < n.len() {
+        if i < p.len() && (p[i] == '?' || p[i] == n[j]) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == '*' {
+            star = Some(i);
+            mark = j;
+            i += 1;
+        } else if let Some(si) = star {
+            i = si + 1;
+            mark += 1;
+            j = mark;
+        } else {
+            return false;
+        }
+    }
+    while i < p.len() && p[i] == '*' {
+        i += 1;
+    }
+    i == p.len()
+}
+
+/// Files matching a glob (`*`, `?`, `**`), counted; stops after 100k entries.
+pub fn count_glob(base: &std::path::Path, pattern: &str) -> usize {
+    fn walk(dir: &std::path::Path, comps: &[&str], budget: &mut usize) -> usize {
+        let Some((first, rest)) = comps.split_first() else { return 0 };
+        if *budget == 0 {
+            return 0;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+        let mut n = 0;
+        let entries: Vec<_> = rd.flatten().collect();
+        *budget = budget.saturating_sub(entries.len());
+        if *first == "**" {
+            n += walk(dir, rest, budget);
+            for e in &entries {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    n += walk(&e.path(), comps, budget);
+                }
+            }
+            return n;
+        }
+        for e in entries {
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with('.') && !first.starts_with('.') {
+                continue;
+            }
+            if !wild(first, name) {
+                continue;
+            }
+            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+            if rest.is_empty() {
+                n += usize::from(!is_dir);
+            } else if is_dir {
+                n += walk(&e.path(), rest, budget);
+            }
+        }
+        n
+    }
+    let pattern = pattern.trim();
+    let (base, pattern) = match pattern.strip_prefix('/') {
+        Some(p) => (std::path::Path::new("/"), p),
+        None => (base, pattern),
+    };
+    let comps: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+    let mut budget = 100_000;
+    walk(base, &comps, &mut budget)
+}
+
+/// The live count for the main agent's `progress: … | count: <glob>`.
+pub fn progress_count(s: &Session, meta: &Map<String, Value>) -> Option<f64> {
+    let glob = crate::format::progress(s.main().text("progress")?).count?;
+    let cwd = std::path::PathBuf::from(meta.get("cwd").and_then(Value::as_str).unwrap_or("."));
+    let glob = match glob.strip_prefix("~/") {
+        Some(rest) => format!("{}/{rest}", std::env::var("HOME").unwrap_or_default()),
+        None => glob,
+    };
+    Some(count_glob(&cwd, &glob) as f64)
+}
+
 /// The tail of the main agent's `watch:` file (relative paths are from the session's cwd).
 pub fn watch_for(s: &Session, meta: &Map<String, Value>, now: f64) -> Option<WatchTail> {
     let raw = s.main().text("watch")?.trim().to_string();
@@ -41,7 +126,8 @@ pub fn load(store: &Store, session: &str, now: f64) -> (Session, ViewState) {
         .map(|p| Box::new(Session::from_events(p, &store.read_events(p))));
     let seen_at = meta.get("seen_at").and_then(Value::as_f64);
     let watch = watch_for(&s, &meta, now);
-    (s, ViewState { now, title, seen_at, previous, watch, ..Default::default() })
+    let count = progress_count(&s, &meta);
+    (s, ViewState { now, title, seen_at, previous, watch, count, ..Default::default() })
 }
 
 pub fn show_cmd(store: &Store, args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
@@ -66,4 +152,24 @@ pub fn show_cmd(store: &Store, args: &[String], stdout: &mut dyn Write, stderr: 
     let (s, v) = load(store, &session, now());
     let _ = writeln!(stdout, "{}", render::plain(&s, &v, width.clamp(20, 400), height.clamp(4, 400)));
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn globs() {
+        assert!(wild("*.mp4", "a.mp4") && !wild("*.mp4", "a.mp4.part") && wild("l?sson*", "lesson-1"));
+        let d = tempfile::tempdir().unwrap();
+        for f in ["videos/a/1.mp4", "videos/a/2.mp4.part", "videos/b/3.mp4", "videos/b/deep/4.mp4", "videos/.hidden.mp4"] {
+            let p = d.path().join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+        assert_eq!(count_glob(d.path(), "videos/*/*.mp4"), 2);
+        assert_eq!(count_glob(d.path(), "videos/**/*.mp4"), 3);
+        assert_eq!(count_glob(d.path(), "./videos/*/*"), 3);
+        assert_eq!(count_glob(d.path(), "nothing/*"), 0);
+    }
 }

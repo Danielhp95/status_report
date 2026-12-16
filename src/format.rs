@@ -357,6 +357,13 @@ pub fn plan_item(line: &str) -> PlanItem {
             return PlanItem { mark: *mark, text: rest.trim().to_string() };
         }
     }
+    // "read code (done)", "tests ✓"
+    let lower = t.to_ascii_lowercase();
+    for (suffix, mark) in [("(done)", Mark::Done), ("✓", Mark::Done), ("(doing)", Mark::Doing), ("(in progress)", Mark::Doing), ("(blocked)", Mark::Blocked)] {
+        if lower.ends_with(suffix) {
+            return PlanItem { mark, text: t[..t.len() - suffix.len()].trim().to_string() };
+        }
+    }
     PlanItem { mark: Mark::Todo, text: t.to_string() }
 }
 
@@ -372,6 +379,8 @@ pub struct Progress {
     pub unit: String,
     pub eta: Option<String>,
     pub rate: Option<String>,
+    /// A glob whose matching files the pane counts as `done`.
+    pub count: Option<String>,
 }
 
 pub fn progress(text: &str) -> Progress {
@@ -390,6 +399,7 @@ pub fn progress(text: &str) -> Progress {
         match k.as_str() {
             "eta" if !v.is_empty() => p.eta = Some(v.to_string()),
             "rate" | "speed" if !v.is_empty() => p.rate = Some(v.to_string()),
+            "count" | "files" if !v.is_empty() => p.count = Some(v.to_string()),
             _ => {}
         }
     }
@@ -545,6 +555,7 @@ mod tests {
         let p = progress("84/400 MB, ETA ~23:41:50");
         assert_eq!((p.unit.as_str(), p.eta.as_deref()), ("MB", Some("~23:41:50")));
         assert_eq!(progress("400/400 MB, complete").unit, "MB");
+        assert_eq!(progress("12/29 videos | count: videos/*/*.mp4").count.as_deref(), Some("videos/*/*.mp4"));
     }
 
     #[test]
@@ -555,5 +566,7 @@ mod tests {
         assert_eq!((q.as_str(), g.as_deref(), d.as_deref()), ("Drop old cookies?", Some("yes"), Some("yes in 2m")));
         assert_eq!(plan_item("[>] Download").mark, Mark::Doing);
         assert_eq!(plan_item("plain").mark, Mark::Todo);
+        assert_eq!(plan_item("read code (done)"), PlanItem { mark: Mark::Done, text: "read code".into() });
+        assert_eq!(plan_item("tests (in progress)").mark, Mark::Doing);
     }
 }

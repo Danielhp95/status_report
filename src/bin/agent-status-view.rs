@@ -158,6 +158,8 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     let mut seen_at = w.meta.get("seen_at").and_then(Value::as_f64);
     let mut dirty = true;
     let mut last_draw = Instant::now();
+    let mut last_fs = Instant::now() - Duration::from_secs(10);
+    let mut fs_cache: (Option<agent_status::render::WatchTail>, Option<f64>) = (None, None);
 
     let result = loop {
         if last_beat.elapsed() >= Duration::from_secs(2) {
@@ -180,8 +182,21 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
             || w.session.agents.values().filter_map(|a| a.last_activity).any(|a| t - a < 60.0);
         if dirty || last_draw.elapsed() >= Duration::from_millis(if animating { 100 } else { 1000 }) {
             frame = frame.wrapping_add(1);
-            let watch = agent_status::show::watch_for(&w.session, &w.meta, t);
-            let v = ViewState { now: t, scroll, frame, seen_at, title: w.title.clone(), previous: w.previous.clone(), watch };
+            // the file-system reads (a watched log, a counted glob) at most once a second
+            if last_fs.elapsed() >= Duration::from_secs(1) || dirty {
+                fs_cache = (agent_status::show::watch_for(&w.session, &w.meta, t), agent_status::show::progress_count(&w.session, &w.meta));
+                last_fs = Instant::now();
+            }
+            let v = ViewState {
+                now: t,
+                scroll,
+                frame,
+                seen_at,
+                title: w.title.clone(),
+                previous: w.previous.clone(),
+                watch: fs_cache.0.clone(),
+                count: fs_cache.1,
+            };
             if let Err(e) = terminal.draw(|f| {
                 let area = f.area();
                 render::draw(f.buffer_mut(), area, &w.session, &v, &theme)

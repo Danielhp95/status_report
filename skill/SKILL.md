@@ -64,7 +64,7 @@ STATUS
 | key | write it as | shows as |
 |---|---|---|
 | `ask` | `question? \| guess: … \| default: …` | the loud **NEEDS YOU** band; clear it with `ask: -` once answered |
-| `progress` | `n/m unit`, with optional `\| eta: 4m` | a bar, a rate and an ETA, for countable work only |
+| `progress` | `n/m unit`, with optional `\| eta: 4m`; add `\| count: videos/*/*.mp4` when the work leaves files behind | a bar, a rate and an ETA, for countable work only; with `count:` the pane counts the matching files itself, live |
 | `watch` | a log file a background job writes (`watch: setup.log`) | the pane tails its last lines live, and says when it goes quiet: no need to post every percent |
 | `phase` | `plan > [build] > review > ship` | a step pipeline; the brackets mark where you are |
 | `plan` | `- [x]` done, `- [>]` doing, `- [ ]` todo, `- [!]` blocked, `- [?]` waiting on the user | a checklist with done items collapsed |
@@ -96,7 +96,9 @@ STATUS
 - you start waiting on the user;
 - at least every ~10 minutes of work.
 
-Don't post on every tool call: commands are logged for you. If you keep a
+Don't post on every tool call: commands are logged for you, and a long
+command shows as running (with its `description`) while it runs. So give
+every Bash call a `description` that says what it does for the goal. If you keep a
 todo list with Claude Code's TodoWrite tool, the pane shows it as your
 plan until you post a `plan:` of your own.
 

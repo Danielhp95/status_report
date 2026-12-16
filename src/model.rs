@@ -41,6 +41,8 @@ pub struct Agent {
     /// Tool calls per minute (minute index since the epoch).
     pub per_minute: BTreeMap<i64, u32>,
     pub todos: Vec<Todo>,
+    /// Commands started and not yet finished: (id, started, summary).
+    pub running_cmds: Vec<(String, f64, String)>,
     /// (ts, done) samples of the progress field, for the rate sparkline.
     pub progress_samples: Vec<(f64, f64)>,
 }
@@ -87,6 +89,11 @@ impl Agent {
     }
     pub fn display_name(&self) -> String {
         self.label.clone().or_else(|| self.agent_type.clone()).unwrap_or_else(|| self.id.clone())
+    }
+    /// The name cut to 24 columns, for prefixes.
+    pub fn short_name(&self) -> String {
+        let n = self.display_name();
+        if n.chars().count() <= 24 { n } else { n.chars().take(23).collect::<String>() + "…" }
     }
 }
 
@@ -181,8 +188,32 @@ impl Session {
                 let patch: Patch = serde_json::from_value(e.data.clone()).unwrap_or_default();
                 self.apply_patch(&agent_id, ts, patch);
             }
+            "command_start" => {
+                let id = e.data.get("id").map(text_of).unwrap_or_default();
+                let summary = e.data.get("summary").map(text_of).unwrap_or_default();
+                let a = self.agent_mut(&agent_id);
+                a.first_ts.get_or_insert(ts);
+                a.last_activity = Some(ts);
+                a.running_cmds.push((id, ts, summary));
+                if a.running_cmds.len() > 8 {
+                    a.running_cmds.remove(0);
+                }
+            }
             "command" => {
                 let d = &e.data;
+                {
+                    let id = d.get("id").map(text_of).unwrap_or_default();
+                    let summary = d.get("summary").map(text_of).unwrap_or_default();
+                    let a = self.agent_mut(&agent_id);
+                    let pos = if id.is_empty() {
+                        a.running_cmds.iter().position(|(_, _, s)| *s == summary)
+                    } else {
+                        a.running_cmds.iter().position(|(i, _, _)| *i == id)
+                    };
+                    if let Some(p) = pos {
+                        a.running_cmds.remove(p);
+                    }
+                }
                 let ok = d.get("ok").and_then(Value::as_bool).unwrap_or(true);
                 let summary = text_of(d.get("summary").unwrap_or(&Value::Null));
                 let tool = text_of(d.get("tool").unwrap_or(&Value::Null));
@@ -249,6 +280,7 @@ impl Session {
                 let label = e.data.get("label").map(text_of).filter(|s| !s.is_empty());
                 let a = self.agent_mut(&agent_id);
                 a.stopped = Some(ts);
+                a.running_cmds.clear();
                 if label.is_some() {
                     a.label = label;
                 }
@@ -264,6 +296,7 @@ impl Session {
                 self.last_turn_end = Some(ts);
                 let a = self.agent_mut(MAIN);
                 a.last_activity = Some(ts);
+                a.running_cmds.clear();
             }
             _ => {}
         }
@@ -453,6 +486,17 @@ mod tests {
         assert_eq!(a1.display_name(), "search lane");
         assert!(s.history.iter().any(|h| h.kind == HistKind::Failure && h.text.contains("Exit code 1")));
         assert_eq!(s.activity(130.0, 3, 30.0), vec![2, 0, 0]);
+    }
+
+    #[test]
+    fn running_commands_start_and_finish() {
+        let mut s = Session::from_events("s", &[ev(1.0, MAIN, "command_start", json!({"id": "t1", "summary": "Download 17"}))]);
+        assert_eq!(s.main().running_cmds.len(), 1);
+        s.apply(&ev(9.0, MAIN, "command", json!({"id": "t1", "summary": "Download 17", "ok": true})));
+        assert!(s.main().running_cmds.is_empty());
+        s.apply(&ev(10.0, MAIN, "command_start", json!({"summary": "x"})));
+        s.apply(&ev(11.0, MAIN, "command", json!({"summary": "x", "ok": true})));
+        assert!(s.main().running_cmds.is_empty());
     }
 
     #[test]

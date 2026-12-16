@@ -1,32 +1,58 @@
 # agent-status
 
-A live status pane for Claude Code sessions. You say "report status" once,
-and a tmux pane opens beside the session. It keeps itself current from then
-on:
-- **at the top**, the agent's own status, in whatever layout fits what it's
-  doing now;
-- **below that**, a section for each helper agent;
-- **at the bottom**, a scrollable history in which new items stand out.
+A live status pane for Claude Code sessions. Say "report status" once, and a
+tmux pane opens beside the session and keeps itself current from then on:
 
 ```
-caracole · feature-dev · implementing            updated 2m ago
-Card pass done; Sites and sheet pass under way.
-planning › implementing › review › release
-✓ Sites table grouped
-▸ sheet Settings panel
-☐ chord card diagrams
-calls:
-• site marks 20 px wide (fit 8 per row)
-branch: fix/one-site-search · pushed: no
-── helpers ─────────────────────────────────────────────────────
-● impl-sites  pytest tests/viewer
-◦ reviewer done
-── history (k/j) ───────────────────────────────────────────────
-22:07 ★ layout → feature-dev
-21:22   planning
+⠼ working  caracole · 4m                                  posted 12s ago
+goal Add search and a keys histogram to songbook
+▶ Reviewing both helpers' work
+  ↳ Run all tests and try the commands · 3s
+  why both lanes reported done
+  next → final report
+● plan ━ ● build ━ ◉ review ━ ○ ship
+─ PLAN ──────────────────────────────────────────────────────── 4/5 ─
+✓ 4 done · last: keys + README helper
+▶ Review and run all tests
+─ AGENTS ─────────────────────────────────────────── 1 running · 1 done ─
+├─▶ search lane                                      2/3 ░░░░▓▓▓▓ 1m
+│   Checking real queries for false positives
+└─✓ keys + README  finished; 5 tests pass took 11s
+─ ACTIVITY ─────────────────────────────────────────────────────────────
+  ▂ ▅█▃ ▂▅  27 tool calls, last 4m · ✗ 1 failed
+  3s   Run all tests and try the commands
+─ HISTORY ──────────────────────────────────────────────────────── j/k ─
+•  12s ✓ keys + README helper
+   1m search lane: failed: pytest tests/test_search.py (Exit code 1)
 ```
 
-The design is in `docs/superpowers/specs/2026-12-15-agent-status-pane-design.md`.
+- **The frame is fixed.** At the top is the situation: goal, what the agent
+  is doing now and why, what's next, and the one loud state, NEEDS YOU.
+- **In the middle** are panels that appear when the agent has something for
+  them: a progress bar with its rate and ETA, the phase, the plan, an
+  investigation (question, hypothesis, evidence), the helper agents, and a
+  log the pane watches.
+- **At the bottom** are the activity and the history. New items are flagged
+  until you look, by focusing the pane or sending a prompt.
+
+The research behind the layout, the copy and the colours is in
+`docs/research/2026-12-16-status-pane-research.md`. The design is in
+`docs/superpowers/specs/2026-12-16-agent-status-v2-rust-design.md`, and what
+the dogfood sessions taught is in `docs/dogfood/`.
+
+## What the agent writes
+
+```bash
+agent-status <<'STATUS'
+doing: Downloading lessons, 4 at a time
+progress: 12/29 videos
+done: Map the site
+STATUS
+```
+
+These are `key: value` lines, plus `- item` lists. A post is a patch: only
+the keys sent change, and `key: -` clears one. JSON objects are accepted
+too. The keys are listed in `skill/SKILL.md`.
 
 ## How it works
 
@@ -36,38 +62,42 @@ The files are the API. Each session has a directory under
 
 | file | what |
 |---|---|
-| `events.jsonl` | append-only, one event per line: `{"v":1,"ts","session","agent","kind","data"}` |
-| `current/<agent>.json` | the latest blocks of each agent (`main` is the session's own) |
-| `meta.json` | cwd, transcript, tmux pane, view pane, last post and reminder times |
+| `events.jsonl` | append-only, one event per line: `{"v":2,"ts","session","agent","kind","data"}` |
+| `meta.json` | cwd, transcript, tmux and view panes, last post, reminder and seen times, previous/next conversation |
 | `view.alive` | the running view's heartbeat |
 
 **Event kinds:**
-- `status`: blocks, preset, note and partial;
-- `command`: one per tool call, from a hook;
-- `agent_start` and `agent_stop`;
+- `status`, a patch: `{set, clear, note, done, start}`;
+- `command`, one per tool call;
+- `todo`, Claude Code's todo list;
+- `agent_start`, `agent_stop` and `agent_label`;
 - `turn_end`;
-- `prompt`, which marks what the user has seen.
+- `prompt`.
 
-Readers skip kinds and fields they don't know. Any other renderer can read
-these files. The block vocabulary is in `skill/SKILL.md`.
+An agent's status is the fold of its `status` patches.
 
-Three things write to these files:
-- **The agent** posts blocks with `agent-status put` (JSON on stdin).
-- **Claude Code hooks** (`agent-status hook <Event>`) log commands and
-  helper agents starting and stopping. They also add the session and agent
-  ids to every `agent-status` command the agent runs.
-- **A reminder:** when the pane is open and the agent hasn't posted for 10
-  minutes, a hook puts a reminder in its context.
+**Who writes:**
+- **The agent posts** with `agent-status`.
+- **Hooks log the rest:** tool calls, failures, todos, helpers starting and
+  stopping, turns. They also tag every `agent-status` command with the
+  session and agent ids.
+- **A reminder:** when the pane is open and a post is 10 minutes overdue, a
+  hook adds a reminder to the agent's context.
+
+**Speed:**
+- A hook takes about 0.5 ms.
+- The view redraws about 50 ms after a write. It watches with inotify and
+  reads `events.jsonl` incrementally.
 
 ## Commands
 
 | command | does |
 |---|---|
-| `agent-status put [--preset P] [--note N] [--block ID]` | post this agent's status |
-| `agent-status open` | open the pane beside this session (tmux; exit 3 outside it) |
-| `agent-status view [SESSION]` | the live view (`j`/`k` scroll, `g` top, `q` quit) |
-| `agent-status show [SESSION] [--width N] [--height N]` | print it once as plain text |
-| `agent-status hook <Event>` | the Claude Code hook handler |
+| `agent-status` (stdin) | post this agent's status |
+| `agent-status open` | open the pane beside this session (tmux; exits 3 outside it) |
+| `agent-status show [SESSION] [-w N] [-H N]` | print it once as plain text |
+| `agent-status-view [SESSION]` | the live view (`j`/`k` scroll, `g` top, `r` reload, `q` quit) |
+| `agent-status hook <Event>` | the Claude Code hook handler; never fails |
 | `agent-status prune [--days 14]` | remove old sessions |
 
 ## Installing (Nix)
@@ -86,8 +116,8 @@ Colours come from `~/.config/claude-sessions/theme.json` when it exists.
 ## Developing
 
 ```sh
-nix develop
-python -m unittest discover -s tests -t .
-flake8 --ignore E501,W503 status_report tests
-nix build      # runs both
+nix develop -c cargo test
+nix build                       # runs the tests too
+dogfood/run.sh feature sonnet   # a real session; snapshots of the pane
+dogfood/digest.py <run dir>     # what the agents posted; distinct frames
 ```
