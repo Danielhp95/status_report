@@ -6,107 +6,107 @@ description: Keep a live status pane beside this Claude Code session. Use when t
 # agent-status: the live status pane
 
 The user follows along in a tmux pane beside the session instead of asking
-"report status". You keep it current by posting **blocks** with
-`agent-status put`. Who posted (session, and helper agent) is added to the
-command automatically.
+"report status". They glance at it to see where things stand and whether to
+steer. You keep it current with short posts; the commands you run, your
+todo list, helper agents and failures are logged for you.
 
 ## The first "report status"
 
-1. `agent-status open`: opens the pane beside this session (it says so if
-   one is already open). Outside tmux it prints a command instead: give it to
-   the user.
-2. Post a full status (below), shaped for what you're doing now.
+1. `agent-status open`. It opens the pane beside this session, or says one is
+   already open. Outside tmux it prints a command instead: give that to the
+   user.
+2. Post a full status (below).
 3. Reply in chat in at most two lines: the headline, and that the pane is
    open.
 
-A later "report status" in chat: answer in chat as usual, and post a fresh
-status too.
+If the user says "report status" again later, answer in chat as usual and
+post a fresh status as well.
 
 ## Posting
 
 ```bash
-agent-status put --preset feature-dev --note "card pass done" <<'STATUS'
-[
-  {"type": "headline", "id": "h", "text": "Card pass done; Sites pass under way."},
-  {"type": "phase", "name": "implementing", "steps": ["planning", "implementing", "review", "release"]},
-  {"type": "checklist", "id": "plan", "items": [
-    {"text": "Sites table grouped", "state": "done"},
-    {"text": "sheet Settings panel", "state": "doing"},
-    {"text": "chord card diagrams", "state": "todo"}]},
-  {"type": "calls", "items": ["site marks 20 px wide so 8 fit per row"]},
-  {"type": "facts", "pairs": [["branch", "fix/one-site-search"], ["pushed", "no"]]}
-]
+agent-status <<'STATUS'
+goal: Download every course video for offline use
+doing: Downloading lessons, 4 at a time
+why: the site throttles each connection to about 1.5 MB/s
+next: verify sizes against the server, then report
+progress: 12/29 videos
+plan:
+- [x] Map the site's courses
+- [>] Download all lessons
+- [ ] Verify every file
+note: mapped 5 courses, 29 lessons
 STATUS
 ```
 
-- Always use a quoted heredoc (`<<'STATUS'`), so `$` and backticks stay
-  literal.
-- `--note` is the one line the history shows for this post: what changed.
-- The blocks are the whole status: each full post replaces the last.
-- **Change one block only:** give blocks an `id`, then
-  `agent-status put --block plan <<'STATUS'` with one block object. Use this
-  for ticking checklist items; it's the cheap way to keep the pane true.
-- Change the layout whenever your kind of work changes (planning →
-  implementing → reviewing → releasing; investigating → downloading). The
-  pane follows; the history marks the change.
+- Use a quoted heredoc (`<<'STATUS'`) so that `$` and backticks stay literal.
+- **A post is a patch.** Send only the keys that changed, and the rest
+  stays. `key: -` clears a key.
+- `note:` is one line for the history: what just happened. It isn't kept
+  as state.
+- To tick a plan item without resending the plan, use `done: <start of its
+  text>` or `start: <start of its text>`.
 
-**When to post:** your phase changes; a step finishes; your current
-question or guess changes; you make a call the user will notice; you start
-waiting on the user; and at least every ~10 minutes of work. Not on every
-tool call: the commands you run are logged for you.
+## The keys
 
-## Blocks
+**Always:**
 
-| type | fields | for |
+| key | write it as |
+|---|---|
+| `goal` | what this session is for, once, in the user's terms |
+| `doing` | what you're doing now, in the present progressive ("Downloading…", "Checking…"). This is the bold line the user reads first. |
+| `why` | why you're doing this, in one clause (the reason, not the method) |
+| `next` | what comes after this |
+| `state` | `working`, `waiting`, `blocked` or `done` |
+
+**When it applies:**
+
+| key | write it as | shows as |
 |---|---|---|
-| `headline` | `text` | one line: where things stand |
-| `phase` | `name`, `steps?`, `current?` | planning → implementing → review → release |
-| `progress` | `done`, `total?`, `unit`, `eta?` | downloads, batches: `312/1040 videos · eta 25 min` |
-| `checklist` | `title?`, `items: [{text, state}]` | state: `done`, `doing`, `todo`, `blocked`, `waiting-on-you` |
-| `question` | `q`, `guess?`, `confidence?` | an investigation's current question and hypothesis |
-| `facts` | `pairs: [[k, v]]` | branch, pushed?, run id, load |
-| `calls` | `items: [text]` | decisions you made that the user will notice |
-| `text` | `md` | anything else, short (`**bold**`, `- bullets`) |
-| `commands` | `n?` | where to show your last n logged commands (default 5) |
-| `image` | `path`, `caption` | a plot you made (shown as its caption for now) |
+| `ask` | `question? \| guess: … \| default: …` | the loud **NEEDS YOU** band; clear it with `ask: -` once answered |
+| `progress` | `n/m unit`, with optional `\| eta: 4m` | a bar, a rate and an ETA, for countable work only |
+| `phase` | `plan > [build] > review > ship` | a step pipeline; the brackets mark where you are |
+| `plan` | `- [x]` done, `- [>]` doing, `- [ ]` todo, `- [!]` blocked, `- [?]` waiting on the user | a checklist with done items collapsed |
+| `question` / `hypothesis` / `confidence` | the question you're answering, your current best guess, and how sure you are and what would settle it | the investigation panel |
+| `evidence` | `- [x] for the guess` / `- [-] against it` / `- neutral` | under the hypothesis |
+| `calls` | `- decision, with its reason` | decisions the user will notice |
+| `facts` | `- branch: fix/x`, `- run: 4411` | one dim line |
+| `plots` | `- /path/to/plot.png — what it shows` | a caption with the path |
 
-Any block may carry `id` (for `--block`) and `text` (a plain fallback).
+## How to write it
 
-## Presets: starting layouts
+- **Lead with the outcome**, in under 60 characters per line: "3 of 5
+  courses done; 2 failed retries", not "I have been working on…".
+- **Use real numbers** ("12/29 videos", "2 of 3 seeds"), never "some" or
+  "a few".
+- **Be honest about uncertainty.** `confidence: unsure; the drop matches
+  the lr change but seed 0 is too short to tell`.
+- **Ask in a way the user can answer in one glance.** For example:
+  `ask: Delete the 2 truncated files and re-download? | guess: yes |
+  default: yes in 5m`.
+- When you finish, post `state: done` with `doing:` set to the outcome, in
+  the past tense ("Downloaded 29/29 videos, all verified").
 
-Use one with `--preset`, change it, or mix blocks freely.
+**When to post:**
+- your phase or step changes;
+- an item in your plan finishes;
+- your guess changes;
+- you make a call the user will notice;
+- you start waiting on the user;
+- at least every ~10 minutes of work.
 
-**download**: how much is done and when it ends.
-
-```json
-[{"type": "headline", "text": "Downloading the course videos."},
- {"type": "progress", "id": "p", "done": 312, "total": 1040, "unit": "videos", "eta": "25 min"},
- {"type": "facts", "pairs": [["source", "flame_and_flow"], ["failed", "2 (retrying)"]]},
- {"type": "commands", "n": 3}]
-```
-
-**feature-dev**: the phase, the plan, the calls and what waits on the user
-(the example under Posting). Add
-`{"type": "checklist", "id": "you", "title": "waiting on you", "items": [...]}`
-when something needs the user.
-
-**investigation**: the question you're answering, your guess, how you're
-checking.
-
-```json
-[{"type": "headline", "text": "Checking why mission_complete dropped."},
- {"type": "question", "id": "q", "q": "Why did mission_complete drop after step 40k?", "guess": "lr warmup ends there", "confidence": "low"},
- {"type": "checklist", "id": "qs", "title": "questions", "items": [
-   {"text": "Is the drop in every seed?", "state": "done"},
-   {"text": "Does it line up with the lr schedule?", "state": "doing"}]},
- {"type": "commands", "n": 5},
- {"type": "image", "path": "/tmp/reward_components.png", "caption": "reward components vs lr"}]
-```
+Don't post on every tool call: commands are logged for you. If you keep a
+todo list with Claude Code's TodoWrite tool, the pane shows it as your
+plan until you post a `plan:` of your own.
 
 ## Helper agents
 
-When this session's pane is open and you start helper agents, add to each
-helper's prompt: "Post your status with `agent-status put` (see the
-agent-status skill) when you start, at each step, and when you finish; keep
-it to a headline, a checklist and calls." Each helper gets its own section
-under yours. You need not repeat their detail in your own status: summarize.
+When this session's pane is open and you start helper agents, add this to
+each helper's prompt:
+
+> Post your status with `agent-status <<'STATUS'` when you start, at each
+> step and when you finish: `doing:` (and `plan:` if you have steps). See the
+> agent-status skill.
+
+Each helper gets its own row under yours in the pane. Your own status should
+summarize the helpers rather than repeat their detail.

@@ -1,0 +1,500 @@
+//! What an agent writes: `key: value` lines and `- item` lists, or a JSON object.
+//!
+//! A post is a patch. Only the keys it names change; `key: -` clears one. `note`
+//! goes to the history only. `done:` and `start:` tick a plan item by a prefix of its text.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+/// Keys whose value is a list of `- item` lines.
+pub const LIST_KEYS: &[&str] = &["plan", "evidence", "calls", "facts", "plots"];
+/// Keys with a single text value.
+pub const TEXT_KEYS: &[&str] = &[
+    "goal", "doing", "why", "next", "state", "confidence", "ask", "progress", "phase", "question",
+    "hypothesis",
+];
+const ALIASES: &[(&str, &str)] = &[
+    ("headline", "doing"),
+    ("now", "doing"),
+    ("status", "state"),
+    ("todo", "plan"),
+    ("todos", "plan"),
+    ("decisions", "calls"),
+    ("findings", "evidence"),
+    ("plot", "plots"),
+    ("eta", "eta"),
+];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Field {
+    Text(String),
+    List(Vec<String>),
+}
+
+impl Field {
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Field::Text(s) => Some(s),
+            Field::List(_) => None,
+        }
+    }
+    pub fn list(&self) -> &[String] {
+        match self {
+            Field::List(v) => v,
+            Field::Text(_) => &[],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Patch {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set: BTreeMap<String, Field>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clear: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Prefixes of plan items to mark done / current.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub start: Vec<String>,
+    /// Lines that could not be read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl Patch {
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.clear.is_empty() && self.note.is_none() && self.done.is_empty() && self.start.is_empty()
+    }
+    /// The keys this patch touches, for the confirmation line.
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = self.set.keys().cloned().collect();
+        parts.extend(self.clear.iter().map(|k| format!("-{k}")));
+        if self.note.is_some() {
+            parts.push("note".into());
+        }
+        parts.extend(self.done.iter().map(|_| "done".to_string()));
+        parts.extend(self.start.iter().map(|_| "start".to_string()));
+        parts.join(", ")
+    }
+}
+
+fn canonical(key: &str) -> String {
+    let k = key.trim().to_ascii_lowercase().replace(' ', "_");
+    for (alias, to) in ALIASES {
+        if k == *alias {
+            return to.to_string();
+        }
+    }
+    k
+}
+
+fn is_key(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+        && s.len() <= 32
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ' ')
+}
+
+/// `value # comment` → `value`; a `#` only starts a comment after whitespace.
+fn strip_comment(v: &str) -> &str {
+    let bytes = v.as_bytes();
+    for i in 1..bytes.len() {
+        if bytes[i] == b'#' && (bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') {
+            return v[..i].trim_end();
+        }
+    }
+    v
+}
+
+/// A key line: `key: value` at column 0.
+fn split_key(line: &str) -> Option<(String, String)> {
+    if line.starts_with(char::is_whitespace) || line.starts_with('-') {
+        return None;
+    }
+    let (k, v) = line.split_once(':')?;
+    if !is_key(k) {
+        return None;
+    }
+    // "https://..." is not a key line
+    if v.starts_with("//") {
+        return None;
+    }
+    Some((canonical(k), strip_comment(v.trim()).to_string()))
+}
+
+fn list_item(line: &str) -> Option<String> {
+    let t = line.trim_start();
+    for bullet in ["- ", "* ", "• "] {
+        if let Some(rest) = t.strip_prefix(bullet) {
+            return Some(rest.trim().to_string());
+        }
+    }
+    if t == "-" {
+        return Some(String::new());
+    }
+    None
+}
+
+fn put(patch: &mut Patch, key: String, value: Field) {
+    match key.as_str() {
+        "note" => patch.note = value.text().map(str::to_string).or_else(|| Some(value.list().join("; "))),
+        "done" => patch.done.push(value.text().unwrap_or_default().to_string()),
+        "start" => patch.start.push(value.text().unwrap_or_default().to_string()),
+        "eta" => {
+            // `eta: 3m` on its own line joins the progress field's options.
+            if let Some(t) = value.text() {
+                let progress = match patch.set.remove("progress") {
+                    Some(Field::Text(p)) => format!("{p} | eta: {t}"),
+                    _ => format!("| eta: {t}"),
+                };
+                patch.set.insert("progress".into(), Field::Text(progress));
+            }
+        }
+        k if TEXT_KEYS.contains(&k) || LIST_KEYS.contains(&k) => {
+            let value = match (LIST_KEYS.contains(&k), value) {
+                (true, Field::Text(t)) => Field::List(vec![t]),
+                (false, Field::List(items)) => Field::Text(items.join("; ")),
+                (_, v) => v,
+            };
+            patch.set.insert(key, value);
+        }
+        // Anything else is kept as a fact, so nothing the agent wrote is lost.
+        other => {
+            let text = match value {
+                Field::Text(t) => t,
+                Field::List(items) => items.join("; "),
+            };
+            let entry = format!("{other}: {text}");
+            match patch.set.get_mut("facts") {
+                Some(Field::List(items)) => items.push(entry),
+                _ => {
+                    patch.set.insert("facts".into(), Field::List(vec![entry]));
+                }
+            }
+        }
+    }
+}
+
+fn parse_json(obj: &Map<String, Value>) -> Patch {
+    let mut patch = Patch::default();
+    for (k, v) in obj {
+        let key = canonical(k);
+        match v {
+            Value::Null => patch.clear.push(key),
+            Value::String(s) if s == "-" => patch.clear.push(key),
+            Value::String(s) => put(&mut patch, key, Field::Text(s.clone())),
+            Value::Array(items) => {
+                let list = items
+                    .iter()
+                    .map(|i| match i {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect();
+                put(&mut patch, key, Field::List(list));
+            }
+            other => put(&mut patch, key, Field::Text(other.to_string())),
+        }
+    }
+    patch
+}
+
+/// Read a post. Never fails: what can't be read becomes a warning.
+pub fn parse(input: &str) -> Patch {
+    let trimmed = input.trim();
+    if trimmed.starts_with('{') {
+        return match serde_json::from_str::<Value>(trimmed) {
+            Ok(Value::Object(obj)) => parse_json(&obj),
+            Ok(_) | Err(_) => Patch { warnings: vec!["input looks like JSON but isn't a JSON object".into()], ..Default::default() },
+        };
+    }
+    let mut patch = Patch::default();
+    // The key being filled: (key, text so far, list so far)
+    let mut current: Option<(String, Option<String>, Vec<String>)> = None;
+    let flush = |patch: &mut Patch, cur: Option<(String, Option<String>, Vec<String>)>| {
+        if let Some((key, text, items)) = cur {
+            match (text, items.is_empty()) {
+                (Some(t), _) if t == "-" => patch.clear.push(key),
+                (Some(t), true) if !t.is_empty() => put(patch, key, Field::Text(t)),
+                (Some(t), false) if !t.is_empty() => {
+                    let mut all = vec![t];
+                    all.extend(items);
+                    put(patch, key, Field::List(all))
+                }
+                (_, false) => put(patch, key, Field::List(items)),
+                _ => patch.clear.push(key), // `key:` with nothing after it clears it
+            }
+        }
+    };
+    for raw in input.lines() {
+        let line = raw.trim_end();
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = split_key(line) {
+            flush(&mut patch, current.take());
+            current = Some((key, if value.is_empty() { None } else { Some(value) }, Vec::new()));
+            continue;
+        }
+        if let Some(item) = list_item(line) {
+            match current.as_mut() {
+                Some((_, _, items)) => items.push(strip_comment(&item).to_string()),
+                None => patch.warnings.push(format!("list item outside a key: {line}")),
+            }
+            continue;
+        }
+        // An indented line continues the current value; anything else is unreadable.
+        if !line.starts_with(char::is_whitespace) {
+            patch.warnings.push(format!("not a `key: value` line: {line}"));
+            continue;
+        }
+        match current.as_mut() {
+            Some((_, Some(text), items)) if items.is_empty() => {
+                text.push(' ');
+                text.push_str(line.trim());
+            }
+            Some((_, _, items)) if !items.is_empty() => {
+                let last = items.last_mut().unwrap();
+                last.push(' ');
+                last.push_str(line.trim());
+            }
+            _ => patch.warnings.push(format!("not a `key: value` line: {line}")),
+        }
+    }
+    flush(&mut patch, current.take());
+    patch
+}
+
+/// A plan line, as `- [x] text`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanItem {
+    pub mark: Mark,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Done,
+    Doing,
+    Todo,
+    Blocked,
+    Waiting,
+    Failed,
+}
+
+impl Mark {
+    pub fn token(self) -> &'static str {
+        match self {
+            Mark::Done => "[x]",
+            Mark::Doing => "[>]",
+            Mark::Todo => "[ ]",
+            Mark::Blocked => "[!]",
+            Mark::Waiting => "[?]",
+            Mark::Failed => "[-]",
+        }
+    }
+}
+
+pub fn plan_item(line: &str) -> PlanItem {
+    let t = line.trim();
+    let marks: &[(&str, Mark)] = &[
+        ("[x]", Mark::Done),
+        ("[X]", Mark::Done),
+        ("[✓]", Mark::Done),
+        ("[>]", Mark::Doing),
+        ("[~]", Mark::Doing),
+        ("[ ]", Mark::Todo),
+        ("[]", Mark::Todo),
+        ("[!]", Mark::Blocked),
+        ("[?]", Mark::Waiting),
+        ("[-]", Mark::Failed),
+    ];
+    for (tok, mark) in marks {
+        if let Some(rest) = t.strip_prefix(tok) {
+            return PlanItem { mark: *mark, text: rest.trim().to_string() };
+        }
+    }
+    PlanItem { mark: Mark::Todo, text: t.to_string() }
+}
+
+pub fn plan_line(item: &PlanItem) -> String {
+    format!("{} {}", item.mark.token(), item.text)
+}
+
+/// `n/m unit | eta: 3m | rate: 4 MB/s`
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Progress {
+    pub done: Option<f64>,
+    pub total: Option<f64>,
+    pub unit: String,
+    pub eta: Option<String>,
+    pub rate: Option<String>,
+}
+
+pub fn progress(text: &str) -> Progress {
+    let mut p = Progress::default();
+    let mut parts = text.split('|');
+    let head = parts.next().unwrap_or("").trim();
+    for opt in parts {
+        if let Some((k, v)) = opt.split_once(':') {
+            match k.trim().to_ascii_lowercase().as_str() {
+                "eta" => p.eta = Some(v.trim().to_string()),
+                "rate" | "speed" => p.rate = Some(v.trim().to_string()),
+                _ => {}
+            }
+        }
+    }
+    // "12/29 videos", "12 of 29 videos", "40%", "312 videos"
+    let mut words = head.split_whitespace();
+    if let Some(first) = words.next() {
+        let rest: Vec<&str> = words.collect();
+        let num = |s: &str| s.trim_end_matches('%').replace(',', "").parse::<f64>().ok().filter(|x| x.is_finite());
+        if let Some((a, b)) = first.split_once('/') {
+            p.done = num(a);
+            p.total = num(b);
+            p.unit = rest.join(" ");
+        } else if first.ends_with('%') {
+            p.done = num(first);
+            p.total = Some(100.0);
+            p.unit = "%".into();
+        } else if rest.first() == Some(&"of") && rest.len() >= 2 {
+            p.done = num(first);
+            p.total = num(rest[1]);
+            p.unit = rest[2..].join(" ");
+        } else {
+            p.done = num(first);
+            p.unit = rest.join(" ");
+        }
+    }
+    p
+}
+
+/// `a > [b] > c` → (steps, index of the current one)
+pub fn phase(text: &str) -> (Vec<String>, Option<usize>) {
+    let mut steps = Vec::new();
+    let mut current = None;
+    for (i, raw) in text.split(['>', '→', '›']).enumerate() {
+        let s = raw.trim();
+        if let Some(inner) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+            current = Some(i);
+            steps.push(inner.trim().to_string());
+        } else if !s.is_empty() {
+            steps.push(s.to_string());
+        }
+    }
+    if steps.len() == 1 && current.is_none() {
+        current = Some(0);
+    }
+    (steps, current)
+}
+
+/// `question | guess: … | default: …`
+pub fn ask(text: &str) -> (String, Option<String>, Option<String>) {
+    let mut parts = text.split('|');
+    let q = parts.next().unwrap_or("").trim().to_string();
+    let (mut guess, mut default) = (None, None);
+    for opt in parts {
+        if let Some((k, v)) = opt.split_once(':') {
+            match k.trim().to_ascii_lowercase().as_str() {
+                "guess" | "i'd say" | "suggest" => guess = Some(v.trim().to_string()),
+                "default" | "default-in" | "else" => default = Some(v.trim().to_string()),
+                _ => {}
+            }
+        }
+    }
+    (q, guess, default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_values_and_lists() {
+        let p = parse(
+            "goal: Download the videos\ndoing: Downloading 4 at a time   # comment\nplan:\n- [x] Map the site\n- [>] Download\n- [ ] Verify\nnote: mapped 5 courses\n",
+        );
+        assert_eq!(p.set["goal"], Field::Text("Download the videos".into()));
+        assert_eq!(p.set["doing"], Field::Text("Downloading 4 at a time".into()));
+        assert_eq!(p.set["plan"].list().len(), 3);
+        assert_eq!(p.note.as_deref(), Some("mapped 5 courses"));
+        assert!(p.warnings.is_empty());
+    }
+
+    #[test]
+    fn clear_and_aliases_and_unknown_keys() {
+        let p = parse("ask: -\nheadline: Testing\nbranch: fix/x\nurl: https://a.b/c#d\n");
+        assert_eq!(p.clear, vec!["ask"]);
+        assert_eq!(p.set["doing"], Field::Text("Testing".into()));
+        assert_eq!(p.set["facts"].list(), &["branch: fix/x".to_string(), "url: https://a.b/c#d".to_string()]);
+    }
+
+    #[test]
+    fn hash_without_space_is_not_a_comment() {
+        let p = parse("doing: Fixing issue#42 now\n");
+        assert_eq!(p.set["doing"], Field::Text("Fixing issue#42 now".into()));
+    }
+
+    #[test]
+    fn continuation_lines_join() {
+        let p = parse("why: the site throttles\n  each connection\nplan:\n- one\n  more words\n");
+        assert_eq!(p.set["why"], Field::Text("the site throttles each connection".into()));
+        assert_eq!(p.set["plan"].list(), &["one more words".to_string()]);
+    }
+
+    #[test]
+    fn done_start_and_eta() {
+        let p = parse("done: Map\nstart: Down\nprogress: 3/29 videos\neta: 4m\n");
+        assert_eq!(p.done, vec!["Map"]);
+        assert_eq!(p.start, vec!["Down"]);
+        assert_eq!(p.set["progress"], Field::Text("3/29 videos | eta: 4m".into()));
+    }
+
+    #[test]
+    fn garbage_is_a_warning_not_a_failure() {
+        let p = parse("hello there\n- stray\n");
+        assert_eq!(p.warnings.len(), 2);
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn json_object() {
+        let p = parse(r#"{"doing": "Testing", "plan": ["[x] a", "[ ] b"], "ask": null}"#);
+        assert_eq!(p.set["doing"], Field::Text("Testing".into()));
+        assert_eq!(p.set["plan"].list().len(), 2);
+        assert_eq!(p.clear, vec!["ask"]);
+        assert!(!parse("[1,2]").warnings.is_empty());
+    }
+
+    #[test]
+    fn empty_key_clears() {
+        assert_eq!(parse("ask:\n").clear, vec!["ask"]);
+    }
+
+    #[test]
+    fn progress_forms() {
+        let p = progress("12/29 videos | eta: 3m | rate: 4.1 MB/s");
+        assert_eq!((p.done, p.total, p.unit.as_str()), (Some(12.0), Some(29.0), "videos"));
+        assert_eq!(p.eta.as_deref(), Some("3m"));
+        assert_eq!(p.rate.as_deref(), Some("4.1 MB/s"));
+        assert_eq!(progress("40%").total, Some(100.0));
+        assert_eq!(progress("12 of 30 files").total, Some(30.0));
+        assert_eq!(progress("312 videos").total, None);
+        assert_eq!(progress("NaN/inf x").done, None);
+    }
+
+    #[test]
+    fn phase_and_ask_and_plan_items() {
+        assert_eq!(phase("plan > [build] > review"), (vec!["plan".into(), "build".into(), "review".into()], Some(1)));
+        assert_eq!(phase("fixing").1, Some(0));
+        let (q, g, d) = ask("Drop old cookies? | guess: yes | default: yes in 2m");
+        assert_eq!((q.as_str(), g.as_deref(), d.as_deref()), ("Drop old cookies?", Some("yes"), Some("yes in 2m")));
+        assert_eq!(plan_item("[>] Download").mark, Mark::Doing);
+        assert_eq!(plan_item("plain").mark, Mark::Todo);
+    }
+}

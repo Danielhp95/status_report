@@ -1,0 +1,13 @@
+//! agent-status: a live status pane for Claude Code sessions.
+//!
+//! The files under the state directory are the API (see `store`); agents post
+//! `key: value` patches (`format`); `model` folds events into what the pane shows;
+//! `render` draws it.
+
+pub mod cli;
+pub mod format;
+pub mod hooks;
+pub mod model;
+pub mod render;
+pub mod show;
+pub mod store;

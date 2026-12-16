@@ -1,47 +1,34 @@
-# agent-status for the Python package set it is called from. The check phase
-# runs the tests and flake8; tmux is what `agent-status open` splits.
+# agent-status: the hook/put CLI and the live view. Building runs the tests.
 {
   lib,
-  buildPythonApplication,
-  setuptools,
-  flake8,
+  rustPlatform,
   tmux,
+  makeWrapper,
 }:
-buildPythonApplication {
-  pname = "agent-status";
-  version = builtins.head (
-    builtins.match ''.*__version__ = "([^"]+)".*'' (builtins.readFile ../status_report/__init__.py)
-  );
-  pyproject = true;
+let
+  manifest = (lib.importTOML ../Cargo.toml).package;
+in
+rustPlatform.buildRustPackage {
+  pname = manifest.name;
+  inherit (manifest) version;
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
-      ../pyproject.toml
-      ../status_report
-      ../tests
+      ../Cargo.toml
+      ../Cargo.lock
+      ../src
       ../nix/hooks.json
     ];
   };
-  build-system = [ setuptools ];
-  nativeCheckInputs = [
-    flake8
-    tmux
-  ];
-  checkPhase = ''
-    runHook preCheck
-    python -m unittest discover -s tests -t . -v
-    flake8 --ignore E501,W503 status_report tests
-    runHook postCheck
+  cargoLock.lockFile = ../Cargo.lock;
+  nativeBuildInputs = [ makeWrapper ];
+  nativeCheckInputs = [ tmux ];
+  # `open` splits the session's tmux pane.
+  postInstall = ''
+    wrapProgram $out/bin/agent-status --suffix PATH : ${lib.makeBinPath [ tmux ]}
   '';
-  pythonImportsCheck = [ "status_report" ];
-  makeWrapperArgs = [
-    "--suffix"
-    "PATH"
-    ":"
-    (lib.makeBinPath [ tmux ])
-  ];
   meta = {
-    description = "A live status pane for Claude Code sessions";
+    description = manifest.description;
     mainProgram = "agent-status";
   };
 }

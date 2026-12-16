@@ -1,0 +1,459 @@
+//! A session's status, folded from its events. `apply` is incremental, so the view
+//! only folds what was appended.
+
+use crate::format::{self, Field, Mark, Patch, PlanItem};
+use crate::store::Event;
+use serde_json::Value;
+use std::collections::{BTreeMap, VecDeque};
+
+pub const MAIN: &str = "main";
+const KEEP_COMMANDS: usize = 40;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Command {
+    pub ts: f64,
+    pub summary: String,
+    pub ok: bool,
+    pub tool: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Todo {
+    pub content: String,
+    pub active: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Agent {
+    pub id: String,
+    pub agent_type: Option<String>,
+    pub label: Option<String>,
+    pub fields: BTreeMap<String, Field>,
+    pub first_ts: Option<f64>,
+    pub last_post: Option<f64>,
+    pub last_activity: Option<f64>,
+    pub started: Option<f64>,
+    pub stopped: Option<f64>,
+    pub commands: VecDeque<Command>,
+    pub tool_count: u64,
+    pub failures: u64,
+    /// Tool calls per minute (minute index since the epoch).
+    pub per_minute: BTreeMap<i64, u32>,
+    pub todos: Vec<Todo>,
+    /// (ts, done) samples of the progress field, for the rate sparkline.
+    pub progress_samples: Vec<(f64, f64)>,
+}
+
+impl Agent {
+    pub fn text(&self, key: &str) -> Option<&str> {
+        self.fields.get(key).and_then(Field::text).filter(|s| !s.is_empty())
+    }
+    pub fn list(&self, key: &str) -> &[String] {
+        self.fields.get(key).map(Field::list).unwrap_or(&[])
+    }
+    /// The plan the agent posted, else the one it keeps with Claude Code's todo tool.
+    pub fn plan(&self) -> (Vec<PlanItem>, bool) {
+        let posted: Vec<PlanItem> = self.list("plan").iter().map(|l| format::plan_item(l)).collect();
+        if !posted.is_empty() || self.todos.is_empty() {
+            return (posted, false);
+        }
+        let items = self
+            .todos
+            .iter()
+            .map(|t| match t.status.as_str() {
+                "completed" => PlanItem { mark: Mark::Done, text: t.content.clone() },
+                "in_progress" => PlanItem { mark: Mark::Doing, text: if t.active.is_empty() { t.content.clone() } else { t.active.clone() } },
+                _ => PlanItem { mark: Mark::Todo, text: t.content.clone() },
+            })
+            .collect();
+        (items, true)
+    }
+    pub fn state(&self) -> State {
+        if self.text("ask").is_some() {
+            return State::Waiting;
+        }
+        match self.text("state").map(|s| s.to_ascii_lowercase()) {
+            Some(s) if s.starts_with("wait") => State::Waiting,
+            Some(s) if s.starts_with("block") => State::Blocked,
+            Some(s) if s.starts_with("done") || s.starts_with("finish") || s.starts_with("complete") => State::Done,
+            Some(s) if s.starts_with("fail") || s.starts_with("error") => State::Failed,
+            _ if self.stopped.is_some() => State::Done,
+            _ => State::Working,
+        }
+    }
+    pub fn running(&self) -> bool {
+        self.stopped.is_none() && (self.started.is_some() || self.last_post.is_some())
+    }
+    pub fn display_name(&self) -> String {
+        self.label.clone().or_else(|| self.agent_type.clone()).unwrap_or_else(|| self.id.clone())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Working,
+    Waiting,
+    Blocked,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum HistKind {
+    Note,
+    State,
+    Ask,
+    PlanDone,
+    Phase,
+    Agent,
+    Failure,
+    Divider,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistItem {
+    pub ts: f64,
+    pub agent: String,
+    pub kind: HistKind,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Session {
+    pub id: String,
+    pub agents: BTreeMap<String, Agent>,
+    /// Helper ids in the order they first appeared.
+    pub order: Vec<String>,
+    pub history: Vec<HistItem>,
+    pub last_prompt: Option<f64>,
+    pub first_ts: Option<f64>,
+    pub last_ts: Option<f64>,
+}
+
+fn text_of(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+impl Session {
+    pub fn new(id: &str) -> Self {
+        let mut s = Session { id: id.to_string(), ..Default::default() };
+        s.agents.insert(MAIN.into(), Agent { id: MAIN.into(), ..Default::default() });
+        s
+    }
+
+    pub fn main(&self) -> &Agent {
+        &self.agents[MAIN]
+    }
+
+    pub fn helpers(&self) -> impl Iterator<Item = &Agent> {
+        self.order.iter().filter_map(|id| self.agents.get(id))
+    }
+
+    fn agent_mut(&mut self, id: &str) -> &mut Agent {
+        if !self.agents.contains_key(id) {
+            self.order.push(id.to_string());
+            self.agents.insert(id.to_string(), Agent { id: id.to_string(), ..Default::default() });
+        }
+        self.agents.get_mut(id).unwrap()
+    }
+
+    fn hist(&mut self, ts: f64, agent: &str, kind: HistKind, text: String) {
+        if !text.trim().is_empty() {
+            self.history.push(HistItem { ts, agent: agent.to_string(), kind, text });
+        }
+    }
+
+    pub fn apply(&mut self, e: &Event) {
+        self.first_ts = Some(self.first_ts.map_or(e.ts, |t| t.min(e.ts)));
+        self.last_ts = Some(self.last_ts.map_or(e.ts, |t| t.max(e.ts)));
+        let ts = e.ts;
+        let agent_id = e.agent.clone();
+        match e.kind.as_str() {
+            "prompt" => self.last_prompt = Some(ts),
+            "status" => {
+                let patch: Patch = serde_json::from_value(e.data.clone()).unwrap_or_default();
+                self.apply_patch(&agent_id, ts, patch);
+            }
+            "command" => {
+                let d = &e.data;
+                let ok = d.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                let summary = text_of(d.get("summary").unwrap_or(&Value::Null));
+                let tool = text_of(d.get("tool").unwrap_or(&Value::Null));
+                let a = self.agent_mut(&agent_id);
+                a.first_ts.get_or_insert(ts);
+                a.last_activity = Some(ts);
+                a.tool_count += 1;
+                *a.per_minute.entry((ts / 60.0).floor() as i64).or_default() += 1;
+                if !ok {
+                    a.failures += 1;
+                }
+                a.commands.push_back(Command { ts, summary: summary.clone(), ok, tool });
+                while a.commands.len() > KEEP_COMMANDS {
+                    a.commands.pop_front();
+                }
+                if !ok {
+                    let err = d.get("error").map(text_of).unwrap_or_default();
+                    let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+                    let text = if first.is_empty() { format!("failed: {summary}") } else { format!("failed: {summary} ({first})") };
+                    self.hist(ts, &agent_id, HistKind::Failure, text);
+                }
+            }
+            "todo" => {
+                let todos: Vec<Todo> = e
+                    .data
+                    .get("todos")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|t| Todo {
+                                content: text_of(t.get("content").unwrap_or(&Value::Null)),
+                                active: text_of(t.get("activeForm").unwrap_or(&Value::Null)),
+                                status: text_of(t.get("status").unwrap_or(&Value::Null)),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let a = self.agent_mut(&agent_id);
+                let before: Vec<String> = a.todos.iter().filter(|t| t.status == "completed").map(|t| t.content.clone()).collect();
+                a.todos = todos;
+                a.last_activity = Some(ts);
+                let newly: Vec<String> =
+                    a.todos.iter().filter(|t| t.status == "completed" && !before.contains(&t.content)).map(|t| t.content.clone()).collect();
+                for t in newly {
+                    self.hist(ts, &agent_id, HistKind::PlanDone, format!("✓ {t}"));
+                }
+            }
+            "agent_start" => {
+                let typ = e.data.get("agent_type").map(text_of).filter(|s| !s.is_empty());
+                let label = e.data.get("label").map(text_of).filter(|s| !s.is_empty());
+                let a = self.agent_mut(&agent_id);
+                a.started = Some(ts);
+                a.stopped = None;
+                a.agent_type = typ.or(a.agent_type.take());
+                if label.is_some() {
+                    a.label = label;
+                }
+                a.first_ts.get_or_insert(ts);
+                let name = a.display_name();
+                self.hist(ts, &agent_id, HistKind::Agent, format!("{name} started"));
+            }
+            "agent_stop" => {
+                let label = e.data.get("label").map(text_of).filter(|s| !s.is_empty());
+                let a = self.agent_mut(&agent_id);
+                a.stopped = Some(ts);
+                if label.is_some() {
+                    a.label = label;
+                }
+                let name = a.display_name();
+                self.hist(ts, &agent_id, HistKind::Agent, format!("{name} finished"));
+            }
+            "agent_label" => {
+                if let Some(l) = e.data.get("label").map(text_of).filter(|s| !s.is_empty()) {
+                    self.agent_mut(&agent_id).label = Some(l);
+                }
+            }
+            "turn_end" => {}
+            _ => {}
+        }
+    }
+
+    fn apply_patch(&mut self, agent_id: &str, ts: f64, patch: Patch) {
+        let a = self.agent_mut(agent_id);
+        let old_state = a.state();
+        let old_phase = a.text("phase").map(format::phase).and_then(|(s, i)| i.and_then(|i| s.get(i).cloned()));
+        let old_ask = a.text("ask").map(str::to_string);
+        let old_done: Vec<String> = a.plan().0.into_iter().filter(|i| i.mark == Mark::Done).map(|i| i.text).collect();
+        a.first_ts.get_or_insert(ts);
+        a.last_post = Some(ts);
+        a.last_activity = Some(ts);
+        for k in &patch.clear {
+            a.fields.remove(k);
+        }
+        for (k, v) in patch.set {
+            a.fields.insert(k, v);
+        }
+        // done:/start: tick plan items by prefix (case-insensitive)
+        if !patch.done.is_empty() || !patch.start.is_empty() {
+            let mut items: Vec<PlanItem> = a.list("plan").iter().map(|l| format::plan_item(l)).collect();
+            for (prefixes, mark) in [(&patch.start, Mark::Doing), (&patch.done, Mark::Done)] {
+                for p in prefixes {
+                    let p = p.trim().to_lowercase();
+                    if p.is_empty() {
+                        continue;
+                    }
+                    if let Some(item) = items.iter_mut().find(|i| i.text.to_lowercase().starts_with(&p) && i.mark != mark) {
+                        item.mark = mark;
+                    } else if let Some(item) = items.iter_mut().find(|i| i.text.to_lowercase().contains(&p) && i.mark != mark) {
+                        item.mark = mark;
+                    }
+                }
+            }
+            a.fields.insert("plan".into(), Field::List(items.iter().map(format::plan_line).collect()));
+        }
+        if let Some(p) = a.text("progress").map(format::progress)
+            && let Some(done) = p.done
+            && a.progress_samples.last().is_none_or(|(_, d)| *d != done)
+        {
+            a.progress_samples.push((ts, done));
+            if a.progress_samples.len() > 200 {
+                a.progress_samples.remove(0);
+            }
+        }
+        let new_state = a.state();
+        let new_phase = a.text("phase").map(format::phase).and_then(|(s, i)| i.and_then(|i| s.get(i).cloned()));
+        let new_ask = a.text("ask").map(str::to_string);
+        let new_done: Vec<String> =
+            a.plan().0.into_iter().filter(|i| i.mark == Mark::Done && !old_done.contains(&i.text)).map(|i| i.text).collect();
+
+        if let Some(n) = patch.note {
+            self.hist(ts, agent_id, HistKind::Note, n);
+        }
+        for d in new_done {
+            self.hist(ts, agent_id, HistKind::PlanDone, format!("✓ {d}"));
+        }
+        if new_phase != old_phase
+            && let Some(p) = new_phase
+        {
+            self.hist(ts, agent_id, HistKind::Phase, format!("phase → {p}"));
+        }
+        if new_ask != old_ask {
+            match new_ask {
+                Some(q) => self.hist(ts, agent_id, HistKind::Ask, format!("asked: {}", format::ask(&q).0)),
+                None => self.hist(ts, agent_id, HistKind::Ask, "question answered".into()),
+            }
+        }
+        if new_state != old_state && !matches!(new_state, State::Waiting) {
+            let word = match new_state {
+                State::Working => "working",
+                State::Blocked => "blocked",
+                State::Done => "done",
+                State::Failed => "failed",
+                State::Waiting => "waiting",
+            };
+            self.hist(ts, agent_id, HistKind::State, format!("now {word}"));
+        }
+    }
+
+    pub fn from_events(id: &str, events: &[Event]) -> Self {
+        let mut s = Session::new(id);
+        let mut sorted: Vec<&Event> = events.iter().collect();
+        sorted.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+        for e in sorted {
+            s.apply(e);
+        }
+        s
+    }
+
+    /// When the user last engaged: their last prompt, or the view gaining focus.
+    pub fn seen(&self, seen_at: Option<f64>) -> Option<f64> {
+        match (self.last_prompt, seen_at) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Tool calls per minute across all agents for the last `n` minutes ending at `now`.
+    pub fn activity(&self, now: f64, n: usize) -> Vec<u32> {
+        let end = (now / 60.0).floor() as i64;
+        let mut out = vec![0u32; n];
+        for a in self.agents.values() {
+            for (m, c) in a.per_minute.range(end - n as i64 + 1..=end) {
+                out[(m - (end - n as i64 + 1)) as usize] += c;
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ev(ts: f64, agent: &str, kind: &str, data: Value) -> Event {
+        Event { v: 2, ts, session: "s".into(), agent: agent.into(), kind: kind.into(), data }
+    }
+    fn status(ts: f64, agent: &str, text: &str) -> Event {
+        ev(ts, agent, "status", serde_json::to_value(format::parse(text)).unwrap())
+    }
+
+    #[test]
+    fn patches_merge_and_clear() {
+        let s = Session::from_events(
+            "s",
+            &[status(1.0, MAIN, "goal: G\ndoing: A\nask: ok? | guess: yes"), status(2.0, MAIN, "doing: B\nask: -")],
+        );
+        let m = s.main();
+        assert_eq!(m.text("goal"), Some("G"));
+        assert_eq!(m.text("doing"), Some("B"));
+        assert_eq!(m.text("ask"), None);
+        assert_eq!(m.state(), State::Working);
+        assert!(s.history.iter().any(|h| h.kind == HistKind::Ask && h.text == "question answered"));
+    }
+
+    #[test]
+    fn done_and_start_tick_plan_items() {
+        let s = Session::from_events(
+            "s",
+            &[status(1.0, MAIN, "plan:\n- [>] Map the site\n- [ ] Download lessons\n- [ ] Verify"), status(2.0, MAIN, "done: map\nstart: download")],
+        );
+        let (plan, from_todos) = s.main().plan();
+        assert!(!from_todos);
+        assert_eq!(plan.iter().map(|i| i.mark).collect::<Vec<_>>(), [Mark::Done, Mark::Doing, Mark::Todo]);
+        assert!(s.history.iter().any(|h| h.text == "✓ Map the site"));
+    }
+
+    #[test]
+    fn todos_fill_the_plan_until_one_is_posted() {
+        let todos = json!({"todos": [
+            {"content": "Write parser", "activeForm": "Writing parser", "status": "in_progress"},
+            {"content": "Test", "activeForm": "Testing", "status": "pending"}]});
+        let mut s = Session::from_events("s", &[ev(1.0, MAIN, "todo", todos)]);
+        let (plan, from_todos) = s.main().plan();
+        assert!(from_todos);
+        assert_eq!(plan[0].text, "Writing parser");
+        s.apply(&status(2.0, MAIN, "plan:\n- [ ] Mine"));
+        assert!(!s.main().plan().1);
+    }
+
+    #[test]
+    fn helpers_and_failures_and_activity() {
+        let s = Session::from_events(
+            "s",
+            &[
+                ev(60.0, "a1", "agent_start", json!({"agent_type": "general-purpose"})),
+                ev(61.0, "a1", "command", json!({"tool": "Bash", "summary": "pytest", "ok": false, "error": "Exit code 1\nboom"})),
+                ev(62.0, MAIN, "command", json!({"tool": "Read", "summary": "Read x", "ok": true})),
+                ev(130.0, "a1", "agent_stop", json!({"label": "search lane"})),
+            ],
+        );
+        let a1 = &s.agents["a1"];
+        assert_eq!(a1.failures, 1);
+        assert!(!a1.running());
+        assert_eq!(a1.display_name(), "search lane");
+        assert!(s.history.iter().any(|h| h.kind == HistKind::Failure && h.text.contains("Exit code 1")));
+        assert_eq!(s.activity(130.0, 3), vec![0, 2, 0]);
+    }
+
+    #[test]
+    fn progress_samples_and_state_change_history() {
+        let s = Session::from_events(
+            "s",
+            &[status(1.0, MAIN, "progress: 1/10 files"), status(2.0, MAIN, "progress: 4/10 files"), status(3.0, MAIN, "state: done")],
+        );
+        assert_eq!(s.main().progress_samples, vec![(1.0, 1.0), (2.0, 4.0)]);
+        assert!(s.history.iter().any(|h| h.text == "now done"));
+    }
+
+    #[test]
+    fn events_sorted_by_time() {
+        let s = Session::from_events("s", &[status(5.0, MAIN, "note: late"), status(1.0, MAIN, "note: early")]);
+        assert_eq!(s.history[0].text, "early");
+    }
+}

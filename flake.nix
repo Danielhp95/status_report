@@ -14,22 +14,23 @@
     in
     {
       packages = forAll (pkgs: {
-        default = pkgs.python3Packages.callPackage ./nix/package.nix { };
+        default = pkgs.callPackage ./nix/package.nix { };
       });
 
-      # Building it runs the tests and flake8.
+      # Building it runs the tests.
       checks = forAll (pkgs: {
         default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
       });
 
       # The `hooks` object for Claude Code's settings, pointing at a given
-      # agent-status package; and the lines for CLAUDE.md.
-      # (fromJSON refuses a string that names a store path, so the path goes
-      # into each command after parsing.)
+      # agent-status package; and the lines for CLAUDE.md. (fromJSON refuses a
+      # string that names a store path, so the path goes into each command
+      # after parsing.)
       lib.hooksWith =
         package:
         builtins.mapAttrs (
-          _: map (
+          _:
+          map (
             entry:
             entry
             // {
@@ -53,8 +54,13 @@
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
           packages = [
-            (pkgs.python3.withPackages (ps: [ ps.flake8 ]))
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.clippy
+            pkgs.rustfmt
+            pkgs.gcc
             pkgs.tmux
+            pkgs.hyperfine
           ];
         };
       });
