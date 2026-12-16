@@ -5,7 +5,7 @@
 # the status pane every 5 s (plain and ANSI) until the session ends.
 set -euo pipefail
 scenario=$1; model=${2:-sonnet}
-repo=$(cd "$(dirname "$0")/.." && pwd)
+repo=${DOGFOOD_REPO:-$(cd "$(dirname "$0")/.." && pwd)}
 bin=${3:-$repo/target/release}
 stamp=$(date +%Y%m%d-%H%M%S)
 out=${DOGFOOD_OUT:-/tmp/claude-1000/s/576744849835/scratchpad/dogfood}/$scenario-$stamp
