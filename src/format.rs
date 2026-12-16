@@ -103,17 +103,6 @@ fn is_key(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ' ')
 }
 
-/// `value # comment` → `value`; a `#` only starts a comment after whitespace.
-fn strip_comment(v: &str) -> &str {
-    let bytes = v.as_bytes();
-    for i in 1..bytes.len() {
-        if bytes[i] == b'#' && (bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') {
-            return v[..i].trim_end();
-        }
-    }
-    v
-}
-
 /// A key line: `key: value` at column 0.
 fn split_key(line: &str) -> Option<(String, String)> {
     if line.starts_with(char::is_whitespace) || line.starts_with('-') {
@@ -127,7 +116,7 @@ fn split_key(line: &str) -> Option<(String, String)> {
     if v.starts_with("//") {
         return None;
     }
-    Some((canonical(k), strip_comment(v.trim()).to_string()))
+    Some((canonical(k), v.trim().to_string()))
 }
 
 fn list_item(line: &str) -> Option<String> {
@@ -202,8 +191,7 @@ fn split_inline(text: &str) -> Vec<String> {
         let chars: Vec<char> = part.chars().collect();
         let mut i = 0;
         while i < chars.len() {
-            let rest: String = chars[i..chars.len().min(i + 3)].iter().collect();
-            let is_mark = chars[i] == '[' && rest.len() == 3 && rest.ends_with(']') && i > 0 && chars[i - 1] == ' ';
+            let is_mark = chars[i] == '[' && chars.get(i + 2) == Some(&']') && i > 0 && chars[i - 1] == ' ';
             if is_mark && !cur.trim().is_empty() {
                 items.push(cur.trim().to_string());
                 cur.clear();
@@ -281,7 +269,7 @@ pub fn parse(input: &str) -> Patch {
         }
         if let Some(item) = list_item(line) {
             match current.as_mut() {
-                Some((_, _, items)) => items.push(strip_comment(&item).to_string()),
+                Some((_, _, items)) => items.push(item),
                 None => patch.warnings.push(format!("list item outside a key: {line}")),
             }
             continue;
@@ -385,7 +373,9 @@ pub struct Progress {
 
 pub fn progress(text: &str) -> Progress {
     let mut p = Progress::default();
-    let mut parts = text.split(['|', ',', ';', '·']);
+    // ", " separates options; a bare comma is a thousands separator
+    let text = text.replace(", ", "|");
+    let mut parts = text.split(['|', ';', '·']);
     let head = parts.next().unwrap_or("").trim();
     for opt in parts {
         let opt = opt.trim();
@@ -432,10 +422,11 @@ pub fn progress(text: &str) -> Progress {
 pub fn phase(text: &str) -> (Vec<String>, Option<usize>) {
     let mut steps = Vec::new();
     let mut current = None;
-    for (i, raw) in text.split(['>', '→', '›']).enumerate() {
-        let s = raw.trim();
+    let text = text.replace("-->", ">").replace("->", ">").replace("=>", ">");
+    for raw in text.split(['>', '→', '›']) {
+        let s = raw.trim().trim_matches(['-', '=']).trim();
         if let Some(inner) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
-            current = Some(i);
+            current = Some(steps.len());
             steps.push(inner.trim().to_string());
         } else if !s.is_empty() {
             steps.push(s.to_string());
@@ -474,7 +465,7 @@ mod tests {
             "goal: Download the videos\ndoing: Downloading 4 at a time   # comment\nplan:\n- [x] Map the site\n- [>] Download\n- [ ] Verify\nnote: mapped 5 courses\n",
         );
         assert_eq!(p.set["goal"], Field::Text("Download the videos".into()));
-        assert_eq!(p.set["doing"], Field::Text("Downloading 4 at a time".into()));
+        assert_eq!(p.set["doing"], Field::Text("Downloading 4 at a time   # comment".into()));
         assert_eq!(p.set["plan"].list().len(), 3);
         assert_eq!(p.note.as_deref(), Some("mapped 5 courses"));
         assert!(p.warnings.is_empty());
@@ -492,6 +483,9 @@ mod tests {
     fn hash_without_space_is_not_a_comment() {
         let p = parse("doing: Fixing issue#42 now\n");
         assert_eq!(p.set["doing"], Field::Text("Fixing issue#42 now".into()));
+        let p = parse("doing: Reviewing PR #123 for the parser\nplan:\n- [>] Fix issue #42 then rebase\n# a comment line\n");
+        assert_eq!(p.set["doing"], Field::Text("Reviewing PR #123 for the parser".into()));
+        assert_eq!(p.set["plan"].list(), &["[>] Fix issue #42 then rebase".to_string()]);
     }
 
     #[test]
@@ -531,6 +525,8 @@ mod tests {
         assert_eq!(p.set["plan"].list(), &["[x] baseline", "[ ] CLI skeleton", "[>] search"]);
         let p = parse("plan: [x] one [ ] two\n");
         assert_eq!(p.set["plan"].list().len(), 2);
+        let p = parse("plan: [✓] one; [ ] two [✓] three\n");
+        assert_eq!(p.set["plan"].list().len(), 3);
         let p = parse("calls: use [x] marks sparingly\n");
         assert_eq!(p.set["calls"].list().len(), 1);
     }
@@ -556,12 +552,17 @@ mod tests {
         assert_eq!((p.unit.as_str(), p.eta.as_deref()), ("MB", Some("~23:41:50")));
         assert_eq!(progress("400/400 MB, complete").unit, "MB");
         assert_eq!(progress("12/29 videos | count: videos/*/*.mp4").count.as_deref(), Some("videos/*/*.mp4"));
+        let p = progress("1,234/5,000 files, eta 3m");
+        assert_eq!((p.done, p.total, p.eta.as_deref()), (Some(1234.0), Some(5000.0), Some("3m")));
     }
 
     #[test]
     fn phase_and_ask_and_plan_items() {
         assert_eq!(phase("plan > [build] > review"), (vec!["plan".into(), "build".into(), "review".into()], Some(1)));
         assert_eq!(phase("fixing").1, Some(0));
+        assert_eq!(phase("plan -> [code] -> test"), (vec!["plan".into(), "code".into(), "test".into()], Some(1)));
+        assert_eq!(phase("a >> [b] > c").1, Some(1));
+        assert_eq!(phase("a => [b]").1, Some(1));
         let (q, g, d) = ask("Drop old cookies? | guess: yes | default: yes in 2m");
         assert_eq!((q.as_str(), g.as_deref(), d.as_deref()), ("Drop old cookies?", Some("yes"), Some("yes in 2m")));
         assert_eq!(plan_item("[>] Download").mark, Mark::Doing);

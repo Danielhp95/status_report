@@ -37,6 +37,10 @@ fn wild(pat: &str, name: &str) -> bool {
 pub fn count_glob(base: &std::path::Path, pattern: &str) -> usize {
     fn walk(dir: &std::path::Path, comps: &[&str], budget: &mut usize) -> usize {
         let Some((first, rest)) = comps.split_first() else { return 0 };
+        if *first == "**" && rest.is_empty() {
+            // `dir/**`: every file below
+            return walk(dir, &["**", "*"], budget);
+        }
         if *budget == 0 {
             return 0;
         }
@@ -47,7 +51,7 @@ pub fn count_glob(base: &std::path::Path, pattern: &str) -> usize {
         if *first == "**" {
             n += walk(dir, rest, budget);
             for e in &entries {
-                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                if e.file_type().is_ok_and(|t| t.is_dir()) && !e.file_name().to_string_lossy().starts_with('.') {
                     n += walk(&e.path(), comps, budget);
                 }
             }
@@ -89,7 +93,8 @@ pub fn progress_count(s: &Session, meta: &Map<String, Value>) -> Option<f64> {
         Some(rest) => format!("{}/{rest}", std::env::var("HOME").unwrap_or_default()),
         None => glob,
     };
-    Some(count_glob(&cwd, &glob) as f64)
+    // a glob that matches nothing (yet, or wrongly) shouldn't hide the posted number
+    Some(count_glob(&cwd, &glob) as f64).filter(|n| *n > 0.0)
 }
 
 /// The tail of the main agent's `watch:` file (relative paths are from the session's cwd).
@@ -202,5 +207,9 @@ mod tests {
         assert_eq!(count_glob(d.path(), "videos/**/*.mp4"), 3);
         assert_eq!(count_glob(d.path(), "./videos/*/*"), 3);
         assert_eq!(count_glob(d.path(), "nothing/*"), 0);
+        assert_eq!(count_glob(d.path(), "videos/**"), 4);
+        std::fs::create_dir_all(d.path().join("videos/.cache")).unwrap();
+        std::fs::write(d.path().join("videos/.cache/5.mp4"), "x").unwrap();
+        assert_eq!(count_glob(d.path(), "videos/**/*.mp4"), 3);
     }
 }

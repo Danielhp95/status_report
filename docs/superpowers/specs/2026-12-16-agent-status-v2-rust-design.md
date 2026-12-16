@@ -90,7 +90,7 @@ STATUS
 Other rules:
 - A list key replaces the whole list. Unknown keys go into `facts`, so
   nothing the agent writes is lost.
-- `#` starts a comment only after whitespace.
+- `#` starts a comment only at the start of a line (inline `#` is text: agents write "PR #123").
 - An empty post, or one the parser can't read, is logged as a note saying
   so. The command still exits 0.
 

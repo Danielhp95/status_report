@@ -185,7 +185,13 @@ impl Session {
         let ts = e.ts;
         let agent_id = e.agent.clone();
         match e.kind.as_str() {
-            "prompt" => self.last_prompt = Some(ts),
+            "prompt" => {
+                self.last_prompt = Some(ts);
+                // a command still "running" from the last turn was interrupted or denied
+                if let Some(m) = self.agents.get_mut(MAIN) {
+                    m.running_cmds.clear();
+                }
+            }
             "status" => {
                 let patch: Patch = serde_json::from_value(e.data.clone()).unwrap_or_default();
                 self.apply_patch(&agent_id, ts, patch);
@@ -496,6 +502,10 @@ mod tests {
         let mut s = Session::from_events("s", &[ev(1.0, MAIN, "command_start", json!({"id": "t1", "summary": "Download 17"}))]);
         assert_eq!(s.main().running_cmds.len(), 1);
         s.apply(&ev(9.0, MAIN, "command", json!({"id": "t1", "summary": "Download 17", "ok": true})));
+        assert!(s.main().running_cmds.is_empty());
+        // an interrupted command never finishes: the next prompt clears it
+        s.apply(&ev(9.5, MAIN, "command_start", json!({"id": "t2", "summary": "make deploy"})));
+        s.apply(&ev(9.8, MAIN, "prompt", json!({})));
         assert!(s.main().running_cmds.is_empty());
         s.apply(&ev(10.0, MAIN, "command_start", json!({"summary": "x"})));
         s.apply(&ev(11.0, MAIN, "command", json!({"summary": "x", "ok": true})));

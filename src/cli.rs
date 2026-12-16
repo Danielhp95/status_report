@@ -173,7 +173,7 @@ pub fn main_with(args: Vec<String>, env: Env, stdin: &mut dyn Read, stdout: &mut
         }
         Some("prune") => {
             let days = rest.iter().position(|a| a == "--days").and_then(|i| rest.get(i + 1)).and_then(|d| d.parse().ok()).unwrap_or(14.0);
-            for s in store.prune(days, now()) {
+            for s in store.prune(days, now(), None) {
                 let _ = writeln!(stdout, "removed {s}");
             }
             0

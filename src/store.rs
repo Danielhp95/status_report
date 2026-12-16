@@ -78,7 +78,7 @@ impl Store {
         if !safe_name(agent) {
             return Err(std::io::Error::other("bad agent name"));
         }
-        fs::create_dir_all(&dir)?;
+        mkdirs(&dir)?;
         let event = Event { v: VERSION, ts: ts.unwrap_or_else(now), session: session.into(), agent: agent.into(), kind: kind.into(), data };
         let mut line = serde_json::to_vec(&event).map_err(std::io::Error::other)?;
         line.push(b'\n');
@@ -109,7 +109,7 @@ impl Store {
     /// Merge fields into meta.json under an exclusive lock; a Null value removes its key.
     pub fn update_meta(&self, session: &str, fields: Map<String, Value>) -> std::io::Result<Map<String, Value>> {
         let dir = self.dir(session).ok_or_else(|| std::io::Error::other("bad session name"))?;
-        fs::create_dir_all(&dir)?;
+        mkdirs(&dir)?;
         let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).mode(0o600).open(dir.join(".meta.lock"))?;
         let fd = std::os::fd::AsRawFd::as_raw_fd(&lock);
         unsafe {
@@ -130,7 +130,7 @@ impl Store {
 
     pub fn touch_heartbeat(&self, session: &str) {
         if let Some(d) = self.dir(session) {
-            let _ = fs::create_dir_all(&d);
+            let _ = mkdirs(&d);
             let _ = File::create(d.join("view.alive"));
         }
     }
@@ -171,11 +171,11 @@ impl Store {
     }
 
     /// Remove sessions untouched for `days`; returns their ids.
-    pub fn prune(&self, days: f64, now: f64) -> Vec<String> {
+    pub fn prune(&self, days: f64, now: f64, keep: Option<&str>) -> Vec<String> {
         let cutoff = now - days * 86400.0;
         let mut gone = Vec::new();
         for s in self.sessions() {
-            if self.last_touched(&s) < cutoff
+            if Some(s.as_str()) != keep && self.last_touched(&s) < cutoff
                 && let Some(d) = self.dir(&s)
                 && fs::remove_dir_all(d).is_ok()
             {
@@ -193,6 +193,12 @@ fn mtime(p: &Path) -> f64 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// Directories private to the user, like the files in them.
+fn mkdirs(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -378,6 +384,6 @@ mod tests {
         s.touch_heartbeat("s1");
         assert!(s.view_alive("s1", 10.0));
         s.append("old", "main", "a", json!({}), None).unwrap();
-        assert_eq!(s.prune(14.0, now() + 15.0 * 86400.0).len(), 2);
+        assert_eq!(s.prune(14.0, now() + 15.0 * 86400.0, Some("old")), vec!["s1"]);
     }
 }

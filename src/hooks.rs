@@ -41,7 +41,7 @@ pub fn bash_summary(cmd: &str) -> String {
     {
         return format!("write {}", basename(file));
     }
-    if words.first() == Some(&"agent-status") {
+    if words.first().is_some_and(|w| *w == "agent-status" || w.ends_with("/agent-status")) && words.get(1).is_none_or(|w| w.starts_with("<<") || *w == "put") {
         return "post status".into();
     }
     line.to_string()
@@ -74,7 +74,7 @@ pub fn status_only(cmd: &str) -> bool {
     if !cmd.contains("agent-status") {
         return false;
     }
-    // drop heredoc bodies: from `<<'X'`/`<<X`/`<<"X"` up to the line `X`
+    // drop heredoc bodies (`<<'X'` … `X`), keeping what follows the delimiter on its line
     let mut rest = Vec::new();
     let mut delim: Option<String> = None;
     for line in cmd.lines() {
@@ -84,24 +84,32 @@ pub fn status_only(cmd: &str) -> bool {
             }
             continue;
         }
-        if let Some(i) = line.find("<<") {
-            let after = line[i + 2..].trim_start_matches('-').trim();
-            let word: String = after.chars().filter(|c| !matches!(c, '\'' | '"')).take_while(|c| !c.is_whitespace()).collect();
-            if !word.is_empty() {
-                delim = Some(word);
+        match line.find("<<").filter(|i| !line[i + 2..].starts_with('<')) {
+            Some(i) => {
+                let after = line[i + 2..].trim_start_matches('-').trim_start();
+                let word_len = after.find(char::is_whitespace).unwrap_or(after.len());
+                let word: String = after[..word_len].chars().filter(|c| !matches!(c, '\'' | '"')).collect();
+                if !word.is_empty() {
+                    delim = Some(word);
+                }
+                rest.push(format!("{} {}", &line[..i], &after[word_len..]));
             }
-            rest.push(line[..i].to_string());
-        } else {
-            rest.push(line.to_string());
+            None => rest.push(line.to_string()),
         }
     }
+    let program = |seg: &str| -> bool {
+        let first = seg.split_whitespace().next().unwrap_or("");
+        first == "agent-status" || first.ends_with("/agent-status")
+    };
     rest.join("\n")
+        .replace("2>&1", "")
+        .replace(">&2", "")
         .split(['\n', ';', '&', '|'])
         .map(str::trim)
         .filter(|seg| !seg.is_empty())
         .all(|seg| {
             let seg = seg.trim_start_matches("export ").trim();
-            seg.starts_with("agent-status") || seg.contains("/agent-status") || seg.starts_with("AGENT_STATUS_") || seg == "true" || seg.starts_with("echo ")
+            program(seg) || seg.starts_with("AGENT_STATUS_") || seg == "true"
         })
 }
 
@@ -187,7 +195,7 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
             if matches!(s(payload, "source"), Some("clear") | Some("resume")) {
                 link_previous(store, session, ctx);
             }
-            prune_daily(store, ctx.now);
+            prune_daily(store, ctx.now, session);
         }
         _ => {}
     }
@@ -296,7 +304,7 @@ fn link_previous(store: &Store, session: &str, ctx: &Ctx) {
     let _ = store.update_meta(&old, obj(&[("next", json!(session))]));
 }
 
-fn prune_daily(store: &Store, now: f64) {
+fn prune_daily(store: &Store, now: f64, keep: &str) {
     let stamp = store.root.join(".last-prune");
     let last = std::fs::read_to_string(&stamp).ok().and_then(|t| t.trim().parse::<f64>().ok()).unwrap_or(0.0);
     if now - last < PRUNE_EVERY {
@@ -304,7 +312,7 @@ fn prune_daily(store: &Store, now: f64) {
     }
     let _ = std::fs::create_dir_all(&store.root);
     let _ = std::fs::write(&stamp, now.to_string());
-    store.prune(PRUNE_DAYS, now);
+    store.prune(PRUNE_DAYS, now, Some(keep));
 }
 
 #[cfg(test)]
@@ -417,6 +425,26 @@ mod tests {
         assert_eq!(t.store.read_meta("B")["next"], "A");
         assert!(!t.store.read_meta("A").contains_key("next"));
         assert_eq!(t.store.read_meta("A")["previous"], "B");
+    }
+
+    #[test]
+    fn resuming_an_old_session_does_not_prune_it() {
+        let t = t();
+        t.store.append("old1", "main", "status", json!({"set": {"doing": "x"}}), Some(1.0)).unwrap();
+        let later = crate::store::now() + 20.0 * 86400.0;
+        handle("SessionStart", &json!({"session_id": "old1", "cwd": "/p", "source": "resume"}), &Ctx { store: &t.store, env: &|_| None, now: later });
+        assert_eq!(t.store.read_events("old1").len(), 1);
+    }
+
+    #[test]
+    fn status_only_edge_cases() {
+        assert!(!status_only("rm -rf ~/.local/state/agent-status"));
+        assert!(!status_only("cat ~/Projects/agent-status/src/main.rs"));
+        assert!(!status_only("agent-status <<'S' && make deploy\ndoing: x\nS"));
+        assert!(!status_only("agent-status <<< 'doing: x'\npytest -q"));
+        assert!(status_only("agent-status show 2>&1"));
+        assert!(status_only("/nix/store/x/bin/agent-status open"));
+        assert_eq!(bash_summary("agent-status open"), "agent-status open");
     }
 
     #[test]

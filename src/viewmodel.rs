@@ -257,7 +257,7 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         .values()
         .filter(|a| a.id == MAIN || a.running())
         .flat_map(|a| a.running_cmds.iter().map(move |r| (a, r)))
-        .filter(|(_, (_, ts, _))| now - ts >= 2.0)
+        .filter(|(_, (_, ts, _))| now - ts >= 2.0 && now - ts < 3600.0)
         .min_by(|x, y| x.1.1.total_cmp(&y.1.1))
         .map(|(a, (_, ts, summary))| Cmd { who: who(a), summary: summary.clone(), ok: true, age_s: now - ts });
     let latest = if running.is_some() {

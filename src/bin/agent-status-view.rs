@@ -223,7 +223,9 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                 KeyCode::Char('q') | KeyCode::Esc => break Ok(()),
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break Ok(()),
                 KeyCode::Char('j') | KeyCode::Down => {
-                    scroll = (scroll + 1).min(w.session.history.len().saturating_sub(1));
+                    // the rendered list is this conversation's history plus the earlier one's
+                    let len = w.session.history.len() + w.previous.as_ref().map_or(0, |p| p.history.len() + 1);
+                    scroll = (scroll + 1).min(len.saturating_sub(1));
                     dirty = true;
                 }
                 KeyCode::Char('k') | KeyCode::Up => {

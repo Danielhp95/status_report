@@ -301,7 +301,9 @@ fn plan(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
         body.extend(wrapped(Span::styled(g, gs), &i.text, ts, width.saturating_sub(2), if i.mark == "doing" { 2 } else { 1 }));
     }
     // a thin completion meter in the title
-    let meter: String = (0..p.total.min(12)).map(|k| if k * p.total.max(1) / p.total.min(12).max(1) < p.done { '▰' } else { '▱' }).collect();
+    let cells = p.total.clamp(1, 12);
+    let filled = p.done * cells / p.total.max(1);
+    let meter: String = (0..cells).map(|k| if k < filled { '▰' } else { '▱' }).collect();
     let title = if p.from_todos { "PLAN · todo list" } else { "PLAN" };
     let lines = section(title, &format!("{meter} {}/{}", p.done, p.total), body, width, t);
     let n = lines.len().min(4);

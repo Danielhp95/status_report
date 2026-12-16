@@ -136,6 +136,10 @@ pub struct WatchTail {
 pub fn tail_file(path: &std::path::Path, n: usize, now: f64) -> WatchTail {
     use std::io::{Read, Seek, SeekFrom};
     let mut out = WatchTail { path: path.display().to_string(), ..Default::default() };
+    // stat first: opening a FIFO or a tty would block or steal input
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return out;
+    }
     let Ok(mut f) = std::fs::File::open(path) else { return out };
     let Ok(meta) = f.metadata() else { return out };
     if let Some(m) = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
@@ -251,7 +255,16 @@ pub(crate) fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
             cur.push_str(word);
         } else {
             lines.push(std::mem::take(&mut cur));
-            cur = if ww <= width { word.to_string() } else { word.chars().take(width).collect() };
+            if ww <= width {
+                cur = word.to_string();
+            } else {
+                for c in word.chars() {
+                    if w(&cur) + UnicodeWidthChar::width(c).unwrap_or(0) > width {
+                        lines.push(std::mem::take(&mut cur));
+                    }
+                    cur.push(c);
+                }
+            }
         }
     }
     if !cur.is_empty() {
@@ -1129,6 +1142,29 @@ mod tests {
         assert!(out[0].contains("◇ your turn"), "{out:#?}");
         s.apply(&ev(50.0, MAIN, "prompt", json!({})));
         assert!(!text(&view_lines(&s, &vs(51.0), 70, 12, &Theme::default()))[0].contains("your turn"));
+    }
+
+    #[test]
+    fn long_words_later_in_text_are_split_not_dropped() {
+        let url = format!("https://example.com/{}END", "a".repeat(60));
+        let lines = wrap(&format!("see {url}"), 30, 9);
+        assert!(lines.concat().ends_with("END"), "{lines:?}");
+        assert!(lines.iter().all(|l| w(l) <= 30));
+    }
+
+    #[test]
+    fn watch_on_a_fifo_does_not_block() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("fifo");
+        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p2 = p.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(tail_file(&p2, 3, 0.0));
+        });
+        let wt = rx.recv_timeout(std::time::Duration::from_secs(2)).expect("tail_file blocked on a FIFO");
+        assert!(wt.lines.is_empty());
     }
 
     #[test]
