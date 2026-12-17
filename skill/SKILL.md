@@ -22,6 +22,15 @@ todo list, helper agents and failures are logged for you.
 If the user says "report status" again later, answer in chat as usual and
 post a fresh status as well.
 
+## When the pane was opened for you
+
+The user can open the pane from tmux without asking you. Then a message that
+starts `agent-status: the user opened the status pane` arrives as a user turn
+or in your context. The agent-status tool sent it, not the user. The pane is
+already open, so skip step 1: post a full status, keep it current from then
+on, and reply in chat in one line at most. If you were in the middle of
+something, post and carry on.
+
 ## Posting
 
 ```bash

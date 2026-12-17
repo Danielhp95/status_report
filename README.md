@@ -63,7 +63,7 @@ The files are the API. Each session has a directory under
 | file | what |
 |---|---|
 | `events.jsonl` | append-only, one event per line: `{"v":2,"ts","session","agent","kind","data"}` |
-| `meta.json` | cwd, transcript, tmux and view panes, last post, reminder and seen times, previous/next conversation |
+| `meta.json` | cwd, transcript, tmux and view panes, last post, reminder, ask (`asked_at`, `ask_pending`) and seen times, previous/next conversation |
 | `view.alive` | the running view's heartbeat |
 
 **Event kinds:**
@@ -81,6 +81,13 @@ An agent's status is the fold of its `status` patches.
 - **Hooks log the rest:** tool calls, failures, todos, helpers starting and
   stopping, turns. They also tag every `agent-status` command with the
   session and agent ids.
+- **`open` asks the session:** when the user opens the pane from outside
+  Claude Code (a tmux key), `open` sends the session a short message, so it
+  loads the skill and posts a full status. The message goes to Claude Code's
+  own messaging socket, and nothing is typed into the pane; this socket format is
+  undocumented and internal to Claude Code. It isn't sent if the session posted, or was asked,
+  in the last 10 minutes. If the socket can't be reached, a hook adds the
+  same text to the session's context at its next step.
 - **A reminder:** when the pane is open and a post is 10 minutes overdue, a
   hook adds a reminder to the agent's context.
 
@@ -94,7 +101,7 @@ An agent's status is the fold of its `status` patches.
 | command | does |
 |---|---|
 | `agent-status` (stdin) | post this agent's status |
-| `agent-status open` | open the pane beside this session (tmux; exits 3 outside it) |
+| `agent-status open [--ask\|--no-ask]` | open the pane beside this session (tmux; exits 3 outside it). Run from outside Claude Code (a tmux key) or with `--ask`, it also asks the session for a full status |
 | `agent-status show [SESSION] [-w N] [-H N] [--classic]` | print it once as plain text |
 | `agent-status snapshot [SESSION]` | the view model as JSON (for other views) |
 | `agent-status-view [SESSION]` | the live view (`j`/`k` scroll, `g` top, `r` reload, `q` quit) |

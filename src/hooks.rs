@@ -190,6 +190,7 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
         }
         "UserPromptSubmit" => {
             let _ = store.append(session, agent, "prompt", json!({}), Some(ctx.now));
+            return pending_ask(store, session, agent, &meta, ctx.now, event);
         }
         "SessionStart" => {
             if matches!(s(payload, "source"), Some("clear") | Some("resume")) {
@@ -257,7 +258,16 @@ fn post_tool(session: &str, agent: &str, payload: &Value, meta: &Map<String, Val
             let _ = store.append(session, id, "agent_label", json!({"label": desc}), Some(ctx.now));
         }
     }
-    reminder(store, session, agent, meta, ctx.now)
+    pending_ask(store, session, agent, meta, ctx.now, "PostToolUse").or_else(|| reminder(store, session, agent, meta, ctx.now))
+}
+
+/// `open` could not reach the session: tell it now, once, at its next step.
+fn pending_ask(store: &Store, session: &str, agent: &str, meta: &Map<String, Value>, now: f64, event: &str) -> Option<Value> {
+    if agent != "main" || !meta.get("ask_pending").and_then(Value::as_bool).unwrap_or(false) || !store.view_alive(session, 10.0) {
+        return None;
+    }
+    let _ = store.update_meta(session, obj(&[("ask_pending", Value::Null), ("last_nudge_main", json!(now))]));
+    Some(json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": crate::claude::ASK}}))
 }
 
 fn reminder(store: &Store, session: &str, agent: &str, meta: &Map<String, Value>, now: f64) -> Option<Value> {
@@ -409,6 +419,29 @@ mod tests {
         t.store.update_meta("s1", obj(&[("last_post_main", json!(now + 650.0))])).unwrap();
         assert!(run(&t, "PostToolUse", now + 700.0, bash("ls")).is_none());
         assert!(run(&t, "PostToolUse", now + 1300.0, bash("ls")).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("10 min ago"));
+    }
+
+    #[test]
+    fn pending_ask_is_delivered_once_to_main() {
+        let t = t();
+        let now = crate::store::now();
+        t.store.touch_heartbeat("s1");
+        t.store.update_meta("s1", obj(&[("ask_pending", json!(true))])).unwrap();
+        // a helper's step doesn't take it
+        let mut helper = bash("ls");
+        helper["agent_id"] = json!("a1");
+        assert!(run(&t, "PostToolUse", now, helper).is_none());
+        let out = run(&t, "PostToolUse", now, bash("ls")).unwrap();
+        assert_eq!(out["hookSpecificOutput"]["additionalContext"], crate::claude::ASK);
+        assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+        assert!(!t.store.read_meta("s1").contains_key("ask_pending"));
+        // and the generic reminder stays quiet after it
+        assert!(run(&t, "PostToolUse", now + 1.0, bash("ls")).is_none());
+        // on a prompt, with that event's name
+        t.store.update_meta("s1", obj(&[("ask_pending", json!(true))])).unwrap();
+        let out = run(&t, "UserPromptSubmit", now + 2.0, json!({})).unwrap();
+        assert_eq!(out["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+        assert!(run(&t, "UserPromptSubmit", now + 3.0, json!({})).is_none());
     }
 
     #[test]

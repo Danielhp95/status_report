@@ -13,7 +13,8 @@ pub const USAGE: &str = "usage: agent-status [command]
   agent-status <<'STATUS'      post this agent's status: `key: value` lines (see the agent-status skill)
   ...
   STATUS
-  open                          open the status pane beside this session (tmux)
+  open [--ask|--no-ask]         open the status pane beside this session (tmux); from outside
+                                Claude Code (or with --ask) also ask the session for a status
   show [SESSION] [-w N] [-H N]  print the status once as text
   snapshot [SESSION]            print what the pane shows as JSON (for other views)
   view [SESSION]                the live view (runs agent-status-view)
@@ -28,19 +29,12 @@ pub const USAGE: &str = "usage: agent-status [command]
 
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
-fn registry(env: Env) -> PathBuf {
-    env("AGENT_STATUS_REGISTRY")
-        .map(PathBuf::from)
-        .or_else(|| env("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join("sessions")))
-        .unwrap_or_else(|| PathBuf::from(env("HOME").unwrap_or_default()).join(".claude/sessions"))
-}
-
 /// (session, agent): from the variables the PreToolUse hook adds, else Claude Code's registry.
 pub fn resolve_target(env: Env) -> Option<(String, String)> {
     let agent = env("AGENT_STATUS_AGENT").filter(|a| !a.is_empty()).unwrap_or_else(|| "main".into());
     let session = env("AGENT_STATUS_SESSION").filter(|s| !s.is_empty()).or_else(|| {
         let pid: u32 = env("CLAUDE_PID")?.parse().ok()?;
-        let v: Value = serde_json::from_slice(&std::fs::read(registry(env).join(format!("{pid}.json"))).ok()?).ok()?;
+        let v: Value = serde_json::from_slice(&std::fs::read(crate::claude::registry(env).join(format!("{pid}.json"))).ok()?).ok()?;
         v.get("sessionId").and_then(Value::as_str).map(str::to_string)
     })?;
     (safe_name(&session) && safe_name(&agent)).then_some((session, agent))
@@ -98,6 +92,9 @@ pub fn put(store: &Store, env: Env, input: &str) -> (i32, String) {
     }
     let mut m = Map::new();
     m.insert(format!("last_post_{agent}"), json!(ts));
+    if agent == "main" {
+        m.insert("ask_pending".into(), Value::Null); // it has posted: nothing left to ask
+    }
     let _ = store.update_meta(&session, m);
     msg.push_str(&format!("status posted ({})\n", patch.summary()));
     (0, msg)
@@ -245,7 +242,50 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-pub fn open(store: &Store, env: Env) -> (i32, String) {
+/// Whether `open` tells the session about the pane: `--ask` / `--no-ask`, else only
+/// when run from outside Claude Code (the user's tmux key, not the skill's own `open`).
+fn wants_ask(env: Env, flag: Option<bool>) -> bool {
+    flag.unwrap_or_else(|| env("CLAUDECODE").is_none_or(|v| v.is_empty()))
+}
+
+/// Ask the session for a full status, unless it posted or was asked within
+/// `hooks::REMIND_AFTER`. When the socket can't be reached, leave `ask_pending` for the
+/// hooks to deliver at its next step. Returns what to add to `open`'s message.
+pub fn maybe_ask(store: &Store, env: Env, session: &str, flag: Option<bool>) -> Option<String> {
+    if !wants_ask(env, flag) {
+        return None;
+    }
+    let meta = store.read_meta(session);
+    let t = now();
+    let recent = |k: &str| meta.get(k).and_then(Value::as_f64).is_some_and(|x| t - x < hooks::REMIND_AFTER);
+    if recent("last_post_main") || recent("asked_at") {
+        return None;
+    }
+    let mut m = Map::new();
+    m.insert("asked_at".into(), json!(t));
+    let msg = match crate::claude::ask(env, session) {
+        Ok(()) => {
+            m.insert("ask_pending".into(), Value::Null);
+            m.insert("last_nudge_main".into(), json!(t));
+            "asked the session for a status"
+        }
+        Err(_) => {
+            m.insert("ask_pending".into(), json!(true));
+            "could not reach the session, it will be asked at its next step"
+        }
+    };
+    let _ = store.update_meta(session, m);
+    Some(msg.to_string())
+}
+
+fn with_ask(msg: String, ask: Option<String>) -> String {
+    match ask {
+        Some(a) => format!("{msg}; {a}"),
+        None => msg,
+    }
+}
+
+pub fn open(store: &Store, env: Env, ask: Option<bool>) -> (i32, String) {
     let Some((session, _)) = resolve_target(env) else {
         return (2, "agent-status: no session (run this inside Claude Code)".into());
     };
@@ -258,7 +298,7 @@ pub fn open(store: &Store, env: Env) -> (i32, String) {
         && out.status.success()
         && String::from_utf8_lossy(&out.stdout).trim() == existing
     {
-        return (0, format!("status pane already open ({existing})"));
+        return (0, with_ask(format!("status pane already open ({existing})"), maybe_ask(store, env, &session, ask)));
     }
     // AGENT_STATUS_VIEW picks the look: gloss (default) or classic, or names any
     // other program to run as the view.
@@ -286,7 +326,7 @@ pub fn open(store: &Store, env: Env) -> (i32, String) {
         m.insert("tmux_pane".into(), json!(here));
     }
     let _ = store.update_meta(&session, m);
-    (0, format!("status pane opened ({pane})"))
+    (0, with_ask(format!("status pane opened ({pane})"), maybe_ask(store, env, &session, ask)))
 }
 
 /// The hook entry point: never fails Claude. Returns what to print, if anything.
@@ -367,7 +407,18 @@ pub fn main_with(args: Vec<String>, env: Env, stdin: &mut dyn Read, stdout: &mut
             0
         }
         Some("open") => {
-            let (code, msg) = open(&store, env);
+            let mut ask = None;
+            for a in &rest {
+                match a.as_str() {
+                    "--ask" => ask = Some(true),
+                    "--no-ask" => ask = Some(false),
+                    _ => {
+                        let _ = write!(stderr, "agent-status open: unknown option {a:?}\n\n{USAGE}");
+                        return 2;
+                    }
+                }
+            }
+            let (code, msg) = open(&store, env, ask);
             let _ = writeln!(stdout, "{msg}");
             code
         }
@@ -629,6 +680,72 @@ mod tests {
         let (code, out, _) = run(d.path(), &[], &["hook", "PreToolUse"], r#"{"session_id":"s","tool_name":"Bash","tool_input":{"command":"agent-status"}}"#);
         assert_eq!(code, 0);
         assert!(out.contains("updatedInput"));
+    }
+
+    fn ask_env(d: &std::path::Path, claudecode: bool) -> impl Fn(&str) -> Option<String> {
+        let reg = d.join("reg").to_string_lossy().to_string();
+        move |k: &str| match k {
+            "AGENT_STATUS_REGISTRY" => Some(reg.clone()),
+            "CLAUDECODE" if claudecode => Some("1".into()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn open_asks_the_session_over_its_socket() {
+        let d = tempfile::tempdir().unwrap();
+        let l = crate::claude::tests::fake_session(&d.path().join("reg"), "s1", &d.path().join("s.sock"));
+        let store = Store::new(d.path().join("state"));
+        let env = ask_env(d.path(), false);
+        assert_eq!(maybe_ask(&store, &env, "s1", None).as_deref(), Some("asked the session for a status"));
+        let lines = crate::claude::tests::received(&l);
+        assert_eq!(lines[1]["message"]["content"], crate::claude::ASK);
+        let meta = store.read_meta("s1");
+        assert!(meta.contains_key("asked_at") && meta.contains_key("last_nudge_main") && !meta.contains_key("ask_pending"));
+        // asked a moment ago: not again, even with --ask
+        assert_eq!(maybe_ask(&store, &env, "s1", Some(true)), None);
+    }
+
+    #[test]
+    fn open_asks_only_from_outside_claude_unless_told() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().join("state"));
+        // inside Claude Code (the skill's own `open`): no ask
+        assert_eq!(maybe_ask(&store, &ask_env(d.path(), true), "s1", None), None);
+        assert_eq!(maybe_ask(&store, &ask_env(d.path(), false), "s1", Some(false)), None);
+        assert!(store.read_meta("s1").is_empty());
+        // --ask overrides; no session running: left pending for the hooks
+        let msg = maybe_ask(&store, &ask_env(d.path(), true), "s1", Some(true)).unwrap();
+        assert!(msg.contains("could not reach the session"), "{msg}");
+        assert_eq!(store.read_meta("s1")["ask_pending"], true);
+        // the session posts: nothing left to ask
+        let (code, _, _) = run(d.path(), &[("AGENT_STATUS_SESSION", "s1")], &[], "doing: x\n");
+        assert_eq!(code, 0);
+        assert!(!store.read_meta("s1").contains_key("ask_pending"));
+    }
+
+    #[test]
+    fn open_does_not_ask_a_session_that_just_posted() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().join("state"));
+        let mut m = Map::new();
+        m.insert("last_post_main".into(), json!(now() - 60.0));
+        store.update_meta("s1", m).unwrap();
+        assert_eq!(maybe_ask(&store, &ask_env(d.path(), false), "s1", None), None);
+        let mut m = Map::new();
+        m.insert("last_post_main".into(), json!(now() - 3600.0));
+        store.update_meta("s1", m).unwrap();
+        assert!(maybe_ask(&store, &ask_env(d.path(), false), "s1", None).is_some());
+    }
+
+    #[test]
+    fn open_rejects_unknown_options() {
+        let d = tempfile::tempdir().unwrap();
+        let (code, _, err) = run(d.path(), &[("AGENT_STATUS_SESSION", "s1")], &["open", "--bogus"], "");
+        assert_eq!(code, 2);
+        assert!(err.contains("--bogus"));
+        let (code, _, _) = run(d.path(), &[("AGENT_STATUS_SESSION", "s1")], &["open", "--ask"], "");
+        assert_eq!(code, 3);
     }
 
     #[test]

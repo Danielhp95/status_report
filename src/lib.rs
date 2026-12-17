@@ -4,6 +4,7 @@
 //! `key: value` patches (`format`); `model` folds events into what the pane shows;
 //! `render` draws it.
 
+pub mod claude;
 pub mod cli;
 pub mod format;
 pub mod gloss;
