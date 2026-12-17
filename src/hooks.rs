@@ -152,6 +152,7 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
         return None;
     }
     let store = ctx.store;
+    index_pid(ctx, session);
     if event == "PreToolUse" {
         // a Bash command that does real work: log its start, so the pane can show what runs now
         if s(payload, "tool_name") == Some("Bash")
@@ -190,13 +191,16 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
         }
         "UserPromptSubmit" => {
             let _ = store.append(session, agent, "prompt", json!({}), Some(ctx.now));
-            return pending_ask(store, session, agent, &meta, ctx.now, event);
+            return pending_ask(store, session, agent, &meta, ctx.now).map(|text| added(event, text));
         }
+        "CwdChanged" => return watch(store, session, event),
         "SessionStart" => {
             if matches!(s(payload, "source"), Some("clear") | Some("resume")) {
                 link_previous(store, session, ctx);
             }
             prune_daily(store, ctx.now, session);
+            let _ = store.update_meta(session, obj(&[("ask_watch", json!(true))]));
+            return watch(store, session, event);
         }
         _ => {}
     }
@@ -258,16 +262,85 @@ fn post_tool(session: &str, agent: &str, payload: &Value, meta: &Map<String, Val
             let _ = store.append(session, id, "agent_label", json!({"label": desc}), Some(ctx.now));
         }
     }
-    pending_ask(store, session, agent, meta, ctx.now, "PostToolUse").or_else(|| reminder(store, session, agent, meta, ctx.now))
+    pending_ask(store, session, agent, meta, ctx.now)
+        .map(|text| added("PostToolUse", text))
+        .or_else(|| reminder(store, session, agent, meta, ctx.now))
 }
 
-/// `open` could not reach the session: tell it now, once, at its next step.
-fn pending_ask(store: &Store, session: &str, agent: &str, meta: &Map<String, Value>, now: f64, event: &str) -> Option<Value> {
-    if agent != "main" || !meta.get("ask_pending").and_then(Value::as_bool).unwrap_or(false) || !store.view_alive(session, 10.0) {
+/// What the session is told when the user opens the pane for it.
+pub const ASK: &str = "agent-status (a request, not an error): the user opened the status pane beside this session (their tmux key) and wants to follow your work there. This was sent by the agent-status tool, not typed by the user. Use the agent-status skill: post a full status now (goal, doing, why, next, state; plan and progress if they apply) with `agent-status <<'STATUS'`, then keep it current as the skill says. The pane is already open, so skip `agent-status open`. Reply in chat with one line at most.";
+
+/// The file `open` writes to wake the session: its `FileChanged` hook watches it.
+pub fn ask_file(store: &Store, session: &str) -> Option<std::path::PathBuf> {
+    store.dir(session).map(|d| d.join("ask"))
+}
+
+/// Have Claude Code watch the session's ask file. The file must be there to be watched.
+fn watch(store: &Store, session: &str, event: &str) -> Option<Value> {
+    let file = ask_file(store, session)?;
+    if !file.exists() {
+        std::fs::create_dir_all(file.parent()?).ok()?;
+        std::fs::write(&file, "").ok()?;
+    }
+    Some(json!({"hookSpecificOutput": {"hookEventName": event, "watchPaths": [file]}}))
+}
+
+/// The `FileChanged` hook (`asyncRewake`): the text to wake the session with, when
+/// `open` wrote its ask file.
+pub fn wake(payload: &Value, ctx: &Ctx) -> Option<&'static str> {
+    let session = s(payload, "session_id").filter(|x| safe_name(x))?;
+    let path = std::path::Path::new(s(payload, "file_path")?);
+    let ours = path.file_name().is_some_and(|n| n == "ask")
+        && path.parent().and_then(|d| d.file_name()).is_some_and(|n| n == session);
+    if !ours || s(payload, "event") == Some("unlink") {
+        return None;
+    }
+    // no view_alive check: the view may still be starting
+    claim_ask(ctx.store, session, ctx.now)
+}
+
+/// Take the pending ask, so it is delivered once.
+fn claim_ask(store: &Store, session: &str, now: f64) -> Option<&'static str> {
+    if !store.read_meta(session).get("ask_pending").and_then(Value::as_bool).unwrap_or(false) {
         return None;
     }
     let _ = store.update_meta(session, obj(&[("ask_pending", Value::Null), ("last_nudge_main", json!(now))]));
-    Some(json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": crate::claude::ASK}}))
+    Some(ASK)
+}
+
+/// An ask the session wasn't woken for: tell it at its next step.
+fn pending_ask(store: &Store, session: &str, agent: &str, meta: &Map<String, Value>, now: f64) -> Option<&'static str> {
+    if agent != "main" || !meta.contains_key("ask_pending") || !store.view_alive(session, 10.0) {
+        return None;
+    }
+    claim_ask(store, session, now)
+}
+
+fn added(event: &str, text: &str) -> Value {
+    json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
+}
+
+/// `<root>/pid-<CLAUDE_PID>` holds the session that process is in, so a key binding
+/// can find the session running in a tmux pane.
+fn index_pid(ctx: &Ctx, session: &str) {
+    let Some(pid) = (ctx.env)("CLAUDE_PID").and_then(|p| p.parse::<u32>().ok()) else { return };
+    let file = ctx.store.root.join(format!("pid-{pid}"));
+    if std::fs::read_to_string(&file).is_ok_and(|s| s == session) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&ctx.store.root);
+    let _ = crate::store::write_atomic(&file, session.as_bytes());
+}
+
+/// Drop the index entries of processes that have exited.
+fn prune_pids(store: &Store) {
+    for e in std::fs::read_dir(&store.root).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let pid = name.to_str().and_then(|n| n.strip_prefix("pid-"));
+        if pid.is_some_and(|p| !std::path::Path::new("/proc").join(p).exists()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 fn reminder(store: &Store, session: &str, agent: &str, meta: &Map<String, Value>, now: f64) -> Option<Value> {
@@ -323,6 +396,7 @@ fn prune_daily(store: &Store, now: f64, keep: &str) {
     let _ = std::fs::create_dir_all(&store.root);
     let _ = std::fs::write(&stamp, now.to_string());
     store.prune(PRUNE_DAYS, now, Some(keep));
+    prune_pids(store);
 }
 
 #[cfg(test)]
@@ -432,7 +506,7 @@ mod tests {
         helper["agent_id"] = json!("a1");
         assert!(run(&t, "PostToolUse", now, helper).is_none());
         let out = run(&t, "PostToolUse", now, bash("ls")).unwrap();
-        assert_eq!(out["hookSpecificOutput"]["additionalContext"], crate::claude::ASK);
+        assert_eq!(out["hookSpecificOutput"]["additionalContext"], ASK);
         assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PostToolUse");
         assert!(!t.store.read_meta("s1").contains_key("ask_pending"));
         // and the generic reminder stays quiet after it
@@ -442,6 +516,52 @@ mod tests {
         let out = run(&t, "UserPromptSubmit", now + 2.0, json!({})).unwrap();
         assert_eq!(out["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
         assert!(run(&t, "UserPromptSubmit", now + 3.0, json!({})).is_none());
+    }
+
+    #[test]
+    fn session_start_and_cd_watch_the_ask_file() {
+        let t = t();
+        let file = ask_file(&t.store, "s1").unwrap();
+        for event in ["SessionStart", "CwdChanged"] {
+            let out = run(&t, event, 1.0, json!({})).unwrap();
+            assert_eq!(out["hookSpecificOutput"]["hookEventName"], event);
+            assert_eq!(out["hookSpecificOutput"]["watchPaths"], json!([file]));
+        }
+        assert!(file.is_file());
+        assert_eq!(t.store.read_meta("s1")["ask_watch"], true);
+    }
+
+    #[test]
+    fn a_write_to_the_ask_file_wakes_the_session_once() {
+        let t = t();
+        let ctx = Ctx { store: &t.store, env: &env, now: 1.0 };
+        let file = ask_file(&t.store, "s1").unwrap();
+        let payload = |path: &std::path::Path, event: &str| json!({"session_id": "s1", "file_path": path, "event": event});
+        assert_eq!(wake(&payload(&file, "change"), &ctx), None); // nothing pending
+        t.store.update_meta("s1", obj(&[("ask_pending", json!(true))])).unwrap();
+        assert_eq!(wake(&payload(&file, "unlink"), &ctx), None);
+        assert_eq!(wake(&payload(std::path::Path::new("/p/.envrc"), "change"), &ctx), None);
+        assert_eq!(wake(&payload(&ask_file(&t.store, "s2").unwrap(), "change"), &ctx), None);
+        assert_eq!(wake(&payload(&file, "change"), &ctx), Some(ASK));
+        assert_eq!(wake(&payload(&file, "change"), &ctx), None);
+    }
+
+    #[test]
+    fn hooks_index_the_claude_process() {
+        let t = t();
+        let me = std::process::id().to_string();
+        let env = |k: &str| (k == "CLAUDE_PID").then(|| me.clone());
+        let ctx = Ctx { store: &t.store, env: &env, now: 1.0 };
+        handle("Stop", &json!({"session_id": "s1"}), &ctx);
+        let file = t.store.root.join(format!("pid-{me}"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "s1");
+        // /clear: the same process, another session
+        handle("Stop", &json!({"session_id": "s2"}), &ctx);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "s2");
+        std::fs::write(t.store.root.join("pid-4294967295"), "gone").unwrap();
+        prune_pids(&t.store);
+        assert!(file.exists() && !t.store.root.join("pid-4294967295").exists());
+        assert_eq!(t.store.sessions(), ["s1", "s2"]);
     }
 
     #[test]

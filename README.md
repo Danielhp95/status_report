@@ -63,7 +63,7 @@ The files are the API. Each session has a directory under
 | file | what |
 |---|---|
 | `events.jsonl` | append-only, one event per line: `{"v":2,"ts","session","agent","kind","data"}` |
-| `meta.json` | cwd, transcript, tmux and view panes, last post, reminder, ask (`asked_at`, `ask_pending`) and seen times, previous/next conversation |
+| `meta.json` | cwd, transcript, tmux and view panes, last post, reminder, ask (`asked_at`, `ask_pending`, `ask_watch`) and seen times, previous/next conversation |
 | `view.alive` | the running view's heartbeat |
 
 **Event kinds:**
@@ -82,12 +82,14 @@ An agent's status is the fold of its `status` patches.
   stopping, turns. They also tag every `agent-status` command with the
   session and agent ids.
 - **`open` asks the session:** when the user opens the pane from outside
-  Claude Code (a tmux key), `open` sends the session a short message, so it
-  loads the skill and posts a full status. The message goes to Claude Code's
-  own messaging socket, and nothing is typed into the pane; this socket format is
-  undocumented and internal to Claude Code. It isn't sent if the session posted, or was asked,
-  in the last 10 minutes. If the socket can't be reached, a hook adds the
-  same text to the session's context at its next step.
+  Claude Code (a tmux key), `open` writes the session's `ask` file. The
+  session watches it (`watchPaths`), and its `FileChanged` hook
+  (`asyncRewake`) wakes it, even when idle, to load the skill and post a full
+  status. Nothing is typed into the pane. It isn't asked if it posted, or was
+  asked, in the last 10 minutes. A session that isn't watching (started before
+  the hooks were installed) gets the same text at its next step.
+- **Finding the session in a pane:** every hook writes `pid-<CLAUDE_PID>` in
+  the state directory, holding the session id.
 - **A reminder:** when the pane is open and a post is 10 minutes overdue, a
   hook adds a reminder to the agent's context.
 

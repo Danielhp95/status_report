@@ -94,5 +94,30 @@
         }
       ]
     }
+  ],
+  "CwdChanged": [
+    {
+      "matcher": "",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "@agentStatus@ hook CwdChanged",
+          "timeout": 5
+        }
+      ]
+    }
+  ],
+  "FileChanged": [
+    {
+      "matcher": "",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "@agentStatus@ hook FileChanged",
+          "timeout": 5,
+          "asyncRewake": true
+        }
+      ]
+    }
   ]
 }

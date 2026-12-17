@@ -13,7 +13,6 @@ the last two know anything about terminals.
 |---|---|---|---|
 | post format | `format.rs`, `panel.rs` (specs) | the text agents write | another input syntax |
 | CLI and hooks | `cli.rs`, `hooks.rs`, `show.rs` | Claude Code hooks, prefs, templates | another agent host |
-| Claude Code | `claude.rs` | the session registry, the peer socket `open` asks the session through | another agent host |
 | store | `store.rs` | one JSONL event log per session | another log |
 | model | `model.rs` | folding events into sessions and agents | (core) |
 | view model | `viewmodel.rs` | what to show: panels, layout rows, pictures | (the contract) |

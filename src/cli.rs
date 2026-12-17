@@ -29,14 +29,10 @@ pub const USAGE: &str = "usage: agent-status [command]
 
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
-/// (session, agent): from the variables the PreToolUse hook adds, else Claude Code's registry.
+/// (session, agent): from the variables the PreToolUse hook adds, else Claude Code's.
 pub fn resolve_target(env: Env) -> Option<(String, String)> {
     let agent = env("AGENT_STATUS_AGENT").filter(|a| !a.is_empty()).unwrap_or_else(|| "main".into());
-    let session = env("AGENT_STATUS_SESSION").filter(|s| !s.is_empty()).or_else(|| {
-        let pid: u32 = env("CLAUDE_PID")?.parse().ok()?;
-        let v: Value = serde_json::from_slice(&std::fs::read(crate::claude::registry(env).join(format!("{pid}.json"))).ok()?).ok()?;
-        v.get("sessionId").and_then(Value::as_str).map(str::to_string)
-    })?;
+    let session = ["AGENT_STATUS_SESSION", "CLAUDE_CODE_SESSION_ID"].iter().find_map(|k| env(k).filter(|s| !s.is_empty()))?;
     (safe_name(&session) && safe_name(&agent)).then_some((session, agent))
 }
 
@@ -249,8 +245,9 @@ fn wants_ask(env: Env, flag: Option<bool>) -> bool {
 }
 
 /// Ask the session for a full status, unless it posted or was asked within
-/// `hooks::REMIND_AFTER`. When the socket can't be reached, leave `ask_pending` for the
-/// hooks to deliver at its next step. Returns what to add to `open`'s message.
+/// `hooks::REMIND_AFTER`: set `ask_pending` and write the file its `FileChanged` hook
+/// watches. A session that isn't watching is told at its next step instead. Returns
+/// what to add to `open`'s message.
 pub fn maybe_ask(store: &Store, env: Env, session: &str, flag: Option<bool>) -> Option<String> {
     if !wants_ask(env, flag) {
         return None;
@@ -261,21 +258,11 @@ pub fn maybe_ask(store: &Store, env: Env, session: &str, flag: Option<bool>) -> 
     if recent("last_post_main") || recent("asked_at") {
         return None;
     }
-    let mut m = Map::new();
-    m.insert("asked_at".into(), json!(t));
-    let msg = match crate::claude::ask(env, session) {
-        Ok(()) => {
-            m.insert("ask_pending".into(), Value::Null);
-            m.insert("last_nudge_main".into(), json!(t));
-            "asked the session for a status"
-        }
-        Err(_) => {
-            m.insert("ask_pending".into(), json!(true));
-            "could not reach the session, it will be asked at its next step"
-        }
-    };
-    let _ = store.update_meta(session, m);
-    Some(msg.to_string())
+    let m = Map::from_iter([("asked_at".to_string(), json!(t)), ("ask_pending".to_string(), json!(true))]);
+    store.update_meta(session, m).ok()?;
+    let woken = meta.get("ask_watch").and_then(Value::as_bool).unwrap_or(false)
+        && hooks::ask_file(store, session).is_some_and(|f| std::fs::write(f, format!("{t}\n")).is_ok());
+    Some(if woken { "asked the session for a status" } else { "the session will be asked at its next step" }.to_string())
 }
 
 fn with_ask(msg: String, ask: Option<String>) -> String {
@@ -327,6 +314,12 @@ pub fn open(store: &Store, env: Env, ask: Option<bool>) -> (i32, String) {
     }
     let _ = store.update_meta(&session, m);
     (0, with_ask(format!("status pane opened ({pane})"), maybe_ask(store, env, &session, ask)))
+}
+
+/// The `FileChanged` hook: what to wake the session with, if anything.
+fn wake(store: &Store, env: Env, stdin: &str) -> Option<&'static str> {
+    let payload: Value = serde_json::from_str(stdin).ok()?;
+    hooks::wake(&payload, &hooks::Ctx { store, env, now: now() })
 }
 
 /// The hook entry point: never fails Claude. Returns what to print, if anything.
@@ -399,6 +392,16 @@ pub fn main_with(args: Vec<String>, env: Env, stdin: &mut dyn Read, stdout: &mut
         }
         Some("hook") => {
             // Never fails Claude: any problem means no output and exit 0.
+            if rest.first().is_some_and(|e| e == "FileChanged") {
+                // asyncRewake: exit 2 wakes the session with what is on stderr
+                return match wake(&store, env, &read_stdin()) {
+                    Some(text) => {
+                        let _ = writeln!(stderr, "{text}");
+                        2
+                    }
+                    None => 0,
+                };
+            }
             if let Some(event) = rest.first()
                 && let Some(out) = hook(&store, env, event, &read_stdin())
             {
@@ -531,7 +534,6 @@ mod tests {
     fn run(store_dir: &std::path::Path, vars: &[(&str, &str)], args: &[&str], input: &str) -> (i32, String, String) {
         let mut map: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         map.insert("AGENT_STATUS_DIR".into(), store_dir.join("state").to_string_lossy().into());
-        map.insert("AGENT_STATUS_REGISTRY".into(), store_dir.join("registry").to_string_lossy().into());
         let env = move |k: &str| map.get(k).cloned();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = main_with(args.iter().map(|s| s.to_string()).collect(), &env, &mut input.as_bytes(), &mut out, &mut err, false);
@@ -662,11 +664,9 @@ mod tests {
     }
 
     #[test]
-    fn put_resolves_from_registry() {
+    fn put_resolves_from_claude_codes_session_id() {
         let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(d.path().join("registry")).unwrap();
-        std::fs::write(d.path().join("registry/4242.json"), r#"{"pid":4242,"sessionId":"abc-1"}"#).unwrap();
-        let (code, _, _) = run(d.path(), &[("CLAUDE_PID", "4242")], &["put"], "doing: x\n");
+        let (code, _, _) = run(d.path(), &[("CLAUDE_CODE_SESSION_ID", "abc-1")], &["put"], "doing: x\n");
         assert_eq!(code, 0);
         assert_eq!(Store::new(d.path().join("state")).sessions(), ["abc-1"]);
     }
@@ -682,28 +682,38 @@ mod tests {
         assert!(out.contains("updatedInput"));
     }
 
-    fn ask_env(d: &std::path::Path, claudecode: bool) -> impl Fn(&str) -> Option<String> {
-        let reg = d.join("reg").to_string_lossy().to_string();
-        move |k: &str| match k {
-            "AGENT_STATUS_REGISTRY" => Some(reg.clone()),
-            "CLAUDECODE" if claudecode => Some("1".into()),
-            _ => None,
-        }
+    fn ask_env(claudecode: bool) -> impl Fn(&str) -> Option<String> {
+        move |k: &str| (k == "CLAUDECODE" && claudecode).then(|| "1".into())
     }
 
     #[test]
-    fn open_asks_the_session_over_its_socket() {
+    fn open_wakes_a_watching_session() {
         let d = tempfile::tempdir().unwrap();
-        let l = crate::claude::tests::fake_session(&d.path().join("reg"), "s1", &d.path().join("s.sock"));
-        let store = Store::new(d.path().join("state"));
-        let env = ask_env(d.path(), false);
+        let state = d.path().join("state");
+        let store = Store::new(state.clone());
+        store.update_meta("s1", Map::from_iter([("ask_watch".to_string(), json!(true))])).unwrap();
+        let env = ask_env(false);
         assert_eq!(maybe_ask(&store, &env, "s1", None).as_deref(), Some("asked the session for a status"));
-        let lines = crate::claude::tests::received(&l);
-        assert_eq!(lines[1]["message"]["content"], crate::claude::ASK);
-        let meta = store.read_meta("s1");
-        assert!(meta.contains_key("asked_at") && meta.contains_key("last_nudge_main") && !meta.contains_key("ask_pending"));
+        let file = hooks::ask_file(&store, "s1").unwrap();
+        assert!(file.is_file());
         // asked a moment ago: not again, even with --ask
         assert_eq!(maybe_ask(&store, &env, "s1", Some(true)), None);
+        // the FileChanged hook: exit 2 with the text on stderr, once
+        let payload = json!({"session_id": "s1", "file_path": file, "event": "change"}).to_string();
+        let dir = state.to_string_lossy().to_string();
+        let vars = [("AGENT_STATUS_DIR", dir.as_str())];
+        let hook = || {
+            let mut map: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            map.insert("HOME".into(), dir.clone());
+            let env = move |k: &str| map.get(k).cloned();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = main_with(vec!["hook".into(), "FileChanged".into()], &env, &mut payload.as_bytes(), &mut out, &mut err, false);
+            (code, String::from_utf8(err).unwrap())
+        };
+        let (code, err) = hook();
+        assert_eq!(code, 2);
+        assert!(err.starts_with(hooks::ASK));
+        assert_eq!(hook(), (0, String::new()));
     }
 
     #[test]
@@ -711,12 +721,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let store = Store::new(d.path().join("state"));
         // inside Claude Code (the skill's own `open`): no ask
-        assert_eq!(maybe_ask(&store, &ask_env(d.path(), true), "s1", None), None);
-        assert_eq!(maybe_ask(&store, &ask_env(d.path(), false), "s1", Some(false)), None);
+        assert_eq!(maybe_ask(&store, &ask_env(true), "s1", None), None);
+        assert_eq!(maybe_ask(&store, &ask_env(false), "s1", Some(false)), None);
         assert!(store.read_meta("s1").is_empty());
-        // --ask overrides; no session running: left pending for the hooks
-        let msg = maybe_ask(&store, &ask_env(d.path(), true), "s1", Some(true)).unwrap();
-        assert!(msg.contains("could not reach the session"), "{msg}");
+        // --ask overrides; a session that isn't watching: left pending for the hooks
+        let msg = maybe_ask(&store, &ask_env(true), "s1", Some(true)).unwrap();
+        assert!(msg.contains("next step"), "{msg}");
         assert_eq!(store.read_meta("s1")["ask_pending"], true);
         // the session posts: nothing left to ask
         let (code, _, _) = run(d.path(), &[("AGENT_STATUS_SESSION", "s1")], &[], "doing: x\n");
@@ -731,11 +741,11 @@ mod tests {
         let mut m = Map::new();
         m.insert("last_post_main".into(), json!(now() - 60.0));
         store.update_meta("s1", m).unwrap();
-        assert_eq!(maybe_ask(&store, &ask_env(d.path(), false), "s1", None), None);
+        assert_eq!(maybe_ask(&store, &ask_env(false), "s1", None), None);
         let mut m = Map::new();
         m.insert("last_post_main".into(), json!(now() - 3600.0));
         store.update_meta("s1", m).unwrap();
-        assert!(maybe_ask(&store, &ask_env(d.path(), false), "s1", None).is_some());
+        assert!(maybe_ask(&store, &ask_env(false), "s1", None).is_some());
     }
 
     #[test]
