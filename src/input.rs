@@ -426,6 +426,7 @@ mod tests {
     fn key(c: KeyCode) -> Event {
         Event::Key(KeyEvent::new(c, KeyModifiers::NONE))
     }
+    #[allow(clippy::too_many_arguments)]
     fn click(c: &mut Controller, vm: &ViewModel, hits: &[Hit], fx: &mut Rec, b: MouseButton, col: u16, row: u16, now: Instant) -> Outcome {
         c.handle(&mouse(MouseEventKind::Down(b), col, row), vm, hits, now, fx);
         c.handle(&mouse(MouseEventKind::Up(b), col, row), vm, hits, now, fx)

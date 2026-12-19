@@ -74,6 +74,62 @@ impl Host {
     }
 }
 
+impl Host {
+    /// The tmux command that gives focus back to the pane used before this one.
+    pub fn last_pane_args(&self) -> Option<Vec<String>> {
+        match self {
+            Host::Tmux { pane } => {
+                let mut a = vec!["last-pane".to_string()];
+                if let Some(p) = pane {
+                    a.extend(["-t".into(), p.clone()]);
+                }
+                Some(a)
+            }
+            Host::Bare => None,
+        }
+    }
+
+    /// The tmux command that shows `command` (its words quoted for tmux's shell) in a
+    /// popup over the session, titled `title`; `back` first gives focus back to the pane
+    /// used before this one, so it is there when the popup closes.
+    pub fn popup_args(&self, command: &[String], title: &str, back: bool) -> Option<Vec<String>> {
+        let Host::Tmux { pane } = self else { return None };
+        let mut a = Vec::new();
+        if back {
+            a.extend(self.last_pane_args()?);
+            a.push(";".into());
+        }
+        a.extend(["display-popup", "-E", "-w", "90%", "-h", "90%"].map(String::from));
+        if let Some(p) = pane {
+            a.extend(["-t".into(), p.clone()]);
+        }
+        // a title is a tmux format: `#` is doubled to stay a `#`
+        let title: String = title.chars().filter(|c| !c.is_control()).collect();
+        a.extend(["-T".into(), format!(" {} ", title.replace('#', "##"))]);
+        a.push(command.iter().map(|w| crate::open::shell_quote(w)).collect::<Vec<_>>().join(" "));
+        Some(a)
+    }
+
+    /// The tmux command that puts `text` in a buffer and on the terminal's clipboard.
+    pub fn copy_args(&self, text: &str) -> Option<Vec<String>> {
+        self.is_tmux().then(|| ["set-buffer", "-w", "--", text].map(String::from).to_vec())
+    }
+
+    /// The session's environment as tmux keeps it now (it follows the client that
+    /// attached last): `Some(value)`, or `None` for a variable tmux removed.
+    pub fn session_env(&self) -> Vec<(String, Option<String>)> {
+        let Host::Tmux { pane } = self else { return Vec::new() };
+        let mut args = vec!["show-environment"];
+        if let Some(p) = pane {
+            args.extend(["-t", p.as_str()]);
+        }
+        match tmux::run(&args) {
+            Some(o) if o.status.success() => tmux::parse_env(&String::from_utf8_lossy(&o.stdout)),
+            _ => Vec::new(),
+        }
+    }
+}
+
 fn tty_cell_ratio() -> Option<f64> {
     // SAFETY: TIOCGWINSZ fills a winsize; a failed call leaves it zeroed.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
@@ -94,6 +150,16 @@ pub mod tmux {
     pub fn format(f: &str) -> Option<String> {
         let out = run(&["display", "-p", f])?;
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    }
+
+    /// `show-environment`'s lines: `NAME=value`, or `-NAME` for one removed.
+    pub(super) fn parse_env(out: &str) -> Vec<(String, Option<String>)> {
+        out.lines()
+            .filter_map(|l| match l.strip_prefix('-') {
+                Some(name) if !name.contains('=') => Some((name.to_string(), None)),
+                _ => l.split_once('=').map(|(k, v)| (k.to_string(), Some(v.to_string()))),
+            })
+            .collect()
     }
 
     pub(super) fn visible_from(out: &str) -> bool {
@@ -120,6 +186,27 @@ mod tests {
         assert_eq!(bare, Host::Bare);
         assert_eq!(bare.passthrough("\x1b_Gx\x1b\\"), "\x1b_Gx\x1b\\");
         assert!(bare.visible());
+    }
+
+    #[test]
+    fn tmux_commands() {
+        let h = Host::Tmux { pane: Some("%4".into()) };
+        assert_eq!(h.last_pane_args().unwrap(), ["last-pane", "-t", "%4"]);
+        let cmd = vec!["/nix/store/x/bin/agent-status".to_string(), "preview".into(), "/tmp/it's #1.png".into()];
+        let a = h.popup_args(&cmd, "it's #1.png", true).unwrap();
+        assert_eq!(&a[..4], ["last-pane", "-t", "%4", ";"]);
+        assert_eq!(&a[4..12], ["display-popup", "-E", "-w", "90%", "-h", "90%", "-t", "%4"]);
+        assert_eq!(&a[12..14], ["-T", " it's ##1.png "]);
+        assert_eq!(a[14], "'/nix/store/x/bin/agent-status' 'preview' '/tmp/it'\\''s #1.png'");
+        assert_eq!(a.len(), 15);
+        assert_eq!(h.popup_args(&cmd, "t", false).unwrap()[0], "display-popup");
+        assert_eq!(h.copy_args("-x").unwrap(), ["set-buffer", "-w", "--", "-x"]);
+        assert_eq!(Host::Bare.popup_args(&cmd, "t", true), None);
+        assert_eq!(Host::Bare.copy_args("x"), None);
+        assert_eq!(
+            tmux::parse_env("DISPLAY=:0\n-SSH_CONNECTION\nWAYLAND_DISPLAY=wayland-1\n"),
+            [("DISPLAY".to_string(), Some(":0".to_string())), ("SSH_CONNECTION".into(), None), ("WAYLAND_DISPLAY".into(), Some("wayland-1".into()))]
+        );
     }
 
     #[test]

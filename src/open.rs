@@ -221,6 +221,65 @@ impl Runner for Detached {
     }
 }
 
+/// The desktop as the pane and its popup reach it: the display tmux knows now, the
+/// default app, the clipboard.
+pub struct Desktop {
+    pub host: crate::host::Host,
+    pub runner: Box<dyn Runner>,
+}
+
+impl Desktop {
+    pub fn new() -> Desktop {
+        let env = |k: &str| std::env::var(k).ok();
+        Desktop { host: crate::host::Host::detect(&env), runner: Box::new(Detached) }
+    }
+
+    /// The display variables: tmux's session environment over this process's.
+    fn display_env(&self) -> Vec<(String, Option<String>)> {
+        let tmux = self.host.session_env();
+        ["WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR", "SSH_CONNECTION", "SSH_TTY"]
+            .iter()
+            .map(|k| (k.to_string(), tmux.iter().find(|(n, _)| n == k).map_or_else(|| std::env::var(k).ok(), |(_, v)| v.clone())))
+            .collect()
+    }
+
+    pub fn display(&self) -> Display {
+        let vars = self.display_env();
+        display(&|k: &str| vars.iter().find(|(n, _)| n == k).and_then(|(_, v)| v.clone()), &|p: &Path| p.exists())
+    }
+
+    /// `xdg-open TARGET`, detached, on the display tmux knows now.
+    pub fn open(&mut self, t: &Target) -> std::io::Result<()> {
+        let arg = match t {
+            Target::Link(u) => u.clone(),
+            Target::File(p) => p.to_string_lossy().into(),
+        };
+        let env: Vec<(String, String)> = self.display_env().into_iter().filter_map(|(k, v)| Some((k, v?))).filter(|(k, _)| !k.starts_with("SSH")).collect();
+        self.runner.spawn("xdg-open", &[arg], &env)
+    }
+
+    /// Put `text` on the clipboard: through tmux, or OSC 52 straight to the terminal.
+    pub fn copy(&mut self, text: &str) {
+        match self.host.copy_args(text) {
+            Some(a) => {
+                let _ = self.runner.spawn("tmux", &a, &[]);
+            }
+            None => {
+                use std::io::Write;
+                let mut o = std::io::stdout();
+                let _ = o.write_all(osc52(text).as_bytes());
+                let _ = o.flush();
+            }
+        }
+    }
+}
+
+impl Default for Desktop {
+    fn default() -> Self {
+        Desktop::new()
+    }
+}
+
 /// Click reporting with SGR coordinates; no motion (drags), so kitty's shift+drag selects.
 pub const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
 pub const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1000l";

@@ -18,6 +18,8 @@ pub const USAGE: &str = "usage: agent-status [command]
   show [SESSION] [-w N] [-H N]  print the status once as text
   snapshot [SESSION]            print what the pane shows as JSON (for other views)
   view [SESSION]                the live view (runs agent-status-view)
+  preview PATH… | --link URL    what the pane's right-click shows in a popup: a picture large,
+                                a text file paged (read-only), any other file's details
   seen SESSION                  mark everything up to now as seen (for views)
   hook <Event>                  Claude Code hook handler (JSON on stdin)
   prune [--days N]              remove sessions untouched for N days (14)
@@ -225,7 +227,7 @@ fn panel_warnings(patch: &format::Patch) -> Vec<String> {
 
 use crate::host::tmux::run as tmux;
 
-fn sibling(exe: &str) -> String {
+pub fn sibling(exe: &str) -> String {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join(exe)))
@@ -516,6 +518,7 @@ pub fn main_with(args: Vec<String>, env: Env, stdin: &mut dyn Read, stdout: &mut
             m.insert("seen_at".into(), json!(now()));
             i32::from(store.update_meta(session, m).is_err())
         }
+        Some("preview") => crate::preview::main(&rest, stderr),
         Some("view") => {
             let err = exec_view(&rest);
             let _ = writeln!(stderr, "agent-status: could not start agent-status-view: {err}");

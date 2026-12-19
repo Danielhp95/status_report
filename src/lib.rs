@@ -18,6 +18,7 @@ pub mod kitty;
 pub mod model;
 pub mod open;
 pub mod panel;
+pub mod preview;
 pub mod render;
 pub mod show;
 pub mod store;

@@ -225,9 +225,12 @@ pub(super) fn image_lines(p: &crate::viewmodel::Panel, iw: usize, cx: &Cx, out: 
     image_cells(p, iw, cx, out).0
 }
 
+/// Where a picture is: (line, columns, picture index).
+pub(super) type PictureCells = (usize, Range<usize>, usize);
+
 /// [`image_lines`], and where each picture is: (line, columns, picture index), its label
 /// and caption rows included.
-pub(super) fn image_cells(p: &crate::viewmodel::Panel, iw: usize, cx: &Cx, out: &mut Vec<Placement>) -> (Vec<Line<'static>>, Vec<(usize, Range<usize>, usize)>) {
+pub(super) fn image_cells(p: &crate::viewmodel::Panel, iw: usize, cx: &Cx, out: &mut Vec<Placement>) -> (Vec<Line<'static>>, Vec<PictureCells>) {
     let t = cx.t;
     let n = p.images.len().max(1);
     let gap = 2;
