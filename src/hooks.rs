@@ -325,12 +325,12 @@ fn post_tool(session: &str, agent: &str, payload: &Value, meta: &Map<String, Val
                 let _ = store.append(session, agent, "artifact", a, Some(ctx.now));
             }
         }
-        // A helper launched in the background: its id and description arrive here.
+        // A helper launched in the background: its id, its description and who started it.
         if (tool == "Agent" || tool == "Task")
             && let (Some(id), Some(desc)) = (s(&response, "agentId"), s(&input, "description"))
             && safe_name(id)
         {
-            let _ = store.append(session, id, "agent_label", json!({"label": desc}), Some(ctx.now));
+            let _ = store.append(session, id, "agent_label", json!({"label": desc, "parent": agent}), Some(ctx.now));
         }
     }
     pending_ask(store, session, agent, meta, ctx.now)

@@ -258,6 +258,20 @@ impl Desktop {
         self.runner.spawn("xdg-open", &[arg], &env)
     }
 
+    /// `command` in a tmux popup over the session (`back`: focus first goes back to the
+    /// pane the click came from).
+    pub fn popup(&mut self, command: &[String], title: &str, back: bool) -> std::io::Result<()> {
+        let a = self.host.popup_args(command, title, back).ok_or_else(|| std::io::Error::other("popups need tmux"))?;
+        self.runner.spawn("tmux", &a, &[])
+    }
+
+    /// A text file in the user's editor, in a tmux popup.
+    pub fn edit(&mut self, path: &Path, back: bool) -> std::io::Result<()> {
+        let mut cmd = editor(&|k: &str| std::env::var(k).ok(), &on_path).ok_or_else(|| std::io::Error::other("no editor found"))?;
+        cmd.extend(["--".to_string(), path.to_string_lossy().into_owned()]);
+        self.popup(&cmd, &path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()), back)
+    }
+
     /// Put `text` on the clipboard: through tmux, or OSC 52 straight to the terminal.
     pub fn copy(&mut self, text: &str) {
         match self.host.copy_args(text) {
@@ -311,6 +325,25 @@ pub fn osc8_cell(id: u32, uri: &str, symbol: &str) -> String {
 /// A word for the shell: single-quoted, each `'` closed, escaped and reopened.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Where a program is on PATH.
+pub fn on_path(prog: &str) -> Option<PathBuf> {
+    if prog.contains('/') {
+        return Some(PathBuf::from(prog)).filter(|p| p.is_file());
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(prog)).find(|p| p.is_file())
+}
+
+/// The user's editor, as a command: `$VISUAL`, `$EDITOR`, else the first of nvim, vim and
+/// nano there is. Its whole path: a popup's shell may have another PATH.
+pub fn editor(env: Env, find: &dyn Fn(&str) -> Option<PathBuf>) -> Option<Vec<String>> {
+    let named = ["VISUAL", "EDITOR"].iter().filter_map(|k| env(k)).filter(|v| !v.trim().is_empty());
+    named.chain(["nvim", "vim", "nano"].map(String::from)).find_map(|v| {
+        let mut words: Vec<String> = v.split_whitespace().map(str::to_string).collect();
+        words[0] = find(&words[0])?.to_string_lossy().into_owned();
+        Some(words)
+    })
 }
 
 /// How a file previews.
@@ -446,6 +479,15 @@ mod tests {
         assert_eq!(file_uri("lenovo", "/tmp/a b/é.md"), "file://lenovo/tmp/a%20b/%C3%A9.md");
         assert_eq!(osc8_cell(3, "https://x.org", "a"), "\x1b]8;id=as3;https://x.org\x1b\\a\x1b]8;;\x1b\\");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn the_editor_is_the_users_then_the_first_there_is() {
+        let find = |p: &str| matches!(p, "hx" | "vim").then(|| PathBuf::from(format!("/bin/{p}")));
+        assert_eq!(editor(&|k| (k == "EDITOR").then(|| "hx -c x".into()), &find).unwrap(), ["/bin/hx", "-c", "x"]);
+        // one that isn't installed is passed over
+        assert_eq!(editor(&|k| (k == "VISUAL").then(|| "code".into()), &find).unwrap(), ["/bin/vim"]);
+        assert_eq!(editor(&|_| None, &|_| None), None);
     }
 
     #[test]

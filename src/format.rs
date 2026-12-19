@@ -12,11 +12,11 @@ pub const LIST_KEYS: &[&str] = &["plan", "evidence", "calls", "facts", "plots"];
 /// Keys with a single text value.
 pub const TEXT_KEYS: &[&str] = &[
     "goal", "doing", "why", "next", "state", "confidence", "ask", "progress", "phase", "question",
-    "hypothesis", "watch", "show", "hide", "layout",
+    "hypothesis", "watch", "show", "hide", "layout", "waits_on",
 ];
 /// Values that mean "nothing" for keys where nothing is the absence of the key.
 pub(crate) const EMPTY_WORDS: &[&str] = &["none", "no", "n/a", "na", "nothing", "-", "null", "nil", "(none)"];
-const CLEAR_ON_EMPTY: &[&str] = &["ask", "question", "hypothesis", "watch", "progress", "phase", "show", "hide", "layout"];
+const CLEAR_ON_EMPTY: &[&str] = &["ask", "question", "hypothesis", "watch", "progress", "phase", "show", "hide", "layout", "waits_on"];
 /// The pane's sections, by the names `show:` and `hide:` use.
 /// `activity` and `history` are old names: accepted, `history` drawn as `since`.
 pub const SECTIONS: &[&str] = &["progress", "watch", "plan", "investigation", "agents", "artifacts", "since", "notes", "activity", "history"];
@@ -115,6 +115,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("findings", "evidence"),
     ("plot", "plots"),
     ("eta", "eta"),
+    ("waiting_on", "waits_on"),
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

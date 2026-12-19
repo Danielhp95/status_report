@@ -58,14 +58,11 @@ fn line_of(a: &Agent) -> Option<String> {
     a.text("doing").map(str::to_string).or_else(|| a.last_note.clone())
 }
 
-/// For each item of the main agent's plan, the helper behind it, if one can be told.
-/// An item names its helper with `<- label`; otherwise a helper's name is matched to
-/// the item's text, and a helper that matches two items backs neither.
-pub fn backing(s: &Session, now: f64) -> Vec<Option<Backing>> {
-    let (items, _) = s.main().plan();
-    let plan_at = s.main().set_at.get("plan").copied().unwrap_or(f64::NEG_INFINITY);
+/// For each item of the main agent's plan, the helpers that work on it (indices into the
+/// helpers returned). An item names its helper with `<- label`; otherwise a helper's name
+/// is matched to the item's text, and a helper that matches two items backs neither.
+fn matched<'a>(s: &'a Session, items: &[format::PlanItem]) -> (Vec<&'a Agent>, Vec<Vec<usize>>) {
     let helpers: Vec<&Agent> = s.helpers().filter(|a| a.started.is_some() || a.last_post.is_some()).collect();
-    let open = |m: Mark| matches!(m, Mark::Doing | Mark::Todo);
     // which helpers each item could mean
     let mut cands: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
     let mut bound = vec![false; helpers.len()];
@@ -103,6 +100,22 @@ pub fn backing(s: &Session, now: f64) -> Vec<Option<Backing>> {
             cands[top[0]].push(h);
         }
     }
+    (helpers, cands)
+}
+
+/// For each item of the main agent's plan not done yet, the ids of the helpers on it.
+pub fn under(s: &Session) -> Vec<Vec<String>> {
+    let (items, _) = s.main().plan();
+    let (helpers, cands) = matched(s, &items);
+    items.iter().zip(cands).map(|(it, c)| if it.mark == Mark::Done { Vec::new() } else { c.into_iter().map(|h| helpers[h].id.clone()).collect() }).collect()
+}
+
+/// For each item of the main agent's plan, the helper behind it, if one can be told.
+pub fn backing(s: &Session, now: f64) -> Vec<Option<Backing>> {
+    let (items, _) = s.main().plan();
+    let plan_at = s.main().set_at.get("plan").copied().unwrap_or(f64::NEG_INFINITY);
+    let (helpers, cands) = matched(s, &items);
+    let open = |m: Mark| matches!(m, Mark::Doing | Mark::Todo);
     items
         .iter()
         .zip(cands)
@@ -366,8 +379,9 @@ pub fn since(s: &Session, seen: Option<f64>, retired: &[Retired]) -> (Vec<SinceI
     for a in s.helpers() {
         // a helper that finished with nothing to say says nothing here
         if let (Some(stopped), Some(r)) = (a.stopped, result_of(a)) {
-            let text = format!("{}: {r}", a.display_name());
-            all.push(SinceItem { ts: stopped, agent: a.id.clone(), kind: "result", text });
+            // one that failed has no result to tick (its name is drawn before a failure)
+            let (kind, text) = if a.state() == crate::model::State::Failed { ("failure", r) } else { ("result", format!("{}: {r}", a.display_name())) };
+            all.push(SinceItem { ts: stopped, agent: a.id.clone(), kind, text });
         }
     }
     for x in s.artifacts.iter().filter(|x| matches!(x.kind, crate::artifacts::ArtKind::Merge | crate::artifacts::ArtKind::Push) || x.what.as_deref() == Some("pushed")) {

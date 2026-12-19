@@ -4,6 +4,7 @@
 
 use crate::render::{Theme, ago, clean, fit, line_width, sparkline, w, wrap};
 mod panels;
+mod tree;
 
 use crate::graphics::{Graphics, Placement, TextOnly};
 use panels::panel;
@@ -24,8 +25,10 @@ struct Block {
     keep: u8,
     fill: bool,
     /// What it shrinks to in one step when space is short (Artifacts to its count line,
-    /// Agents to the running ones, Plan to its open items), before lines are cut.
+    /// for one), before lines are cut.
     shed: Option<Vec<Line<'static>>>,
+    /// A tree draws itself again in fewer rows, folding what matters least into counts.
+    tree: Option<tree::Tree>,
     /// What a click on its cells opens: (line, columns, artifact), kept in step with
     /// `lines` through every shrink step.
     hits: Vec<(usize, Range<usize>, HitTarget)>,
@@ -226,7 +229,7 @@ fn header(vm: &ViewModel, frame: usize, width: usize, t: &Theme) -> Block {
             spans.push(Span::styled(right, st(t.dim)));
         }
     }
-    Block { lines: vec![fit(Line::from(spans), width), Line::default()], min: 1, keep: 255, fill: false, shed: None, hits: Vec::new() }
+    Block { lines: vec![fit(Line::from(spans), width), Line::default()], min: 1, keep: 255, fill: false, shed: None, tree: None, hits: Vec::new() }
 }
 
 fn ask(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
@@ -249,7 +252,7 @@ fn ask(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     let title = if a.who.is_empty() { "? needs you".to_string() } else { format!("? {} needs you", clean(&a.who)) };
     let lines = card(&title, right, body, width, t.gold, Style::default().fg(t.bg).bg(t.gold).add_modifier(Modifier::BOLD));
     let n = lines.len();
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 250, fill: false, shed: None, hits: Vec::new() })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 250, fill: false, shed: None, tree: None, hits: Vec::new() })
 }
 
 fn now_card(vm: &ViewModel, width: usize, t: &Theme) -> Block {
@@ -315,7 +318,7 @@ fn now_card(vm: &ViewModel, width: usize, t: &Theme) -> Block {
         body.push(Line::from(Span::styled(vm.hint.clone().unwrap_or_default(), st(t.dim))));
     }
     let lines = card("now", "", body, width, t.dim, st(t.dim));
-    Block { min: lines.len().min(5), lines, keep: 240, fill: false, shed: None, hits: Vec::new() }
+    Block { min: lines.len().min(5), lines, keep: 240, fill: false, shed: None, tree: None, hits: Vec::new() }
 }
 
 fn progress(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
@@ -363,7 +366,7 @@ fn progress(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     }
     let lines = section("PROGRESS", "", body, width, t);
     let n = lines.len();
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 220, fill: false, shed: None, hits: Vec::new() })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 220, fill: false, shed: None, tree: None, hits: Vec::new() })
 }
 
 fn watch(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
@@ -378,7 +381,7 @@ fn watch(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     let border = if wt.stalled { t.gold } else { mix(t.dim, t.bg, 0.4) };
     let lines = card(&format!("tail {}", clean(&name)), &right, body, width, border, st(if wt.stalled { t.gold } else { t.dim }));
     let n = lines.len().min(3);
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 210, fill: false, shed: None, hits: Vec::new() })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 210, fill: false, shed: None, tree: None, hits: Vec::new() })
 }
 
 /// A line with `right` set flush right, the left side cut to make room.
@@ -395,82 +398,9 @@ fn flush(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> L
     fit(Line::from(spans), width)
 }
 
-fn plan(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
-    use crate::fresh::Backing;
-    let p = vm.plan.as_ref()?;
-    let wide = width >= 80;
-    let iw = width.saturating_sub(2);
-    let mut body = Vec::new();
-    let done: Vec<_> = p.items.iter().filter(|i| i.mark == "done").collect();
-    if let Some(last) = done.last() {
-        let text = if done.len() == 1 { clean(&last.text) } else { format!("{} done · last: {}", done.len(), clean(&last.text)) };
-        body.push(fit(Line::from(vec![Span::styled("✓ ", st(t.sage)), Span::styled(text, st(t.dim))]), iw));
-    }
-    let n_done = body.len();
-    for i in p.items.iter().filter(|i| i.mark != "done") {
-        match &i.backing {
-            Some(Backing::Unconfirmed { finished_s, line, .. }) => {
-                let right = if wide { format!("finished {} ago, not yet confirmed", ago(*finished_s)) } else { format!("finished {}", ago(*finished_s)) };
-                body.push(flush(vec![Span::styled("◐ ", st(t.sage).add_modifier(Modifier::BOLD)), Span::styled(clean(&i.text), st(t.fg))], vec![Span::styled(right, st(t.sage))], iw));
-                if let Some(l) = line.as_ref().filter(|_| wide) {
-                    body.extend(wrapped(Span::styled("    └ ", st(t.dim)), l, st(t.dim), iw, 2));
-                }
-            }
-            Some(Backing::Running { age_s, steps_done, steps_total, .. }) => {
-                let mut parts: Vec<String> = Vec::new();
-                if wide {
-                    parts.push("helper".into());
-                }
-                if *steps_total > 1 {
-                    parts.push(format!("{steps_done}/{steps_total}"));
-                }
-                parts.push(ago(*age_s));
-                body.push(flush(
-                    vec![Span::styled("▶ ", st(t.accent).add_modifier(Modifier::BOLD)), Span::styled(clean(&i.text), st(t.fg).add_modifier(Modifier::BOLD))],
-                    vec![Span::styled(parts.join(" · "), st(t.dim))],
-                    iw,
-                ));
-            }
-            None => {
-                let (g, gs, ts) = match i.mark.as_str() {
-                    "doing" => ("▶ ", st(t.accent).add_modifier(Modifier::BOLD), st(t.fg).add_modifier(Modifier::BOLD)),
-                    "blocked" => ("■ ", st(t.error), st(t.fg)),
-                    "waiting" => ("? ", st(t.gold), st(t.gold)),
-                    "failed" => ("✗ ", st(t.error), st(t.fg)),
-                    _ => ("○ ", st(t.dim), st(t.fg)),
-                };
-                body.extend(wrapped(Span::styled(g, gs), &i.text, ts, iw, if i.mark == "doing" { 2 } else { 1 }));
-            }
-        }
-    }
-    // a thin completion meter in the title, and how far behind the plan is
-    let cells = p.total.clamp(1, 12);
-    let filled = p.done * cells / p.total.max(1);
-    let meter: String = (0..cells).map(|k| if k < filled { '▰' } else { '▱' }).collect();
-    let title = if p.from_todos { "PLAN · todo list" } else { "PLAN" };
-    let mut head = vec![
-        Span::styled("▌ ", st(t.accent)),
-        Span::styled(title.to_string(), st(t.fg).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("  {meter} {}/{}", p.done, p.total), st(t.dim)),
-    ];
-    let mut right = Vec::new();
-    if let Some(d) = &p.drift {
-        let d = if wide { d.clone() } else { d.replace("touched ", "").replace(" ago", " old").replace("helpers ", "").replace("helper ", "") };
-        right.push(Span::styled(d, st(t.gold)));
-    }
-    if right.is_empty() {
-        head.push(Span::raw(""));
-    }
-    let mut lines = vec![flush(head, right, width)];
-    let indent = |l: Line<'static>| {
-        let mut spans = vec![Span::raw("  ")];
-        spans.extend(l.spans);
-        fit(Line::from(spans), width)
-    };
-    let shed: Vec<Line<'static>> = std::iter::once(lines[0].clone()).chain(body.iter().skip(n_done).cloned().map(indent)).collect();
-    lines.extend(body.into_iter().map(indent));
-    let n = lines.len().min(4);
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 180, fill: false, shed: Some(shed), hits: Vec::new() })
+/// The plan (with the helpers under its items), or the helpers alone, as a tree.
+fn tree_block(tree: tree::Tree, keep: u8) -> Block {
+    Block { lines: [tree.full(), vec![Line::default()]].concat(), min: tree.min(), keep, fill: false, shed: None, tree: Some(tree), hits: Vec::new() }
 }
 
 fn investigation(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
@@ -497,71 +427,7 @@ fn investigation(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     }
     let lines = section(if inv.finding { "FINDING" } else { "INVESTIGATING" }, "", body, width, t);
     let n = lines.len().min(4);
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 190, fill: false, shed: None, hits: Vec::new() })
-}
-
-fn agents(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
-    if vm.agents.is_empty() {
-        return None;
-    }
-    let wide = width >= 80;
-    let running = vm.agents.iter().filter(|a| a.running).count();
-    let new = vm.agents.len() - running;
-    let iw = width.saturating_sub(2);
-    let mut run_lines = Vec::new();
-    let mut new_lines = Vec::new();
-    let shown: Vec<_> = vm.agents.iter().filter(|a| a.running).chain(vm.agents.iter().filter(|a| !a.running)).collect();
-    for (k, a) in shown.iter().enumerate() {
-        let last = k + 1 == shown.len();
-        let branch = if last { "╰─" } else { "├─" };
-        let indent = if last { "     " } else { "│    " };
-        if a.running {
-            let mut right = vec![Span::raw(" ")];
-            if a.steps_total > 1 {
-                right.push(Span::styled(format!("{}/{} ", a.steps_done, a.steps_total), st(t.dim)));
-            }
-            if wide {
-                right.extend(a.timeline.iter().map(|on| if *on { Span::styled("━", st(t.accent)) } else { Span::styled("─", st(mix(t.dim, t.bg, 0.5))) }));
-            }
-            right.push(Span::styled(format!(" {}", ago(a.age_s)), st(t.dim)));
-            if a.failures > 0 {
-                right.push(Span::styled(format!(" ✗{}", a.failures), st(t.error)));
-            }
-            run_lines.push(flush(vec![Span::styled(branch, st(t.dim)), Span::styled(" ● ", st(t.accent)), Span::styled(clean(&a.name), st(t.fg).add_modifier(Modifier::BOLD))], right, iw));
-            run_lines.push(fit(Line::from(vec![Span::styled(indent, st(t.dim)), Span::styled(clean(&a.detail), st(t.fg))]), iw));
-        } else {
-            let took = a.took_s.map(|x| format!(" · took {}", ago(x))).unwrap_or_default();
-            let result = a.result.clone().unwrap_or_else(|| a.detail.clone());
-            if wide {
-                new_lines.push(flush(
-                    vec![Span::styled(branch, st(t.dim)), Span::styled(" ✓ ", st(t.sage)), Span::styled(clean(&a.name), st(t.fg))],
-                    vec![Span::styled(format!("new{took}"), st(t.sage))],
-                    iw,
-                ));
-                // the result untruncated, on its own rows
-                new_lines.extend(wrapped(Span::styled(indent, st(t.dim)), &result, st(t.fg), iw, 4));
-            } else {
-                new_lines.push(flush(
-                    vec![Span::styled(branch, st(t.dim)), Span::styled(" ✓ ", st(t.sage)), Span::styled(format!("{} — {}", clean(&a.short), clean(&result)), st(t.fg))],
-                    vec![Span::styled("new", st(t.sage))],
-                    iw,
-                ));
-            }
-        }
-    }
-    let mut right = vec![format!("{running} running")];
-    if new > 0 {
-        right.push(if wide { format!("{new} new result{}", if new == 1 { "" } else { "s" }) } else { format!("{new} new") });
-    }
-    if vm.agents_earlier > 0 {
-        right.push(format!("{} earlier", vm.agents_earlier));
-    }
-    let right = right.join(" · ");
-    let shed = (new > 0 && running > 0).then(|| section("AGENTS", &right, run_lines.clone(), width, t));
-    let n_run = run_lines.len();
-    let lines = section("AGENTS", &right, [run_lines, new_lines].concat(), width, t);
-    let n = lines.len().min(1 + n_run.clamp(2, 6));
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 170, fill: false, shed, hits: Vec::new() })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 190, fill: false, shed: None, tree: None, hits: Vec::new() })
 }
 
 fn extras(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
@@ -579,7 +445,7 @@ fn extras(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     }
     let lines = section("NOTES", "", body, width, t);
     let n = lines.len().min(3);
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 120, fill: false, shed: None, hits: Vec::new() })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 120, fill: false, shed: None, tree: None, hits: Vec::new() })
 }
 
 /// A path or link as short as it can be read: `~` for home, a link's host dropped to its path.
@@ -605,7 +471,7 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
     }
     let kw = 8;
     let mut body: Vec<Line<'static>> = Vec::new();
-    // each set's own row, for the digits drawn in its gutter while the pane is focused
+    // each set's own row, for the digits drawn in its gutter
     let mut set_rows: Vec<(usize, usize)> = Vec::new();
     // (body line, columns within the body, artifact); None columns: the whole row
     let mut hits: Vec<(usize, Option<Range<usize>>, HitTarget)> = Vec::new();
@@ -689,8 +555,9 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
         body.push(flush(left, meta(&g.who, g.age_s, g.temporary), iw));
     }
     let mut lines = section("ARTIFACTS", &right, body, width, t);
-    // while focused, the gutter numbers each set (1–9 open it) and points at the cursor's
-    if cx.ui.focused {
+    // the gutter numbers each set (1–9 open it here, and in `agent-status menu`) and points
+    // at the cursor's
+    {
         for (r, gi) in &set_rows {
             let here = cx.ui.cursor.is_some_and(|c| c.group == *gi);
             let digit = if *gi < 9 { char::from(b'1' + *gi as u8) } else { ' ' };
@@ -708,7 +575,7 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
     let shed = Some([vec![lines[0].clone()], said.into_iter().collect(), vec![Line::default()]].concat());
     // the section's title is line 0 and indents the body by two columns
     let hits = hits.into_iter().map(|(r, cols, h)| (r + top, cols.map_or(0..width, |c| (c.start + 2).min(width)..(c.end + 2).min(width)), h)).collect();
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: top, keep: 110, fill: false, shed, hits })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: top, keep: 110, fill: false, shed, tree: None, hits })
 }
 
 /// Rows "since you looked" scrolls through: the new ones, a divider, the older ones.
@@ -770,7 +637,7 @@ fn since(vm: &ViewModel, scroll: usize, limit: usize, width: usize, t: &Theme) -
         width,
     )];
     lines.extend(rows);
-    Block { lines, min: 2, keep: 90, fill: true, shed: None, hits: Vec::new() }
+    Block { lines, min: 2, keep: 90, fill: true, shed: None, tree: None, hits: Vec::new() }
 }
 
 struct Cx<'a> {
@@ -826,15 +693,17 @@ pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize,
     let cx = Cx { t, ui, gfx, height };
     let mut placements: Vec<Placement> = Vec::new();
     let hidden = |n: &str| vm.layout.hide.iter().any(|h| h == n);
+    let joined = tree::joined(vm);
     // any named block, at any width
     let block_for = |name: &str, width: usize, out: &mut Vec<Placement>| -> Option<Block> {
         match name {
             "now" => Some(now_card(vm, width, t)),
             "progress" => progress(vm, width, t),
             "watch" => watch(vm, width, t),
-            "plan" => plan(vm, width, t),
+            "plan" => tree::plan(vm, width, joined, t).map(|b| tree_block(b, 180)),
             "investigation" => investigation(vm, width, t),
-            "agents" => agents(vm, width, t),
+            "agents" if joined => None,
+            "agents" => tree::agents(vm, width, t).map(|b| tree_block(b, 170)),
             "notes" => extras(vm, width, t),
             "artifacts" => artifacts(vm, width, &cx, out),
             "activity" | "history" | "since" => None,
@@ -849,6 +718,8 @@ pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize,
         let mut parts = col.split('+').filter(|n| !matches!(*n, "history" | "since" | "activity")).filter_map(|n| block_for(n, width, out));
         let mut first = parts.next()?;
         for b in parts {
+            // a stack of blocks no longer shrinks as its first one does
+            (first.shed, first.tree) = (None, None);
             first.keep = first.keep.max(b.keep);
             first.min = first.lines.len() + b.min;
             let at = first.lines.len();
@@ -859,7 +730,7 @@ pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize,
     };
     if !now_placed {
         blocks.push(now_card(vm, width, t));
-        blocks.push(Block { lines: vec![Line::default()], min: 0, keep: 60, fill: false, shed: None, hits: Vec::new() });
+        blocks.push(Block { lines: vec![Line::default()], min: 0, keep: 60, fill: false, shed: None, tree: None, hits: Vec::new() });
     }
     for row in &vm.layout.rows {
         let names: Vec<&String> = row.iter().filter(|n| !matches!(n.as_str(), "history" | "since" | "activity")).collect();
@@ -903,7 +774,7 @@ pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize,
             let mut lines = join(cols, gap);
             let min = lines.len();
             lines.push(Line::default());
-            blocks.push(Block { lines, min, keep, fill: false, shed: None, hits });
+            blocks.push(Block { lines, min, keep, fill: false, shed: None, tree: None, hits });
         }
     }
     let placed: Vec<&String> = vm.layout.show.iter().collect();
@@ -944,6 +815,12 @@ pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize,
         if total(&blocks) <= budget {
             break;
         }
+        let over = total(&blocks) - budget;
+        let b = &mut blocks[i];
+        if let Some(tr) = &b.tree {
+            // to a row each at first; rows fold only once the rest has shrunk
+            b.lines = tr.fitted(b.lines.len().saturating_sub(over).max(tr.compact().len()));
+        }
         if let Some(shed) = blocks[i].shed.take()
             && shed.len() < blocks[i].lines.len()
         {
@@ -963,6 +840,10 @@ pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize,
         let cut = can.min(over);
         if cut > 0 {
             let keep = b.lines.len() - cut;
+            if let Some(tr) = &b.tree {
+                b.lines = tr.fitted(keep);
+                continue;
+            }
             let is_card = b.lines.last().is_some_and(|l| l.spans.first().is_some_and(|s| s.content.starts_with('╰')));
             let tail = if is_card { b.lines.pop() } else { None };
             b.lines.truncate(keep.saturating_sub(if is_card { 1 } else { 0 }).max(1));
@@ -1157,9 +1038,10 @@ mod tests {
         let out = text(&view_lines(&vm, 0, 0, 100, 60, &Theme::default()));
         let i = out.iter().position(|l| l.contains("◐ Bug hunt: tests + builds")).unwrap_or_else(|| panic!("{out:#?}"));
         assert!(out[i].contains("finished 1m ago, not yet confirmed"), "{}", out[i]);
-        assert!(out[i + 1].contains("└ 10 bugs: 5 missed gates"), "{out:#?}");
-        let r = out.iter().find(|l| l.contains("▶ Bug hunt: sheet viewer")).unwrap();
-        assert!(r.contains("helper · 1/5 · 1m"), "{r}");
+        // its helper under it, with the result; the other item's with its progress
+        assert!(out[i + 1].contains("╰─ ✓ Bug hunt: test infra") && out[i + 2].contains("10 bugs: 5 missed gates"), "{out:#?}");
+        let r = out.iter().position(|l| l.contains("▶ Bug hunt: sheet viewer")).unwrap();
+        assert!(out[r + 1].contains("╰─ ● Bug hunt: sheet viewer changes") && out[r + 1].contains("1/5"), "{out:#?}");
         let n = text(&view_lines(&vm, 0, 0, 60, 60, &Theme::default()));
         assert!(n.iter().any(|l| l.contains("◐ Bug hunt") && l.contains("finished 1m")), "{n:#?}");
     }
@@ -1195,14 +1077,14 @@ mod tests {
         let vm = crate::viewmodel::build(&redesign(), &ViewState { now: 120.0, ..Default::default() });
         let tall = text(&view_lines(&vm, 0, 0, 100, 60, &Theme::default()));
         assert!(tall.iter().any(|l| l.contains("desktop cuts merged")), "{tall:#?}");
-        let out = text(&view_lines(&vm, 0, 0, 100, 26, &Theme::default()));
+        let out = text(&view_lines(&vm, 0, 0, 100, 24, &Theme::default()));
         let has = |p: &str| out.iter().any(|l| l.contains(p));
         // the now card, the open plan items and the running helper stay
         assert!(has("Fixing the library bugs") && has("Ranked list for you") && has("Bug hunt: sheet viewer changes"), "{out:#?}");
         // since you looked gives way first, then Artifacts shrinks to its count line
         assert!(has("ARTIFACTS") && !has("RANKED.md"), "{out:#?}");
         // then the finished helpers, then the done items
-        let out = text(&view_lines(&vm, 0, 0, 100, 19, &Theme::default()));
+        let out = text(&view_lines(&vm, 0, 0, 100, 16, &Theme::default()));
         let has = |p: &str| out.iter().any(|l| l.contains(p));
         assert!(has("Fixing the library bugs") && has("Bug hunt: sheet viewer changes") && has("Ranked list for you"), "{out:#?}");
         assert!(!has("took") && !has("✓ Desktop size cuts"), "{out:#?}");
@@ -1217,8 +1099,7 @@ mod tests {
         assert!(out.iter().any(|l| l.contains("⧗ Download remaining 17  running 37s")), "{out:#?}");
         assert!(out.iter().any(|l| l.contains("◉ download")));
         assert!(out.iter().any(|l| l.contains("41%")));
-        assert!(out.iter().any(|l| l.starts_with("▌ PLAN")));
-        assert!(out.iter().any(|l| l.starts_with("▌ AGENTS") && l.contains("1 running")));
+        assert!(out.iter().any(|l| l.starts_with("▌ WORK") && l.contains("1/3") && l.contains("1 running")), "{out:#?}");
         assert!(out.iter().any(|l| l.starts_with("▌ SINCE YOU LOOKED")));
     }
 
@@ -1501,7 +1382,7 @@ mod tests {
             (t, at, f.hits)
         };
         let (t, at, hits) = rows(&Ui::default(), 60);
-        assert!(!t[at + 1].starts_with(" 1"), "no digits unfocused: {:?}", t[at + 1]);
+        assert!(t[at + 1].starts_with(" 1"), "numbered unfocused too, for the menu: {:?}", t[at + 1]);
         let focused = Ui { focused: true, ..Default::default() };
         let (t, at, hits2) = rows(&focused, 60);
         assert_eq!(hits, hits2, "digits move no target");

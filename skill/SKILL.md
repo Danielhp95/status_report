@@ -92,6 +92,9 @@ yet confirmed" until you do. If the item's words and the helper's
 `description` (as you gave it to the Agent tool) differ, name the helper:
 `- [>] Search <- Implement search command`.
 
+Helpers hang under their items in one tree, and a helper's own helpers under
+it. `show: agents` draws them in a section apart.
+
 **Artifacts** are what the session made for the user to open. The hooks
 record files you send, pages you publish and pictures you upload to them,
 documents (`.md`, `.html`, `.pdf`) and pictures you write with the Write tool,
@@ -242,9 +245,12 @@ When this session's pane is open and you start helper agents, add this to
 each helper's prompt:
 
 > Post your status with `agent-status <<'STATUS'` when you start, at each
-> step and when you finish: `doing:` (and `plan:` if you have steps). See the
-> agent-status skill.
+> step and when you finish: `doing:` (and `plan:` if you have steps). While you
+> can't go on without another helper, post `waits_on: its name` (`waits_on: -`
+> after). If you end without doing the job, post `state: failed` and why in
+> `doing:`. See the agent-status skill.
 
-Each helper gets its own row under yours, and its report (its handback or
+Each helper gets its own row in the tree (`●` running, `○` waiting, `?` asking,
+`✗` failed, `✓` done), and its report (its handback or
 last message) shows as its result when it finishes. Your own status should
 summarize the helpers rather than repeat their detail.

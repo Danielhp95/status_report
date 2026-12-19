@@ -4,7 +4,7 @@ A live status pane for Claude Code sessions. Say "report status" once, and a
 tmux pane opens beside the session and keeps itself current from then on:
 
 ```
- ⠼ WORKING  caracole  4m        2 agents active · last step 3s         posted 12s ago
+ ⠼ WORKING  caracole  4m        1 helper · last step 3s         posted 12s ago
 
 ╭─ now ──────────────────────────────────────────────────────────────────────────────╮
 │ ◎ Add search and a keys histogram to songbook                                      │
@@ -12,22 +12,19 @@ tmux pane opens beside the session and keeps itself current from then on:
 │   next → run all tests and try the commands                                        │
 ╰────────────────────────────────────────────────────────────────────────────────────╯
 
-▌ PLAN  ▰▰▱▱ 2/4                                     touched 6m ago · 1 helper finished since
+▌ WORK  ▰▰▱▱ 2/4   touched 6m ago · 1 helper finished since             ● 1   ✓ 1 new
   ✓ 2 done · last: Map the songbook commands
-  ◐ Keys histogram                                       finished 1m ago, not yet confirmed
-      └ 5 tests pass; README updated
-  ▶ Search command                                                     helper · 2/3 · 4m
+  ◐ Keys histogram                              finished 1m ago, not yet confirmed
+  ╰─ ✓ keys + README                                                 new · took 3m
+       5 tests pass; README updated
+  ▶ Search command
+  ╰─ ● search lane                                                       2/3    4m
+       Checking real queries for false positives
   ○ Review and run all tests
 
-▌ AGENTS  1 running · 1 new result
-  ├─ ● search lane                                                     2/3 ━━━━━━━━ 4m
-  │    Checking real queries for false positives
-  ╰─ ✓ keys + README                                                    new · took 3m
-       5 tests pass; README updated
-
 ▌ ARTIFACTS  2 · 1 new
-  • commit  4f2a91c  feat: keys histogram                             keys + README     1m
-    doc     ~/songbook/docs/search.md  the search design              main             12m
+ 1• commit  4f2a91c  feat: keys histogram                             keys + README     1m
+ 2  doc     ~/songbook/docs/search.md  the search design              main             12m
 
 ▌ SINCE YOU LOOKED  3
       1m  ✓ keys + README: 5 tests pass; README updated
@@ -41,9 +38,13 @@ tmux pane opens beside the session and keeps itself current from then on:
   and the one loud state, NEEDS YOU.
 - **In the middle** is the plan, each item with what backs it: a helper's
   progress while it works on it, and "finished, not yet confirmed" (◐) once
-  it ends and before the agent ticks it. Then the helpers (finished ones only
-  while their result is new to you), panels the agent declared, and
-  **Artifacts**: what the session made for you to open.
+  it ends and before the agent ticks it. Each helper hangs under its item, or
+  under the helper that started it, in one tree after `nom`'s (what `nh` draws
+  a build with): `●` running, `○` waiting, `?` asks you, `✗` failed, `✓`
+  finished and new to you; failures first, totals in the title. A short pane
+  folds the least pressing rows into a count. `show: agents` gives the helpers
+  a section of their own. Then panels the agent declared, and **Artifacts**:
+  what the session made for you to open.
 - **At the bottom** is **since you looked**: notes, decisions, items done,
   helpers' results, failures, merges. It empties when you focus the pane or
   send a prompt; `j`/`k` scroll the older ones.
@@ -59,7 +60,7 @@ from, so you keep typing:
 |---|---|---|---|
 | a picture (each of a set's, by its cells) | the default image viewer | the picture large in a popup (←/→ through a set) | its path |
 | a set's own row | opens or closes the set | its pictures in a popup | their folder |
-| a Markdown or text file | the default app (`xdg-open`) | paged read-only (`bat`, else `less`) | its path |
+| a Markdown or text file | your editor (`$VISUAL`, `$EDITOR`, else `nvim`), in a tmux popup | paged read-only (`bat`, else `less`) | its path |
 | an HTML page, a PDF, another file | the default app | its title, pages, kind and size | its path |
 | a page (`https://…`) | the browser | its name and link | the link |
 | a commit, merge or push | nothing yet | nothing yet | its hash |
@@ -73,9 +74,14 @@ from, so you keep typing:
   shift+click opens a page on your machine).
 - **Keys**, once the pane is focused: `Tab` puts a cursor on the artifacts,
   `j`/`k` (or arrows) move it, `Esc` takes it away; `1`–`9` (drawn in the gutter)
-  pick a row, and in a set `a`/`b`/`c` its picture; `?` lists the keys. Without a
-  cursor `j`/`k` and the wheel scroll "since you looked", `g` goes to its top, `r`
+  pick a row, and in a set `a`/`b`/`c` its picture; `o` on a set's row shows all its
+  pictures, `za` folds or unfolds it; `?` lists the keys. Without a
+  cursor `o` (or `Enter`) opens the newest, `j`/`k` and the wheel scroll "since you looked", `g` goes to its top, `r`
   reloads, `q` (or `Esc`) quits.
+- **From any pane**, `agent-status menu PANE [CLIENT]` is a tmux menu of the same
+  artifacts under the same numbers, for a key of yours:
+  `bind a run-shell -b "agent-status menu '#{pane_id}' '#{client_name}'"`, then
+  `prefix a 1`.
 - **Selecting text** in the pane: the pane takes clicks, so use kitty's
   shift+drag. Each file's and page's cells also carry an OSC 8 link: shift+click
   opens it through kitty, and tmux's Alt+right-click menu copies it.
@@ -165,6 +171,7 @@ An agent's status is the fold of its `status` patches.
 | `agent-status show [SESSION] [-w N] [-H N] [--classic]` | print it once as plain text |
 | `agent-status snapshot [SESSION]` | the view model as JSON (for other views) |
 | `agent-status-view [SESSION]` | the live view: click an artifact to open it, right-click to preview it; `j`/`k` scroll, `g` top, `r` reload, `q` quit, `Tab` the artifacts, `?` the keys |
+| `agent-status menu PANE [CLIENT]` | a tmux menu of what that window's session made; a number opens it |
 | `agent-status preview PATH…` / `--link URL` | what a right-click shows, in a tmux popup: a picture large, a text file paged read-only, any other file's details |
 | `agent-status hook <Event>` | the Claude Code hook handler; never fails |
 | `agent-status prune [--days 14]` | remove old sessions |

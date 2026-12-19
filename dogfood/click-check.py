@@ -12,10 +12,12 @@ its arguments. Then, typed into the client as kitty would send them:
 2. a click on picture a: xdg-open gets a.png, focus goes back to the left pane
    (`last-pane`), and the set stays drawn though the click marked it seen; a click
    on the set's own row closes it;
-3. a click on the doc's row: xdg-open gets the doc's path, focus goes back; a
-   right-click pages it in a popup;
+3. a click on the doc's row: the editor (a fake `nvim`) gets the doc's path in a
+   popup, focus goes back; a right-click pages it in a popup;
 4. a click on the page's row: xdg-open gets its URL;
-5. a click on the commit's row: nothing opens, the footer says why.
+5. a click on the commit's row: nothing opens, the footer says why;
+6. `prefix a` from the left pane: tmux's menu lists what opens under the pane's
+   numbers, and the doc's number opens the doc, the page's the page.
 
 usage: nix develop -c cargo build && python3 -I dogfood/click-check.py
 Touches nothing outside a temporary folder and its own tmux server.
@@ -52,6 +54,10 @@ try:
     with open(os.path.join(fakebin, "xdg-open"), "w") as f:
         f.write(f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{opened}'\n")
     os.chmod(os.path.join(fakebin, "xdg-open"), 0o755)
+    edited = os.path.join(tmp, "edited.log")
+    with open(os.path.join(fakebin, "nvim"), "w") as f:
+        f.write(f"#!/bin/sh\nfor a; do :; done\nprintf '%s\\n' \"$a\" >> '{edited}'\n")
+    os.chmod(os.path.join(fakebin, "nvim"), 0o755)
     doc = os.path.join(work, "RANKED.md")
     with open(doc, "w") as f:
         f.write("# Only-in-the-file marker\n")
@@ -68,6 +74,8 @@ try:
         WAYLAND_DISPLAY="wayland-check",
         TMUX_TMPDIR=tmp,  # the server's socket in the temporary folder, gone with it
         DISPLAY="",
+        EDITOR="nvim",
+        VISUAL="",
         AGENT_STATUS_SESSION="check",
         AGENT_STATUS_AGENT="main",
     )
@@ -88,6 +96,7 @@ try:
     conf = os.path.join(tmp, "tmux.conf")
     with open(conf, "w") as f:
         f.write("set -g mouse on\nset -g focus-events on\nset -g allow-passthrough on\nset -as terminal-features '*:hyperlinks'\nset -g default-terminal tmux-256color\nset -g status off\n")
+        f.write(f"bind a run-shell -b \"{os.path.join(BIN, 'agent-status')} menu '#{{pane_id}}' '#{{client_name}}'\"\n")
 
     def t(*a):
         return subprocess.run(["tmux", "-L", SOCK, *a], capture_output=True, text=True, env=env)
@@ -142,6 +151,15 @@ try:
     def log():
         return open(opened).read() if os.path.exists(opened) else ""
 
+    def edits():
+        return open(edited).read() if os.path.exists(edited) else ""
+
+    def until(cond, secs=5.0):
+        end = time.time() + secs
+        while time.time() < end and not cond():
+            time.sleep(0.05)
+        return cond()
+
     def labels():
         return next(((i, l) for i, l in enumerate(screen()) if re.search(r"\ba\s{3,}b\s{3,}c\b", l)), (None, None))
 
@@ -181,14 +199,14 @@ try:
     r, line = row_of("RANKED.md")
     check("the pane draws the doc's row", r is not None, "\n".join(screen()))
     press(0, 12, r)
-    check("3. a click on the doc's row opens the doc", log().strip().endswith(os.path.realpath(doc)), log())
+    check("3. a click on the doc's row opens it in the editor, in a popup", until(lambda: edits().strip() == os.path.realpath(doc)), edits())
     check("3. focus goes back", active() == left[0], f"active {active()}, left {left[0]}")
 
     mark = len(out)
     press(2, 12, r)
     time.sleep(1.5)
     sent = bytes(out[mark:])
-    check("3. a right-click on the doc pages it read-only in a popup", b"Only-in-the-file" in sent and log().count("\n") == 2, repr(sent[-300:]))
+    check("3. a right-click on the doc pages it read-only in a popup", b"Only-in-the-file" in sent and log().count("\n") == 1 and edits().count("\n") == 1, repr(sent[-300:]))
     os.write(fd, b"q")
     time.sleep(0.8)
 
@@ -203,6 +221,32 @@ try:
     time.sleep(0.3)
     check("5. a click on the commit opens nothing", log() == before, log())
     check("5. the footer says why", any("commits open nothing yet" in l for l in screen()), "\n".join(screen()))
+
+    def menu(number, want):
+        mark = len(out)
+        t("select-pane", "-t", left[0])
+        os.write(fd, b"\x02a")
+        # the whole menu: its last row's key, which the pane's own redraws never hold
+        until(lambda: b"(4)" in bytes(out[mark:]))
+        text = bytes(out[mark:])
+        shown = want in text
+        if os.environ.get("CLICK_CHECK_DEBUG"):
+            print(repr(text))
+        os.write(fd, number.encode())
+        return shown, text
+
+    def number_of(word):
+        return screen()[row_of(word)[0]][:2].strip(" ▸")
+
+    n_doc, n_page = number_of("RANKED.md"), number_of("Search ranking options")
+    shown, text = menu(n_doc, b"which header?")
+    check("6. prefix a lists what opens, not the commit", shown and b"(1)" in text and b"(2)" in text and b"(3)" not in text, repr(text[-600:]))
+    check("6. the doc's number opens the doc", until(lambda: edits().count("\n") == 2), f"{n_doc=} {edits()}")
+    time.sleep(0.5)
+    n = log().count("\n")
+    menu(n_page, b"which header?")
+    check("6. the page's number opens the page", until(lambda: log().count("\n") == n + 1) and log().strip().endswith("0f1e2d3c"), f"{n_page=} {log()}")
+    check("6. focus stays where it was", active() == left[0], f"active {active()}")
 finally:
     subprocess.run(["tmux", "-L", SOCK, "kill-server"], capture_output=True, env={**os.environ, "TMUX_TMPDIR": tmp})
     try:

@@ -303,6 +303,6 @@ pub(super) fn panel(p: &crate::viewmodel::Panel, width: usize, cx: &Cx, out: &mu
     let lines = section(&p.title.to_uppercase(), &format!("{} ago", ago(p.age_s)), body, width, t);
     // a picture is never cut; other panels keep their first lines
     let n = if p.kind == Kind::Image { lines.len() } else { lines.len().min(6) };
-    Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 220, fill: false, shed: None, hits: Vec::new() }
+    Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 220, fill: false, shed: None, tree: None, hits: Vec::new() }
 }
 
