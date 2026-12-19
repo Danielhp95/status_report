@@ -949,11 +949,15 @@ pub fn view_lines(s: &Session, v: &ViewState, width: usize, height: usize, t: &T
     let mut sections: Vec<Section> = vec![header(s, v, width, t)];
     sections.extend(ask_band(m, width, t));
     sections.push(situation(s, v, width, t));
-    sections.extend(phase_line(m, width, t));
+    let retired = crate::fresh::retired(s, v.now, v.seen_at, &|p| crate::viewmodel::png_size(p).map_or(0.0, |x| x.2));
+    let gone = |id: &str| retired.iter().any(|r| r.owner == crate::model::MAIN && r.id == id && r.how == crate::fresh::Retire::Gone);
+    if !gone("phase") {
+        sections.extend(phase_line(m, width, t));
+    }
     let layout = crate::viewmodel::layout_of(m, v.prefs.as_deref());
-    let (panels, facts) = crate::viewmodel::panels_of(s, &layout, v.now);
+    let (panels, facts) = crate::viewmodel::panels_of(s, &layout, v.now, &retired);
     let mut named: Vec<(String, Option<Section>)> = vec![
-        ("progress".into(), progress_section(m, v.now, v.count, width, t)),
+        ("progress".into(), if gone("progress") && v.count.is_none() { None } else { progress_section(m, v.now, v.count, width, t) }),
         ("watch".into(), watch_section(v, s.idle(), width, t)),
         ("plan".into(), plan_section(m, width, t)),
         ("investigation".into(), investigation(m, width, t)),

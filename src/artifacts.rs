@@ -380,7 +380,7 @@ pub fn groups(s: &Session) -> Vec<Group> {
                     group: Some(id.clone()),
                 })
                 .collect();
-            out.push(Group { name: id, title: spec.title.clone(), items, pinned: spec.opt("pin").is_some() || spec.args.iter().any(|w| w == "pin") });
+            out.push(Group { name: id, title: spec.title.clone(), items, pinned: spec.pin });
         }
     }
     for g in out.iter_mut() {

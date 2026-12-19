@@ -71,6 +71,8 @@ pub struct Spec {
     pub unknown_kind: Option<String>,
     /// `options` or `gallery`: a set of pictures to choose between, shown in Artifacts.
     pub group: bool,
+    /// `pin`: the pane never retires it.
+    pub pin: bool,
 }
 
 impl Spec {
@@ -120,7 +122,7 @@ fn words(s: &str) -> Vec<(String, bool)> {
 /// Never fails: an unknown kind is kept as text and named in `unknown_kind`.
 pub fn parse_spec(text: &str) -> Spec {
     let mut ws = words(text.trim()).into_iter();
-    let mut spec = Spec { kind: Kind::Text, title: None, opts: Vec::new(), args: Vec::new(), unknown_kind: None, group: false };
+    let mut spec = Spec { kind: Kind::Text, title: None, opts: Vec::new(), args: Vec::new(), unknown_kind: None, group: false, pin: false };
     if let Some((first, quoted)) = ws.next() {
         if quoted {
             spec.title = Some(first);
@@ -135,6 +137,8 @@ pub fn parse_spec(text: &str) -> Spec {
     for (w, quoted) in ws {
         if quoted {
             spec.title = Some(w);
+        } else if w.eq_ignore_ascii_case("pin") || w.eq_ignore_ascii_case("pinned") {
+            spec.pin = true;
         } else if let Some((k, v)) = w.split_once('=').filter(|(k, v)| !k.is_empty() && !v.is_empty() && !k.contains('/')) {
             spec.opts.push((k.to_ascii_lowercase(), v.to_string()));
         } else {

@@ -12,6 +12,8 @@ use serde::Serialize;
 /// field changes meaning or goes away. 2: panels (typed kinds, pictures) and layout rows.
 pub const VERSION: u32 = 2;
 const QUIET_SECS: f64 = 300.0;
+/// A watched log retires after this long without output.
+const WATCH_QUIET_SECS: f64 = 600.0;
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct ViewModel {
@@ -49,6 +51,16 @@ pub struct ViewModel {
     pub layout: Layout,
     /// Panels the agents declared (`panel id: kind …`), and own keys `layout:`/`show:` name.
     pub panels: Vec<Panel>,
+    /// What the pane retired by itself (old panels, bars, phase lines), newest first.
+    pub retired: Vec<RetiredRow>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct RetiredRow {
+    pub label: String,
+    /// gone | to_artifacts | stale
+    pub how: String,
+    pub age_s: f64,
 }
 
 /// Section names (`format::SECTIONS`) or custom keys. Header, ask and now are always shown.
@@ -262,12 +274,15 @@ fn panel_of(a: &Agent, owner: &str, id: &str, spec: &crate::panel::Spec, now: f6
 
 /// The panels to draw: the main agent's declared ones, its own keys the layout names
 /// (as text), then each helper's declared ones. The rest of the own keys are facts.
-pub fn panels_of(s: &Session, layout: &Layout, now: f64) -> (Vec<Panel>, Vec<String>) {
+pub fn panels_of(s: &Session, layout: &Layout, now: f64, retired: &[crate::fresh::Retired]) -> (Vec<Panel>, Vec<String>) {
     let m = s.main();
     let mut panels = Vec::new();
+    let gone = |a: &Agent, id: &str| retired.iter().any(|r| r.owner == a.id && r.id == id && r.how != crate::fresh::Retire::Stale);
     let declared = crate::panel::declared(&m.fields, &m.set_at);
     for (id, spec) in &declared {
-        panels.push(panel_of(m, "", id, spec, now));
+        if !gone(m, id) {
+            panels.push(panel_of(m, "", id, spec, now));
+        }
     }
     for n in &layout.show {
         if !declared.iter().any(|(id, _)| id == n) && m.fields.contains_key(&format!("x.{n}")) {
@@ -277,14 +292,16 @@ pub fn panels_of(s: &Session, layout: &Layout, now: f64) -> (Vec<Panel>, Vec<Str
     }
     for a in s.helpers() {
         for (id, spec) in crate::panel::declared(&a.fields, &a.set_at) {
-            panels.push(panel_of(a, &a.short_name(), &id, &spec, now));
+            if !gone(a, &id) {
+                panels.push(panel_of(a, &a.short_name(), &id, &spec, now));
+            }
         }
     }
     let mut facts = m.list("facts").to_vec();
     let mut own: Vec<(&String, &Field)> = m
         .fields
         .iter()
-        .filter(|(k, _)| k.strip_prefix("x.").is_some_and(|id| !panels.iter().any(|p| p.owner.is_empty() && p.id == id)))
+        .filter(|(k, _)| k.strip_prefix("x.").is_some_and(|id| !panels.iter().any(|p| p.owner.is_empty() && p.id == id) && !declared.iter().any(|(d, _)| d == id)))
         .collect();
     own.sort_by(|a, b| m.set_at.get(a.0).unwrap_or(&0.0).total_cmp(m.set_at.get(b.0).unwrap_or(&0.0)));
     for (k, f) in own {
@@ -336,6 +353,8 @@ pub struct Ask {
     pub question: String,
     pub guess: Option<String>,
     pub default: Option<String>,
+    /// The user sent a prompt after it was asked: maybe answered.
+    pub answered: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -375,6 +394,8 @@ pub struct Progress {
     pub spark: Vec<f64>,
     /// `done` is a live file count.
     pub live: bool,
+    /// No new value through 15 minutes of work: drawn dim, marked stale.
+    pub retired_stale: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -514,17 +535,22 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         quiet_s: last_activity.filter(|a| !idle && state == State::Working && now - a > QUIET_SECS).map(|a| now - a),
     };
 
+    let ask_at = m.set_at.get("ask").copied().unwrap_or(0.0);
     let ask = m.text("ask").map(|a| {
         let (question, guess, default) = format::ask(a);
-        Ask { question, guess, default }
+        Ask { question, guess, default, answered: s.last_prompt.is_some_and(|p| p > ask_at) }
     });
+    let retired = crate::fresh::retired(s, now, v.seen_at, &|p| cached(format!("png {p}"), || png_size(p)).map_or(0.0, |x| x.2));
+    let retire_of = |id: &str| retired.iter().find(|r| r.owner == MAIN && r.id == id).map(|r| r.how);
 
     let (plan_items, from_todos) = m.plan();
     let doing = m
         .text("doing")
         .map(|t| Doing { text: t.to_string(), posted: true })
         .or_else(|| plan_items.iter().find(|i| i.mark == Mark::Doing).map(|i| Doing { text: format::plan_item_label(&i.text).0.to_string(), posted: false }))
-        .or_else(|| m.commands.back().map(|c| Doing { text: c.summary.clone(), posted: false }));
+        .or_else(|| m.commands.back().map(|c| Doing { text: c.summary.clone(), posted: false }))
+        // the turn is over: what it said it was doing is what it last did
+        .map(|d| if header.state == "your_turn" { Doing { text: format!("last: {}", d.text), ..d } } else { d });
 
     let running = s
         .agents
@@ -549,10 +575,14 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         if s.agents.values().all(|a| a.tool_count == 0) { "waiting for the agent's first status…" } else { "the agent hasn't posted a status yet" }.to_string()
     });
 
-    let phase = m.text("phase").map(format::phase).filter(|(steps, _)| !steps.is_empty()).map(|(steps, current)| Phase { steps, current, all_done: state == State::Done });
+    let phase = m.text("phase").filter(|_| retire_of("phase").is_none()).map(format::phase).filter(|(steps, _)| !steps.is_empty()).map(|(steps, current)| Phase { steps, current, all_done: state == State::Done });
 
     let progress = m.text("progress").map(format::progress).and_then(|p| {
         let live = v.count.is_some();
+        let retire = retire_of("progress").filter(|_| !live);
+        if retire == Some(crate::fresh::Retire::Gone) {
+            return None;
+        }
         let done = v.count.or(p.done)?;
         let samples: Vec<&(f64, f64)> = m.progress_samples.iter().filter(|(ts, _)| now - ts < 600.0).collect();
         let rate = if samples.len() >= 2 {
@@ -594,10 +624,12 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
             stale_s,
             spark,
             live,
+            retired_stale: retire == Some(crate::fresh::Retire::Stale),
         })
     });
 
-    let watch = v.watch.as_ref().map(|wt| Watch {
+    // a log quiet for 10 minutes has said what it will say
+    let watch = v.watch.as_ref().filter(|wt| wt.age.is_none_or(|a| a < WATCH_QUIET_SECS)).map(|wt| Watch {
         path: wt.path.clone(),
         lines: wt.lines.clone(),
         age_s: wt.age,
@@ -679,7 +711,7 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
 
     let calls = m.list("calls").to_vec();
     let layout = layout_of(m, v.prefs.as_deref());
-    let (panels, facts) = panels_of(s, &layout, now);
+    let (panels, facts) = panels_of(s, &layout, now, &retired);
     let plots = m
         .list("plots")
         .iter()
@@ -755,6 +787,23 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         plots,
         activity,
         history: hist(s, true),
+        retired: {
+            let mut r: Vec<RetiredRow> = retired
+                .iter()
+                .map(|r| RetiredRow {
+                    label: r.label.clone(),
+                    how: match r.how {
+                        crate::fresh::Retire::Gone => "gone",
+                        crate::fresh::Retire::ToArtifacts => "to_artifacts",
+                        crate::fresh::Retire::Stale => "stale",
+                    }
+                    .into(),
+                    age_s: (now - r.at).max(0.0),
+                })
+                .collect();
+            r.sort_by(|a, b| a.age_s.total_cmp(&b.age_s));
+            r
+        },
         previous_history: v.previous.as_ref().map(|p| hist(p, false)).unwrap_or_default(),
     }
 }
@@ -884,6 +933,47 @@ mod tests {
             assert!(look["images"][0].get(k).is_some(), "picture field {k}");
         }
         assert!(look["problem"].as_str().unwrap().starts_with("no file"));
+    }
+
+    #[test]
+    fn doing_after_turn_end_is_last() {
+        let s = Session::from_events("s", &[ev(0.0, MAIN, "prompt", json!({})), st(1.0, MAIN, "doing: Fixing X"), ev(2.0, MAIN, "turn_end", json!({}))]);
+        assert_eq!(build(&s, &ViewState { now: 3.0, ..Default::default() }).doing.unwrap().text, "last: Fixing X");
+        // a helper still running: not the user's turn, the line stands
+        let mut s2 = s.clone();
+        s2.apply(&ev(1.5, "h1", "agent_start", json!({})));
+        assert_eq!(build(&s2, &ViewState { now: 3.0, ..Default::default() }).doing.unwrap().text, "Fixing X");
+    }
+
+    #[test]
+    fn an_ask_the_user_replied_to_is_marked_answered() {
+        let s = Session::from_events("s", &[st(1.0, MAIN, "ask: Merge? | guess: yes"), ev(5.0, MAIN, "prompt", json!({}))]);
+        assert!(build(&s, &ViewState { now: 6.0, ..Default::default() }).ask.unwrap().answered);
+        let s = Session::from_events("s", &[ev(0.5, MAIN, "prompt", json!({})), st(1.0, MAIN, "ask: Merge?")]);
+        assert!(!build(&s, &ViewState { now: 6.0, ..Default::default() }).ask.unwrap().answered);
+    }
+
+    #[test]
+    fn retired_things_leave_the_view() {
+        let mut evs = vec![
+            st(0.0, MAIN, "progress: 2/5 steps\nphase: a > [b]\nplan: [x] a; [x] b\npanel look: image /nope.png\npanel keep: image /nope2.png pin"),
+            ev(0.5, "h1", "agent_start", json!({"label": "lane"})),
+            st(1.0, "h1", "panel dl: bars\ndl: a 40%"),
+            ev(2.0, "h1", "agent_stop", json!({})),
+        ];
+        for i in 0..40 {
+            evs.push(ev(10.0 + 60.0 * i as f64, MAIN, "command", json!({"summary": "x", "ok": true})));
+        }
+        let s = Session::from_events("s", &evs);
+        let vm = build(&s, &ViewState { now: 2400.0, ..Default::default() });
+        assert!(vm.progress.is_none() && vm.phase.is_none(), "{:?} {:?}", vm.progress, vm.phase);
+        let ids: Vec<&str> = vm.panels.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["keep"]);
+        let labels: Vec<&str> = vm.retired.iter().map(|r| r.label.as_str()).collect();
+        assert!(labels.iter().any(|l| l.contains("2/5 steps")) && labels.iter().any(|l| l.contains("panel look")), "{labels:?}");
+        // a quarter hour of work: the bar is only stale
+        let vm = build(&s, &ViewState { now: 1000.0, ..Default::default() });
+        assert!(vm.progress.unwrap().retired_stale);
     }
 
     #[test]

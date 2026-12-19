@@ -108,6 +108,154 @@ pub fn backing(s: &Session, now: f64) -> Vec<Option<Backing>> {
         .collect()
 }
 
+/// How a posted thing leaves the pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Retire {
+    /// Not drawn any more.
+    Gone,
+    /// A picture: drawn as one line in Artifacts.
+    ToArtifacts,
+    /// Drawn dim, marked stale.
+    Stale,
+}
+
+/// One thing the pane retired: whose (`owner`, an agent id), which (`id`: a panel id, or
+/// `progress`/`phase`), how, since when, and its name as the user knows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Retired {
+    pub owner: String,
+    pub id: String,
+    pub how: Retire,
+    pub at: f64,
+    pub label: String,
+}
+
+/// A helper's panels stay this long after it stopped, unless the user looked since.
+pub const HELPER_PANEL_SECS: f64 = 600.0;
+/// The main agent's progress bar: stale, then gone, after this much work without a new value.
+pub const PROGRESS_STALE_SECS: f64 = 900.0;
+pub const PROGRESS_GONE_SECS: f64 = 1800.0;
+/// The main agent's picture panel moves to Artifacts after this much work unchanged.
+pub const PICTURE_SECS: f64 = 1800.0;
+/// A step keeps the session "at work" for this long.
+const STEP_SPAN: f64 = 120.0;
+
+/// When the session was at work: the times within `STEP_SPAN` of any agent's step, or
+/// while a command ran. The clock lifetimes run on, so an idle night ages nothing.
+pub struct Work {
+    spans: Vec<(f64, f64)>,
+}
+
+impl Work {
+    pub fn of(s: &Session, now: f64) -> Work {
+        let mut spans: Vec<(f64, f64)> = s
+            .agents
+            .values()
+            .flat_map(|a| a.commands.iter().map(|c| (c.ts, c.ts + STEP_SPAN)).chain(a.running_cmds.iter().map(|(_, t0, _)| (*t0, now))))
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for (a, b) in spans {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        Work { spans: merged }
+    }
+
+    /// Seconds of work in `[from, to]`.
+    pub fn secs(&self, from: f64, to: f64) -> f64 {
+        self.spans.iter().map(|(a, b)| (b.min(to) - a.max(from)).max(0.0)).sum()
+    }
+
+    /// When `secs` of work had passed since `from`, if they have by `now`.
+    pub fn after(&self, from: f64, secs: f64, now: f64) -> Option<f64> {
+        let mut acc = 0.0;
+        for (a, b) in &self.spans {
+            let (a, b) = (a.max(from), b.min(now));
+            if b <= a {
+                continue;
+            }
+            if acc + (b - a) >= secs {
+                return Some(a + (secs - acc));
+            }
+            acc += b - a;
+        }
+        None
+    }
+}
+
+fn panel_label(id: &str, spec: &crate::panel::Spec) -> String {
+    format!("panel {}", spec.title.clone().unwrap_or_else(|| id.replace('_', " ")))
+}
+
+/// What the pane retires by itself (the design's lifetime table): a finished helper's
+/// panels once the user looked or after 10 minutes; the main agent's progress bar after
+/// 15 (stale) and 30 (gone) minutes of work without a new value; its phase line once the
+/// plan is all done or the goal changed; its pictures after 30 minutes of work unchanged
+/// or a new goal (to Artifacts). `pin` keeps a panel. `mtime(path)` is a picture's.
+pub fn retired(s: &Session, now: f64, seen_at: Option<f64>, mtime: &dyn Fn(&str) -> f64) -> Vec<Retired> {
+    use crate::panel::Kind;
+    let mut out = Vec::new();
+    let work = Work::of(s, now);
+    let seen = s.seen(seen_at);
+    for a in s.helpers() {
+        let Some(stopped) = a.stopped else { continue };
+        let looked = seen.filter(|t| *t > stopped);
+        let at = match (looked, now - stopped > HELPER_PANEL_SECS) {
+            (Some(t), true) => t.min(stopped + HELPER_PANEL_SECS),
+            (Some(t), false) => t,
+            (None, true) => stopped + HELPER_PANEL_SECS,
+            (None, false) => continue,
+        };
+        for (id, spec) in crate::panel::declared(&a.fields, &a.set_at).into_iter().filter(|(_, sp)| !sp.pin && !sp.group) {
+            let how = if spec.kind == Kind::Image { Retire::ToArtifacts } else { Retire::Gone };
+            out.push(Retired { owner: a.id.clone(), id: id.clone(), how, at, label: format!("{}'s {}", a.short_name(), panel_label(&id, &spec)) });
+        }
+    }
+    let m = s.main();
+    let goal_at = m.set_at.get("goal").copied();
+    if let (Some(text), Some(&at)) = (m.text("progress"), m.set_at.get("progress")) {
+        let label = format!("progress \"{}\"", text.split('|').next().unwrap_or(text).trim());
+        if let Some(t) = work.after(at, PROGRESS_GONE_SECS, now) {
+            out.push(Retired { owner: m.id.clone(), id: "progress".into(), how: Retire::Gone, at: t, label });
+        } else if let Some(t) = work.after(at, PROGRESS_STALE_SECS, now) {
+            out.push(Retired { owner: m.id.clone(), id: "progress".into(), how: Retire::Stale, at: t, label });
+        }
+    }
+    if let (Some(text), Some(&at)) = (m.text("phase"), m.set_at.get("phase")) {
+        let (plan, _) = m.plan();
+        let plan_done = (!plan.is_empty() && plan.iter().all(|i| i.mark == Mark::Done)).then(|| m.set_at.get("plan").copied().unwrap_or(at).max(at));
+        let new_goal = goal_at.filter(|g| *g > at);
+        if let Some(t) = plan_done.into_iter().chain(new_goal).reduce(f64::min) {
+            let (steps, cur) = format::phase(text);
+            let name = cur.and_then(|c| steps.get(c).cloned()).unwrap_or_else(|| text.to_string());
+            out.push(Retired { owner: m.id.clone(), id: "phase".into(), how: Retire::Gone, at: t, label: format!("phase \"{name}\"") });
+        }
+    }
+    for (id, spec) in crate::panel::declared(&m.fields, &m.set_at).into_iter().filter(|(_, sp)| sp.kind == Kind::Image && !sp.pin && !sp.group) {
+        let key = format!("x.{id}");
+        let value: Option<Vec<String>> = m.fields.get(&key).map(|f| match f {
+            crate::format::Field::Text(t) => vec![t.clone()],
+            crate::format::Field::List(l) => l.clone(),
+        });
+        let changed = crate::panel::pictures(&spec, value.as_deref())
+            .iter()
+            .map(|(_, p)| mtime(p))
+            .chain(m.set_at.get(&key).copied())
+            .chain(m.set_at.get(&format!("panel.{id}")).copied())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let by_work = work.after(changed, PICTURE_SECS, now);
+        let by_goal = goal_at.filter(|g| *g > changed);
+        if let Some(t) = by_work.into_iter().chain(by_goal).reduce(f64::min) {
+            out.push(Retired { owner: m.id.clone(), id: id.clone(), how: Retire::ToArtifacts, at: t, label: panel_label(&id, &spec) });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,5 +332,92 @@ mod tests {
     fn a_tick_moves_the_plans_time() {
         let s = Session::from_events("s", &[st(1.0, MAIN, "plan:\n- [>] a\n- [ ] b"), st(5.0, MAIN, "done: a")]);
         assert_eq!(s.main().set_at.get("plan"), Some(&5.0));
+    }
+
+    fn steps(from: f64, to: f64, every: f64) -> Vec<Event> {
+        let mut v = Vec::new();
+        let mut t = from;
+        while t <= to {
+            v.push(ev(t, MAIN, "command", json!({"summary": "x", "ok": true})));
+            t += every;
+        }
+        v
+    }
+    fn how(r: &[Retired], owner: &str, id: &str) -> Option<Retire> {
+        r.iter().find(|x| x.owner == owner && x.id == id).map(|x| x.how)
+    }
+    fn no_mtime(_: &str) -> f64 {
+        0.0
+    }
+
+    #[test]
+    fn helper_panel_goes_after_owner_looked_or_10_min() {
+        let evs = [start(1.0, "h1", "lane"), st(2.0, "h1", "panel dl: bars\ndl: a 40%\npanel shot: image /w/s.png"), stop(100.0, "h1")];
+        let s = Session::from_events("s", &evs);
+        assert!(retired(&s, 150.0, None, &no_mtime).is_empty(), "still fresh");
+        let r = retired(&s, 150.0, Some(120.0), &no_mtime);
+        assert_eq!((how(&r, "h1", "dl"), how(&r, "h1", "shot")), (Some(Retire::Gone), Some(Retire::ToArtifacts)));
+        assert_eq!(r[0].at, 120.0);
+        let r = retired(&s, 701.0, None, &no_mtime);
+        assert_eq!((how(&r, "h1", "dl"), r[0].at), (Some(Retire::Gone), 700.0));
+        // seen before it stopped doesn't count
+        assert!(retired(&s, 150.0, Some(50.0), &no_mtime).is_empty());
+    }
+
+    #[test]
+    fn main_progress_stale_at_15_gone_at_30_min_of_work() {
+        let mut evs = vec![st(0.0, MAIN, "progress: 2/5 steps")];
+        evs.extend(steps(10.0, 2000.0, 60.0));
+        let s = Session::from_events("s", &evs);
+        assert!(how(&retired(&s, 800.0, None, &no_mtime), MAIN, "progress").is_none());
+        assert_eq!(how(&retired(&s, 1000.0, None, &no_mtime), MAIN, "progress"), Some(Retire::Stale));
+        let r = retired(&s, 1900.0, None, &no_mtime);
+        assert_eq!(how(&r, MAIN, "progress"), Some(Retire::Gone));
+        assert!(r[0].label.contains("2/5 steps"), "{r:?}");
+        // an idle night retires nothing: no steps, no aging
+        let s = Session::from_events("s", &[st(0.0, MAIN, "progress: 2/5 steps"), ev(5.0, MAIN, "command", json!({"summary": "x", "ok": true}))]);
+        assert!(retired(&s, 40000.0, None, &no_mtime).is_empty());
+    }
+
+    #[test]
+    fn main_phase_goes_when_plan_done_or_goal_changes() {
+        let s = Session::from_events("s", &[st(1.0, MAIN, "goal: g\nphase: a > [b]\nplan: [x] a; [>] b")]);
+        assert!(retired(&s, 5.0, None, &no_mtime).is_empty());
+        let mut s1 = s.clone();
+        s1.apply(&st(2.0, MAIN, "done: b"));
+        assert_eq!(how(&retired(&s1, 5.0, None, &no_mtime), MAIN, "phase"), Some(Retire::Gone));
+        let mut s2 = s.clone();
+        s2.apply(&st(3.0, MAIN, "goal: another"));
+        assert_eq!(how(&retired(&s2, 5.0, None, &no_mtime), MAIN, "phase"), Some(Retire::Gone));
+    }
+
+    #[test]
+    fn main_picture_moves_to_artifacts_after_30_min_of_work_unchanged() {
+        let mut evs = vec![st(0.0, MAIN, "panel look: image /w/a.png \"the look\"")];
+        evs.extend(steps(10.0, 4000.0, 60.0));
+        let s = Session::from_events("s", &evs);
+        assert!(how(&retired(&s, 1700.0, None, &no_mtime), MAIN, "look").is_none());
+        assert_eq!(how(&retired(&s, 1900.0, None, &no_mtime), MAIN, "look"), Some(Retire::ToArtifacts));
+        // a new file (mtime) or a re-post keeps it up
+        assert!(how(&retired(&s, 1900.0, None, &|_| 1000.0), MAIN, "look").is_none());
+        let mut s2 = s.clone();
+        s2.apply(&st(1000.0, MAIN, "look: /w/b.png"));
+        assert!(how(&retired(&s2, 1900.0, None, &no_mtime), MAIN, "look").is_none());
+        // a new goal retires it at once
+        let mut s3 = Session::from_events("s", &[st(0.0, MAIN, "panel look: image /w/a.png")]);
+        s3.apply(&st(5.0, MAIN, "goal: next thing"));
+        assert_eq!(how(&retired(&s3, 6.0, None, &no_mtime), MAIN, "look"), Some(Retire::ToArtifacts));
+    }
+
+    #[test]
+    fn pinned_panel_never_retires() {
+        let mut evs = vec![st(0.0, MAIN, "panel look: image /w/a.png pin \"the look\"\nprogress: 1/9 x"), start(1.0, "h1", "lane"), st(2.0, "h1", "panel p: image /w/p.png pin"), stop(3.0, "h1")];
+        evs.extend(steps(10.0, 4000.0, 60.0));
+        let s = Session::from_events("s", &evs);
+        let r = retired(&s, 3900.0, Some(3800.0), &no_mtime);
+        assert!(how(&r, MAIN, "look").is_none() && how(&r, "h1", "p").is_none(), "{r:?}");
+        assert_eq!(how(&r, MAIN, "progress"), Some(Retire::Gone));
+        let spec = crate::panel::parse_spec("image /w/a.png pin \"t\"");
+        assert!(spec.pin && spec.args == ["/w/a.png"], "{spec:?}");
     }
 }

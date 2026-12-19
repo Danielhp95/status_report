@@ -157,7 +157,8 @@ fn ask(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     if !tail.is_empty() {
         body.push(Line::from(tail));
     }
-    let lines = card("? needs you", "", body, width, t.gold, Style::default().fg(t.bg).bg(t.gold).add_modifier(Modifier::BOLD));
+    let right = if a.answered { "you replied · answered?" } else { "" };
+    let lines = card("? needs you", right, body, width, t.gold, Style::default().fg(t.bg).bg(t.gold).add_modifier(Modifier::BOLD));
     let n = lines.len();
     Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 250, fill: false })
 }
@@ -249,7 +250,9 @@ fn progress(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
             if p.live {
                 info.push(Span::styled(" (live)", st(t.dim)));
             }
-            if let Some(s) = p.stale_s {
+            if p.retired_stale {
+                info.push(Span::styled("  stale", st(t.dim)));
+            } else if let Some(s) = p.stale_s {
                 info.push(Span::styled(format!("  as of {} ago", ago(s)), st(t.gold)));
             }
             if let Some(e) = &p.eta {
