@@ -12,7 +12,8 @@ its arguments. Then, typed into the client as kitty would send them:
 2. a click on picture a: xdg-open gets a.png, focus goes back to the left pane
    (`last-pane`), and the set stays drawn though the click marked it seen; a click
    on the set's own row closes it;
-3. a click on the doc's row: xdg-open gets the doc's path, focus goes back;
+3. a click on the doc's row: xdg-open gets the doc's path, focus goes back; a
+   right-click pages it in a popup;
 4. a click on the page's row: xdg-open gets its URL;
 5. a click on the commit's row: nothing opens, the footer says why.
 
@@ -53,7 +54,7 @@ try:
     os.chmod(os.path.join(fakebin, "xdg-open"), 0o755)
     doc = os.path.join(work, "RANKED.md")
     with open(doc, "w") as f:
-        f.write("# ranked\n")
+        f.write("# Only-in-the-file marker\n")
     pics = {k: os.path.join(work, f"header-{k}.png") for k in "abc"}
     for p in pics.values():
         png(p, 390, 200)
@@ -182,6 +183,14 @@ try:
     press(0, 12, r)
     check("3. a click on the doc's row opens the doc", log().strip().endswith(os.path.realpath(doc)), log())
     check("3. focus goes back", active() == left[0], f"active {active()}, left {left[0]}")
+
+    mark = len(out)
+    press(2, 12, r)
+    time.sleep(1.5)
+    sent = bytes(out[mark:])
+    check("3. a right-click on the doc pages it read-only in a popup", b"Only-in-the-file" in sent and log().count("\n") == 2, repr(sent[-300:]))
+    os.write(fd, b"q")
+    time.sleep(0.8)
 
     r, line = row_of("Search ranking options")
     press(0, 12, r)
