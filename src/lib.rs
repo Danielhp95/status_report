@@ -12,6 +12,7 @@ pub mod fresh;
 pub mod gloss;
 pub mod graphics;
 pub mod hooks;
+pub mod input;
 pub mod host;
 pub mod kitty;
 pub mod model;
