@@ -60,7 +60,7 @@ fn main() {
     let v = ViewState { now, ..Default::default() };
     time("viewmodel::build", 200, || agent_status::viewmodel::build(&s, &v));
     let vm = agent_status::viewmodel::build(&s, &v);
-    println!("history: {} entries", vm.history.len());
+    println!("since: {} new, {} older; {} artifact sets", vm.since.len(), vm.older.len(), vm.artifacts.len());
     let late = ViewState { now: now + 1e9, ..Default::default() };
     time("viewmodel::build, much later", 200, || agent_status::viewmodel::build(&s, &late));
     let theme = Theme::default();

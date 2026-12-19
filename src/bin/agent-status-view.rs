@@ -154,6 +154,8 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     let mut last_fs = Instant::now() - Duration::from_secs(10);
     let mut fs_cache: (Option<agent_status::render::WatchTail>, Option<f64>) = (None, None);
     let mut prefs: Option<String> = None;
+    // rows "since you looked" can scroll through, as last drawn
+    let mut scroll_len = 0usize;
     let mut last_poll = Instant::now();
 
     let result = loop {
@@ -197,9 +199,11 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
             if let Err(e) = terminal.draw(|f| {
                 let area = f.area();
                 if classic {
+                    scroll_len = agent_status::gloss::since_len(&agent_status::viewmodel::build(&w.session, &v));
                     render::draw(f.buffer_mut(), area, &w.session, &v, &theme)
                 } else {
                     let vm = agent_status::viewmodel::build(&w.session, &v);
+                    scroll_len = agent_status::gloss::since_len(&vm);
                     let (lines, places) = agent_status::gloss::render(&vm, scroll, frame, area.width as usize, area.height as usize, &theme, pictures.graphics.as_ref());
                     for (i, line) in lines.iter().enumerate() {
                         f.buffer_mut().set_line(area.x, area.y + i as u16, line, area.width);
@@ -223,9 +227,8 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                 KeyCode::Char('q') | KeyCode::Esc => break Ok(()),
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break Ok(()),
                 KeyCode::Char('j') | KeyCode::Down => {
-                    // the rendered list is this conversation's history plus the earlier one's
-                    let len = w.session.history.len() + w.previous.as_ref().map_or(0, |p| p.history.len() + 1);
-                    scroll = (scroll + 1).min(len.saturating_sub(1));
+                    // since you looked, then the older rows and the earlier conversation's
+                    scroll = (scroll + 1).min(scroll_len.saturating_sub(1));
                     dirty = true;
                 }
                 KeyCode::Char('k') | KeyCode::Up => {

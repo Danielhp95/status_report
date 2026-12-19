@@ -4,8 +4,8 @@
 //! rex block).
 
 use crate::format::{self, Field, Mark};
-use crate::model::{Agent, HistKind, MAIN, Session, State};
-use crate::render::{FLASH_SECS, NEW_SECS, ViewState};
+use crate::model::{Agent, MAIN, Session, State};
+use crate::render::ViewState;
 use serde::Serialize;
 
 /// The view model's version, `v` in its JSON (`agent-status snapshot`): bumped when a
@@ -46,9 +46,6 @@ pub struct ViewModel {
     pub calls: Vec<String>,
     pub facts: Vec<String>,
     pub plots: Vec<Plot>,
-    pub activity: Option<Activity>,
-    pub history: Vec<Hist>,
-    pub previous_history: Vec<Hist>,
     /// How the user wants the pane arranged.
     pub layout: Layout,
     /// Panels the agents declared (`panel id: kind …`), and own keys `layout:`/`show:` name.
@@ -206,9 +203,18 @@ pub fn layout_of(m: &Agent, prefs: Option<&str>) -> Layout {
             rows.push(row);
         }
     }
+    // history became "since you looked", and activity is gone: an old layout still draws
+    for r in rows.iter_mut() {
+        for c in r.iter_mut() {
+            *c = c.split('+').filter(|n| *n != "activity").map(|n| if n == "history" { "since" } else { n }).collect::<Vec<_>>().join("+");
+        }
+        r.retain(|c| !c.is_empty());
+    }
+    rows.retain(|r| !r.is_empty());
     let mut show: Vec<String> = names_in(&rows);
     for n in format::names(m.text("show").unwrap_or("")).into_iter().chain(pick(p.set.get("show"))) {
-        if !show.contains(&n) {
+        let n = if n == "history" { "since".to_string() } else { n };
+        if n != "activity" && !show.contains(&n) {
             show.push(n.clone());
             rows.push(vec![n]);
         }
@@ -216,7 +222,7 @@ pub fn layout_of(m: &Agent, prefs: Option<&str>) -> Layout {
     let session_show = format::names(m.text("show").unwrap_or(""));
     let mut hide: Vec<String> = Vec::new();
     for n in format::names(m.text("hide").unwrap_or("")).into_iter().chain(pick(p.set.get("hide")).into_iter().filter(|n| !session_show.contains(n))) {
-        if !hide.contains(&n) && !matches!(n.as_str(), "now" | "ask" | "header") {
+        if !hide.contains(&n) && !matches!(n.as_str(), "now" | "ask" | "header" | "history" | "activity") {
             hide.push(n);
         }
     }
@@ -331,7 +337,7 @@ pub fn panels_of(s: &Session, layout: &Layout, now: f64, retired: &[crate::fresh
     let gone = |a: &Agent, id: &str| retired.iter().any(|r| r.owner == a.id && r.id == id && r.how != crate::fresh::Retire::Stale);
     let declared = crate::panel::declared(&m.fields, &m.set_at);
     for (id, spec) in &declared {
-        if !gone(m, id) {
+        if !gone(m, id) && !spec.group {
             panels.push(panel_of(m, "", id, spec, now));
         }
     }
@@ -343,7 +349,7 @@ pub fn panels_of(s: &Session, layout: &Layout, now: f64, retired: &[crate::fresh
     }
     for a in s.helpers() {
         for (id, spec) in crate::panel::declared(&a.fields, &a.set_at) {
-            if !gone(a, &id) {
+            if !gone(a, &id) && !spec.group {
                 panels.push(panel_of(a, &a.short_name(), &id, &spec, now));
             }
         }
@@ -522,26 +528,6 @@ pub struct Plot {
     pub caption: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq)]
-pub struct Activity {
-    pub buckets: Vec<u32>,
-    pub bucket_s: f64,
-    pub calls: u64,
-    pub failures: u64,
-    pub recent: Vec<Cmd>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, PartialEq)]
-pub struct Hist {
-    pub age_s: f64,
-    pub who: String,
-    /// note | state | ask | plan_done | phase | agent | failure
-    pub kind: String,
-    pub text: String,
-    pub unseen: bool,
-    pub flash: bool,
-}
-
 fn state_word(s: State) -> &'static str {
     match s {
         State::Working => "working",
@@ -569,20 +555,6 @@ fn who(a: &Agent) -> String {
 
 fn fmt_num(x: f64) -> String {
     if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x:.1}") }
-}
-
-fn hist_kind(k: &HistKind) -> &'static str {
-    match k {
-        HistKind::Note => "note",
-        HistKind::Call => "call",
-        HistKind::State => "state",
-        HistKind::Ask => "ask",
-        HistKind::PlanDone => "plan_done",
-        HistKind::Phase => "phase",
-        HistKind::Agent => "agent",
-        HistKind::Failure => "failure",
-        HistKind::Divider => "divider",
-    }
 }
 
 /// Artifacts for the view: the session's sets, and the pictures the pane retired from panels.
@@ -666,7 +638,7 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         elapsed_s: s.first_ts.map(|f| now - f),
         last_post_age_s: m.last_post.map(|p| now - p),
         quiet_s: last_activity.filter(|a| !idle && state == State::Working && now - a > QUIET_SECS).map(|a| now - a),
-        active_agents: s.helpers().filter(|a| a.running()).count() + usize::from(!s.idle() && state == State::Working),
+        active_agents: s.helpers().filter(|a| a.running()).count() + usize::from(!s.idle()),
         last_step_s: s.agents.values().filter_map(|a| a.commands.back().map(|c| c.ts)).reduce(f64::max).map(|t| (now - t).max(0.0)),
         failure: s
             .agents
@@ -905,43 +877,6 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         })
         .collect();
 
-    let calls_n: u64 = s.agents.values().map(|a| a.tool_count).sum();
-    let activity = (calls_n > 0).then(|| {
-        let bucket = (span / 20.0).clamp(5.0, 300.0);
-        let mut recent: Vec<(&Agent, &crate::model::Command)> = s.agents.values().flat_map(|a| a.commands.iter().map(move |c| (a, c))).collect();
-        recent.sort_by(|x, y| y.1.ts.total_cmp(&x.1.ts));
-        Activity {
-            buckets: s.activity(now, 20, bucket),
-            bucket_s: bucket,
-            calls: calls_n,
-            failures: s.agents.values().map(|a| a.failures).sum(),
-            recent: recent.into_iter().take(4).map(|(a, c)| Cmd { who: who(a), summary: c.summary.clone(), ok: c.ok, age_s: now - c.ts }).collect(),
-        }
-    });
-
-    let hist = |sess: &Session, fresh: bool| -> Vec<Hist> {
-        let mut items: Vec<_> = sess
-            .history
-            .iter()
-            .filter(|h| h.agent == MAIN || !matches!(h.kind, HistKind::PlanDone | HistKind::State | HistKind::Phase))
-            .collect();
-        items.sort_by(|a, b| b.ts.total_cmp(&a.ts));
-        items
-            .into_iter()
-            .map(|h| {
-                let age = now - h.ts;
-                Hist {
-                    age_s: age,
-                    who: if h.agent == MAIN || h.kind == HistKind::Agent { String::new() } else { sess.agents.get(&h.agent).map(|a| a.short_name()).unwrap_or_default() },
-                    kind: hist_kind(&h.kind).into(),
-                    text: h.text.clone(),
-                    unseen: fresh && seen.is_none_or(|x| h.ts > x) && age < NEW_SECS,
-                    flash: fresh && age < FLASH_SECS,
-                }
-            })
-            .collect()
-    };
-
     ViewModel {
         v: VERSION,
         now,
@@ -968,8 +903,6 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         layout,
         panels,
         plots,
-        activity,
-        history: hist(s, true),
         agents_earlier,
         artifacts: artifact_rows(s, &retired, seen, now),
         since: since_rows.0,
@@ -991,7 +924,6 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
             r.sort_by(|a, b| a.age_s.total_cmp(&b.age_s));
             r
         },
-        previous_history: v.previous.as_ref().map(|p| hist(p, false)).unwrap_or_default(),
     }
 }
 
@@ -1041,7 +973,8 @@ mod tests {
         let prefs = "show: agents\nhide: notes\n".to_string();
         let vm = build(&s, &ViewState { now: 10.0, prefs: Some(prefs), ..Default::default() });
         assert_eq!(vm.layout.show, vec!["tests", "plan", "agents"]);
-        assert_eq!(vm.layout.hide, vec!["activity", "history", "notes"]);
+        // hiding the old activity and history sections hides nothing now
+        assert_eq!(vm.layout.hide, vec!["notes"]);
         assert_eq!(vm.panels.len(), 1);
         assert_eq!((vm.panels[0].id.as_str(), vm.panels[0].lines.clone()), ("tests", vec!["41/43 passing".to_string()]));
         // an unshown custom key is still a fact
@@ -1049,8 +982,10 @@ mod tests {
         // the session can bring back what the prefs hide
         let s2 = Session::from_events("s", &[st(1.0, MAIN, "show: notes")]);
         let vm = build(&s2, &ViewState { now: 10.0, prefs: Some("hide: notes, activity".into()), ..Default::default() });
-        assert_eq!(vm.layout.hide, vec!["activity"]);
+        assert!(vm.layout.hide.is_empty());
         assert_eq!(vm.layout.show, vec!["notes"]);
+        let s3 = Session::from_events("s", &[st(1.0, MAIN, "layout: now | history; activity")]);
+        assert_eq!(build(&s3, &ViewState { now: 10.0, ..Default::default() }).layout.rows, vec![vec!["now".to_string(), "since".to_string()]]);
     }
 
     #[test]

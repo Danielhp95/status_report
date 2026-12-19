@@ -18,7 +18,8 @@ pub const TEXT_KEYS: &[&str] = &[
 const EMPTY_WORDS: &[&str] = &["none", "no", "n/a", "na", "nothing", "-", "null", "nil", "(none)"];
 const CLEAR_ON_EMPTY: &[&str] = &["ask", "question", "hypothesis", "watch", "progress", "phase", "show", "hide", "layout"];
 /// The pane's sections, by the names `show:` and `hide:` use.
-pub const SECTIONS: &[&str] = &["progress", "watch", "plan", "investigation", "agents", "notes", "activity", "history"];
+/// `activity` and `history` are old names: accepted, `history` drawn as `since`.
+pub const SECTIONS: &[&str] = &["progress", "watch", "plan", "investigation", "agents", "artifacts", "since", "notes", "activity", "history"];
 const SECTION_ALIASES: &[(&str, &str)] = &[
     ("finding", "investigation"),
     ("findings", "investigation"),
@@ -33,8 +34,13 @@ const SECTION_ALIASES: &[(&str, &str)] = &[
     ("log", "watch"),
     ("logs", "watch"),
     ("tail", "watch"),
-    ("decisions", "notes"),
-    ("calls", "notes"),
+    ("decisions", "since"),
+    ("calls", "since"),
+    ("since_you_looked", "since"),
+    ("news", "since"),
+    ("artifact", "artifacts"),
+    ("outputs", "artifacts"),
+    ("made", "artifacts"),
     ("facts", "notes"),
     ("plots", "notes"),
     ("todo", "plan"),
@@ -666,7 +672,7 @@ mod tests {
         assert_eq!(p.set["hide"], Field::Text("activity".into()));
         assert_eq!(parse("hide: none\n").clear, vec!["hide"]);
         assert_eq!(names("Tests, the plan; Activity and helpers"), vec!["tests", "plan", "activity", "agents"]);
-        assert_eq!(names("findings, log, decisions, todo"), vec!["investigation", "watch", "notes", "plan"]);
+        assert_eq!(names("findings, log, decisions, todo"), vec!["investigation", "watch", "since", "plan"]);
     }
 
     #[test]

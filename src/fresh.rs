@@ -34,11 +34,27 @@ fn same_work(a: &str, b: &str) -> bool {
         return false;
     }
     let (short, long) = if wa.len() <= wb.len() { (&wa, &wb) } else { (&wb, &wa) };
-    short.iter().all(|w| long.contains(w)) || (wa.len() >= 3 && wb.len() >= 3 && wa[..3] == wb[..3])
+    let shared = short.iter().filter(|w| long.contains(w)).count();
+    shared == short.len()
+        || (wa.len() >= 3 && wb.len() >= 3 && wa[..3] == wb[..3])
+        // most of the shorter name, three words at least: "Fix the 4 sheet bugs (+ design)"
+        // and "Fix the 4 sheet viewer bugs"
+        || (shared >= 3 && shared * 3 >= short.len() * 2)
+}
+
+/// How much two names share: shared words over all their words.
+fn overlap(a: &str, b: &str) -> f64 {
+    let (wa, wb) = (words(a), words(b));
+    let shared = wa.iter().filter(|w| wb.contains(w)).count();
+    let all = wa.len() + wb.len() - shared;
+    if all == 0 { 0.0 } else { shared as f64 / all as f64 }
 }
 
 /// A helper's own words on what it is doing: its `doing`, else its last note.
 fn line_of(a: &Agent) -> Option<String> {
+    if a.stopped.is_some() {
+        return result_of(a);
+    }
     a.text("doing").map(str::to_string).or_else(|| a.last_note.clone())
 }
 
@@ -72,14 +88,17 @@ pub fn backing(s: &Session, now: f64) -> Vec<Option<Backing>> {
     }
     for (h, a) in helpers.iter().enumerate().filter(|(h, _)| !bound[*h]) {
         let name = a.display_name();
-        let hits: Vec<usize> = items
+        let hits: Vec<(usize, f64)> = items
             .iter()
             .enumerate()
             .filter(|(_, it)| format::plan_item_label(&it.text).1.is_none() && same_work(&name, format::plan_item_label(&it.text).0))
-            .map(|(i, _)| i)
+            .map(|(i, it)| (i, overlap(&name, format::plan_item_label(&it.text).0)))
             .collect();
-        if hits.len() == 1 {
-            cands[hits[0]].push(h);
+        // the one item it shares the most words with; a tie backs neither
+        let best = hits.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
+        let top: Vec<usize> = hits.iter().filter(|x| x.1 >= best - 1e-9).map(|x| x.0).collect();
+        if top.len() == 1 {
+            cands[top[0]].push(h);
         }
     }
     items
@@ -343,26 +362,28 @@ pub fn since(s: &Session, seen: Option<f64>, retired: &[Retired]) -> (Vec<SinceI
         all.push(SinceItem { ts: h.ts, agent: h.agent.clone(), kind, text: h.text.clone() });
     }
     for a in s.helpers() {
-        if let Some(stopped) = a.stopped {
-            let text = match result_of(a) {
-                Some(r) => format!("{}: {r}", a.display_name()),
-                None => format!("{} finished", a.display_name()),
-            };
+        // a helper that finished with nothing to say says nothing here
+        if let (Some(stopped), Some(r)) = (a.stopped, result_of(a)) {
+            let text = format!("{}: {r}", a.display_name());
             all.push(SinceItem { ts: stopped, agent: a.id.clone(), kind: "result", text });
         }
     }
     for x in s.artifacts.iter().filter(|x| matches!(x.kind, crate::artifacts::ArtKind::Merge | crate::artifacts::ArtKind::Push) || x.what.as_deref() == Some("pushed")) {
-        let verb = match (x.kind, x.what.as_deref()) {
-            (crate::artifacts::ArtKind::Merge, Some("pushed")) => "merged and pushed",
-            (crate::artifacts::ArtKind::Merge, _) => "merged",
-            _ => "pushed",
+        let pushed = if x.what.as_deref() == Some("pushed") { ", pushed" } else { "" };
+        let text = match x.kind {
+            crate::artifacts::ArtKind::Merge if x.name.starts_with("Merge") => format!("{} ({}{pushed})", x.name, x.target),
+            crate::artifacts::ArtKind::Merge => format!("merged: {} ({}{pushed})", x.name, x.target),
+            _ => format!("pushed: {} ({})", x.name, x.target),
         };
-        all.push(SinceItem { ts: x.ts, agent: x.agent.clone(), kind: "merge", text: format!("{verb}: {} ({})", x.name, x.target) });
+        all.push(SinceItem { ts: x.ts, agent: x.agent.clone(), kind: "merge", text });
     }
     for r in retired.iter().filter(|r| r.how != Retire::Stale) {
         let to = if r.how == Retire::ToArtifacts { " → Artifacts" } else { "" };
         all.push(SinceItem { ts: r.at, agent: r.owner.clone(), kind: "retired", text: format!("retired {}{to}", r.label) });
     }
+    // a helper's result says its item is done: the tick that follows it says nothing new
+    let results: Vec<(f64, String)> = s.helpers().filter(|a| a.stopped.is_some() && result_of(a).is_some()).map(|a| (a.stopped.unwrap_or(0.0), a.display_name())).collect();
+    all.retain(|it| it.kind != "plan_done" || !results.iter().any(|(ts, name)| (it.ts - ts).abs() <= 600.0 && same_work(name, it.text.trim_start_matches("✓ "))));
     // newest first; at the same time, the later written first
     let mut idx: Vec<usize> = (0..all.len()).collect();
     idx.sort_by(|a, b| all[*b].ts.total_cmp(&all[*a].ts).then(b.cmp(a)));
@@ -431,6 +452,19 @@ mod tests {
     }
 
     #[test]
+    fn most_of_the_words_match() {
+        let s = Session::from_events(
+            "s",
+            &[
+                st(1.0, MAIN, "plan:\n- [x] Bug hunts: library (7), tests+builds (10), sheet viewer (4)\n- [>] Fix the 4 sheet bugs (+ design 15, shots)\n- [>] Fix the 10 test bugs"),
+                start(2.0, "h1", "Fix the 4 sheet viewer bugs"),
+            ],
+        );
+        let b = backing(&s, 10.0);
+        assert!(b[0].is_none() && matches!(b[1], Some(Backing::Running { .. })) && b[2].is_none(), "{b:?}");
+    }
+
+    #[test]
     fn explicit_arrow_wins() {
         let s = Session::from_events(
             "s",
@@ -447,9 +481,12 @@ mod tests {
     fn ambiguous_or_missing_match_backs_nothing() {
         let s = Session::from_events(
             "s",
-            &[st(1.0, MAIN, "plan:\n- [>] Fix search tests\n- [>] Fix search tests again\n- [ ] Write README"), start(2.0, "h1", "fix search tests")],
+            &[st(1.0, MAIN, "plan:\n- [>] Fix search tests: unit\n- [>] Fix search tests: e2e\n- [ ] Write README"), start(2.0, "h1", "fix search tests")],
         );
         assert_eq!(backing(&s, 10.0), vec![None, None, None]);
+        // the item it names exactly wins over one that only contains its words
+        let s = Session::from_events("s", &[st(1.0, MAIN, "plan:\n- [>] Fix search tests\n- [>] Fix search tests again"), start(2.0, "h1", "fix search tests")]);
+        assert!(backing(&s, 10.0)[0].is_some() && backing(&s, 10.0)[1].is_none());
     }
 
     #[test]

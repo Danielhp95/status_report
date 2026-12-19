@@ -221,7 +221,7 @@ fn table_lines(p: &crate::viewmodel::Panel, iw: usize, t: &Theme) -> Vec<Line<'s
 }
 
 /// Pictures side by side when there's room (each at least 14 cells), else stacked.
-fn image_lines(p: &crate::viewmodel::Panel, iw: usize, cx: &Cx, out: &mut Vec<Placement>) -> Vec<Line<'static>> {
+pub(super) fn image_lines(p: &crate::viewmodel::Panel, iw: usize, cx: &Cx, out: &mut Vec<Placement>) -> Vec<Line<'static>> {
     let t = cx.t;
     let n = p.images.len().max(1);
     let gap = 2;
@@ -283,6 +283,6 @@ pub(super) fn panel(p: &crate::viewmodel::Panel, width: usize, cx: &Cx, out: &mu
     let lines = section(&p.title.to_uppercase(), &format!("{} ago", ago(p.age_s)), body, width, t);
     // a picture is never cut; other panels keep their first lines
     let n = if p.kind == Kind::Image { lines.len() } else { lines.len().min(6) };
-    Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 220, fill: false }
+    Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 220, fill: false, shed: None }
 }
 

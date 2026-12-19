@@ -3,7 +3,7 @@
 //! ratatui Buffer, so the live view, `show` and the tests share it.
 
 use crate::format::{self, Mark, PlanItem};
-use crate::model::{Agent, HistKind, Session, State};
+use crate::model::{Agent, Session, State};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -652,8 +652,10 @@ fn fmt_num(x: f64) -> String {
     if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x:.1}") }
 }
 
-fn plan_section(m: &Agent, width: usize, t: &Theme) -> Option<Section> {
+fn plan_section(s: &Session, now: f64, width: usize, t: &Theme) -> Option<Section> {
+    let m = s.main();
     let (mut items, from_todos) = m.plan();
+    let backing = crate::fresh::backing(s, now);
     if items.is_empty() {
         return None;
     }
@@ -662,13 +664,36 @@ fn plan_section(m: &Agent, width: usize, t: &Theme) -> Option<Section> {
     }
     let done: Vec<&PlanItem> = items.iter().filter(|i| i.mark == Mark::Done).collect();
     let title = if from_todos { "PLAN (todo list)" } else { "PLAN" };
-    let mut lines = vec![rule(title, &format!("{}/{}", done.len(), items.len()), width, t)];
+    let drift = crate::fresh::plan_drift(s, m, now).map(|d| {
+        let n = d.finished_since.len();
+        let mut x = format!("touched {} ago", ago(d.touched_s));
+        if n > 0 {
+            x += &format!(" · {n} helper{} finished since", if n == 1 { "" } else { "s" });
+        }
+        x
+    });
+    let mut lines = vec![rule(title, &format!("{}/{}{}", done.len(), items.len(), drift.map(|d| format!(" · {d}")).unwrap_or_default()), width, t)];
     if !done.is_empty() {
         let last = done.last().unwrap();
         let text = if done.len() == 1 { clean(&last.text) } else { format!("{} done · last: {}", done.len(), clean(&last.text)) };
         lines.push(fit(Line::from(vec![Span::styled("✓ ", t.sage()), Span::styled(text, t.dim())]), width));
     }
-    for i in items.iter().filter(|i| i.mark != Mark::Done) {
+    for (i, b) in items.iter().zip(backing.iter().chain(std::iter::repeat(&None))).filter(|(i, _)| i.mark != Mark::Done) {
+        match b {
+            Some(crate::fresh::Backing::Unconfirmed { finished_s, line, .. }) => {
+                lines.extend(labelled(Span::styled("◐ ", t.sage()), &format!("{}  (finished {} ago, not yet confirmed)", i.text, ago(*finished_s)), t.fg(), width, 2));
+                if let Some(l) = line {
+                    lines.extend(labelled(Span::styled("    └ ", t.dim()), l, t.dim(), width, 2));
+                }
+                continue;
+            }
+            Some(crate::fresh::Backing::Running { age_s, steps_done, steps_total, .. }) => {
+                let steps = if *steps_total > 1 { format!("{steps_done}/{steps_total} · ") } else { String::new() };
+                lines.extend(labelled(Span::styled("▶ ", t.accent().add_modifier(Modifier::BOLD)), &format!("{}  (helper · {steps}{})", i.text, ago(*age_s)), t.bold(), width, 2));
+                continue;
+            }
+            None => {}
+        }
         let (g, gs, ts) = match i.mark {
             Mark::Doing => ("▶ ", t.accent().add_modifier(Modifier::BOLD), t.bold()),
             Mark::Blocked => ("■ ", t.error(), t.fg()),
@@ -824,41 +849,33 @@ fn extras(m: &Agent, facts: &[String], width: usize, t: &Theme) -> Option<Sectio
     Some(Section { lines, min, keep: 120, fill: false })
 }
 
-fn activity(s: &Session, now: f64, width: usize, t: &Theme) -> Option<Section> {
-    let calls: u64 = s.agents.values().map(|a| a.tool_count).sum();
-    if calls == 0 {
+fn artifacts_section(vm: &crate::viewmodel::ViewModel, width: usize, t: &Theme) -> Option<Section> {
+    if vm.artifacts.is_empty() {
         return None;
     }
-    let fails: u64 = s.agents.values().map(|a| a.failures).sum();
-    // 20 buckets over the session so far: 5 s each for a young session, up to 5 min.
-    let span = now - s.first_ts.unwrap_or(now);
-    let bucket = (span / 20.0).clamp(5.0, 300.0);
-    let spark = sparkline(&s.activity(now, 20, bucket).iter().map(|c| *c as f64).collect::<Vec<_>>());
-    let mut head = vec![
-        Span::styled(spark, t.accent()),
-        Span::styled(format!(" {calls} tool calls, last {}", ago(bucket * 20.0)), t.dim()),
-    ];
-    if fails > 0 {
-        head.push(Span::styled(format!(" · ✗ {fails} failed"), t.error()));
+    let new = vm.artifacts.iter().filter(|g| g.new).count();
+    let mut lines = vec![rule("ARTIFACTS", &format!("{} · {new} new", vm.artifacts.len()), width, t)];
+    for g in &vm.artifacts {
+        let dot = Span::styled(if g.new { "• " } else { "  " }, t.accent().add_modifier(Modifier::BOLD));
+        let who = if g.who.is_empty() { String::new() } else { format!("  {}", g.who) };
+        let tail = Span::styled(format!("{who}  {}{}", ago(g.age_s), if g.temporary { "  (tmp)" } else { "" }), t.dim());
+        if g.items.len() > 1 || g.title.is_some() {
+            let name = g.title.clone().unwrap_or_else(|| g.name.clone());
+            lines.push(fit(Line::from(vec![dot, Span::styled(format!("{name}: "), t.bold()), Span::styled(format!("{} items", g.items.len()), t.dim()), tail]), width));
+            for i in &g.items {
+                lines.push(fit(Line::from(vec![Span::raw("    "), Span::styled(clean(&i.target), t.dim())]), width));
+            }
+        } else if let Some(i) = g.items.first() {
+            let what = i.what.as_ref().map(|w| format!("  {w}")).unwrap_or_default();
+            let main = match i.kind.as_str() {
+                "commit" | "merge" | "push" => format!("{} {}", i.target, i.name),
+                "page" => i.name.clone(),
+                _ => i.target.clone(),
+            };
+            lines.push(fit(Line::from(vec![dot, Span::styled(format!("{:<8}", i.kind), t.dim()), Span::styled(clean(&main), t.fg()), Span::styled(clean(&what), t.dim()), tail]), width));
+        }
     }
-    let mut lines = vec![rule("ACTIVITY", "", width, t), fit(Line::from(head), width)];
-    // the last few commands of every agent
-    let mut recent: Vec<(&Agent, &crate::model::Command)> = s.agents.values().flat_map(|a| a.commands.iter().map(move |c| (a, c))).collect();
-    recent.sort_by(|x, y| y.1.ts.total_cmp(&x.1.ts));
-    for (a, c) in recent.into_iter().take(4) {
-        let (g, st) = if c.ok { ("  ", t.dim()) } else { ("✗ ", t.error()) };
-        let who = if a.id == crate::model::MAIN { String::new() } else { format!("{}: ", a.short_name()) };
-        lines.push(fit(
-            Line::from(vec![
-                Span::styled(format!("{:>4} ", ago(now - c.ts)), t.dim()),
-                Span::styled(g, st),
-                Span::styled(clean(&who), t.dim()),
-                Span::styled(clean(&c.summary), if c.ok { t.fg() } else { st }),
-            ]),
-            width,
-        ));
-    }
-    Some(Section { lines, min: 2, keep: 100, fill: false })
+    Some(Section { lines, min: 1, keep: 110, fill: false })
 }
 
 fn watch_section(v: &ViewState, idle: bool, width: usize, t: &Theme) -> Option<Section> {
@@ -885,62 +902,41 @@ fn watch_section(v: &ViewState, idle: bool, width: usize, t: &Theme) -> Option<S
     Some(Section { lines, min, keep: 210, fill: false })
 }
 
-/// The history from the scroll position, at most `limit` entries: only what can be on
-/// screen is drawn.
-fn history(s: &Session, v: &ViewState, limit: usize, width: usize, t: &Theme) -> Section {
-    let seen = s.seen(v.seen_at);
-    // A helper's plan ticks and state changes live in the agents panel; the history keeps
-    // its start, finish, notes and failures.
-    let mut items: Vec<_> = s
-        .history
+/// Since you looked, from the scroll position, at most `limit` rows.
+fn since_section(vm: &crate::viewmodel::ViewModel, scroll: usize, limit: usize, width: usize, t: &Theme) -> Section {
+    let divider = vm.older.first().is_some_and(|r| r.kind != "divider");
+    let rows: Vec<(Option<&crate::viewmodel::SinceRow>, bool)> = vm
+        .since
         .iter()
-        .filter(|h| h.kind != HistKind::Agent || s.order.len() <= 12)
-        .filter(|h| h.agent == crate::model::MAIN || !matches!(h.kind, HistKind::PlanDone | HistKind::State | HistKind::Phase))
+        .map(|r| (Some(r), true))
+        .chain(divider.then_some((None, false)))
+        .chain(vm.older.iter().map(|r| (Some(r), false)))
         .collect();
-    items.sort_by(|a, b| b.ts.total_cmp(&a.ts));
-    let total = items.len() + v.previous.as_ref().map_or(0, |p| p.history.len() + 1);
-    let start = v.scroll.min(total.saturating_sub(1));
-    let shown = start..start + limit;
-    let at = items.len();
-    let mut lines = vec![rule("HISTORY", "j/k", width, t)];
-    let mut all: Vec<Line<'static>> = Vec::new();
-    for h in items.into_iter().skip(start).take(limit) {
-        let age = v.now - h.ts;
-        let unseen = seen.is_none_or(|x| h.ts > x) && age < NEW_SECS;
-        let who = if h.agent == "main" || h.kind == HistKind::Agent { String::new() } else { format!("{}: ", s.agents.get(&h.agent).map(|a| a.short_name()).unwrap_or_default()) };
-        let base = match h.kind {
-            HistKind::Failure => t.error(),
-            HistKind::Ask => t.gold(),
-            HistKind::Note | HistKind::Phase | HistKind::State => t.fg(),
-            _ => t.dim(),
+    let start = scroll.min(rows.len().saturating_sub(1));
+    let right = if vm.since.is_empty() { "nothing new · j/k".to_string() } else { format!("{} · j/k", vm.since.len()) };
+    let mut lines = vec![rule("SINCE YOU LOOKED", &right, width, t)];
+    for (r, new) in rows.into_iter().skip(start).take(limit) {
+        let Some(r) = r.filter(|r| r.kind != "divider") else {
+            lines.push(rule(r.map_or("earlier", |r| r.text.as_str()), "", width, t));
+            continue;
         };
-        let mut style = if unseen { base } else { t.dim() };
-        if age < FLASH_SECS {
-            style = style.add_modifier(Modifier::REVERSED);
-        }
-        all.push(fit(
+        let style = match r.kind.as_str() {
+            _ if !new => t.dim(),
+            "failure" => t.error(),
+            "retired" => t.dim(),
+            _ => t.fg(),
+        };
+        let who = if r.who.is_empty() { String::new() } else { format!("{}: ", r.who) };
+        lines.push(fit(
             Line::from(vec![
-                Span::styled(if unseen { "• " } else { "  " }, t.accent().add_modifier(Modifier::BOLD)),
-                Span::styled(format!("{:>4} ", ago(age)), t.dim()),
-                Span::styled(clean(&format!("{who}{}", h.text)), style),
+                Span::styled(if new { "• " } else { "  " }, t.accent().add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{:>4} ", ago(r.age_s)), t.dim()),
+                Span::styled(clean(&format!("{who}{}", r.text)), style),
             ]),
             width,
         ));
     }
-    if let Some(prev) = &v.previous {
-        if shown.contains(&at) {
-            all.push(rule("earlier conversation", "", width, t));
-        }
-        let mut items: Vec<_> = prev.history.iter().collect();
-        items.sort_by(|a, b| b.ts.total_cmp(&a.ts));
-        let skip = start.saturating_sub(at + 1);
-        let take = (start + limit).saturating_sub(at + 1).saturating_sub(skip);
-        for h in items.into_iter().skip(skip).take(take) {
-            all.push(fit(Line::from(vec![Span::raw("  "), Span::styled(format!("{:>4} ", ago(v.now - h.ts)), t.dim()), Span::styled(clean(&h.text), t.dim())]), width));
-        }
-    }
-    lines.extend(all);
-    Section { lines, min: 4, keep: 90, fill: true }
+    Section { lines, min: 3, keep: 90, fill: true }
 }
 
 /// Every line of the view, exactly `height` of them.
@@ -956,14 +952,16 @@ pub fn view_lines(s: &Session, v: &ViewState, width: usize, height: usize, t: &T
     }
     let layout = crate::viewmodel::layout_of(m, v.prefs.as_deref());
     let (panels, facts) = crate::viewmodel::panels_of(s, &layout, v.now, &retired);
+    // what both looks share: artifacts and since you looked
+    let vm = crate::viewmodel::build(s, v);
     let mut named: Vec<(String, Option<Section>)> = vec![
         ("progress".into(), if gone("progress") && v.count.is_none() { None } else { progress_section(m, v.now, v.count, width, t) }),
         ("watch".into(), watch_section(v, s.idle(), width, t)),
-        ("plan".into(), plan_section(m, width, t)),
+        ("plan".into(), plan_section(s, v.now, width, t)),
         ("investigation".into(), investigation(m, width, t)),
         ("agents".into(), agents_section(s, v.now, width, t)),
         ("notes".into(), extras(m, &facts, width, t)),
-        ("activity".into(), activity(s, v.now, width, t)),
+        ("artifacts".into(), artifacts_section(&vm, width, t)),
     ];
     for c in &panels {
         let mut lines = vec![rule(&c.title.to_uppercase(), &format!("{} ago", ago(c.age_s)), width, t)];
@@ -1006,8 +1004,8 @@ pub fn view_lines(s: &Session, v: &ViewState, width: usize, height: usize, t: &T
             sections.extend(sec);
         }
     }
-    if !layout.hide.iter().any(|h| h == "history") {
-        sections.push(history(s, v, height, width, t));
+    if !layout.hide.iter().any(|h| h == "since") {
+        sections.push(since_section(&vm, v.scroll, height, width, t));
     }
 
     // Fit: shrink the least important sections to their minimum, then drop them.
@@ -1109,8 +1107,8 @@ mod tests {
         lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect()
     }
 
-    /// Only the visible part of the history is drawn; scrolling walks into the earlier
-    /// conversation in order, one entry per step.
+    /// Only the visible part of "since you looked" is drawn; scrolling walks into the
+    /// earlier conversation in order, one entry per step.
     #[test]
     fn history_scrolls_through_both_conversations() {
         let notes = |n: usize, word: &str| -> Vec<Event> { (0..n).map(|i| st(10.0 + i as f64, MAIN, &format!("note: {word} {i:02}"))).collect() };
@@ -1124,7 +1122,7 @@ mod tests {
             let v = ViewState { now: 100.0, scroll, previous: Some(prev.clone()), ..Default::default() };
             let first = want[scroll.min(want.len() - 1)].clone();
             let out = text(&view_lines(&s, &v, 70, 30, &Theme::default()));
-            let h = out.iter().position(|l| l.contains("HISTORY")).expect("history");
+            let h = out.iter().position(|l| l.contains("SINCE YOU LOOKED")).expect("since");
             assert!(out[h + 1].contains(&first), "scroll {scroll}: {:?}", &out[h..]);
         }
     }
@@ -1144,8 +1142,8 @@ mod tests {
         assert!(out[row + 1].contains("Writing the histogram"), "{out:#?}");
         assert!(out.iter().any(|l| l.contains("✓ search lane")));
         assert!(out.iter().any(|l| l.contains("◆ Fuzzy matching")));
-        assert!(out.iter().any(|l| l.contains("✗ 1 failed")));
-        assert!(out.iter().any(|l| l.contains("search lane: failed: pytest")));
+        assert!(out.iter().any(|l| l.starts_with("─ SINCE YOU LOOKED")), "{out:#?}");
+        assert!(!out.iter().any(|l| l.contains("ACTIVITY")), "{out:#?}");
         assert_eq!(out.len(), 40);
     }
 
@@ -1187,12 +1185,11 @@ mod tests {
     }
 
     #[test]
-    fn unseen_marked_until_prompt_and_flash() {
+    fn unseen_marked_until_prompt() {
         let mut s = Session::from_events("s", &[st(10.0, MAIN, "note: first thing")]);
         let lines = view_lines(&s, &vs(11.0), 60, 12, &Theme::default());
         let h = lines.iter().find(|l| text(std::slice::from_ref(*l))[0].contains("first thing")).unwrap();
         assert_eq!(h.spans[0].content, "• ");
-        assert!(h.spans[2].style.add_modifier.contains(Modifier::REVERSED));
         s.apply(&ev(12.0, MAIN, "prompt", json!({})));
         let lines = view_lines(&s, &vs(20.0), 60, 12, &Theme::default());
         let h = lines.iter().find(|l| text(std::slice::from_ref(*l))[0].contains("first thing")).unwrap();
@@ -1214,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn small_pane_keeps_situation_and_history() {
+    fn small_pane_keeps_situation_and_since() {
         let mut evs = vec![st(1.0, MAIN, &format!("doing: Big\nplan:\n{}", (0..80).map(|i| format!("- [ ] item {i}\n")).collect::<String>()))];
         for i in 0..10 {
             evs.push(ev(2.0 + i as f64, &format!("h{i}"), "agent_start", json!({"agent_type": "x"})));
@@ -1222,7 +1219,7 @@ mod tests {
         let s = Session::from_events("s", &evs);
         let out = text(&view_lines(&s, &vs(20.0), 50, 24, &Theme::default()));
         assert!(out.iter().any(|l| l.contains("Big")));
-        assert!(out.iter().any(|l| l.starts_with("─ HISTORY")), "{out:#?}");
+        assert!(out.iter().any(|l| l.starts_with("─ SINCE YOU LOOKED")), "{out:#?}");
         assert!(out.iter().any(|l| l.starts_with("─ AGENTS")), "{out:#?}");
     }
 

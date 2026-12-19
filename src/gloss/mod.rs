@@ -22,6 +22,9 @@ struct Block {
     /// Lower is dropped first when space is short.
     keep: u8,
     fill: bool,
+    /// What it shrinks to in one step when space is short (Artifacts to its count line,
+    /// Agents to the running ones, Plan to its open items), before lines are cut.
+    shed: Option<Vec<Line<'static>>>,
 }
 
 fn st(c: Color) -> Style {
@@ -125,20 +128,51 @@ fn header(vm: &ViewModel, frame: usize, width: usize, t: &Theme) -> Block {
     if let Some(e) = h.elapsed_s {
         left.push(Span::styled(format!("  {}", ago(e)), st(t.dim)));
     }
-    let right = match (h.quiet_s, h.last_post_age_s) {
-        (Some(q), _) => Span::styled(format!("quiet {}", ago(q)), st(t.gold)),
-        (None, Some(p)) => Span::styled(format!("posted {} ago", ago(p)), st(t.dim)),
-        (None, None) => Span::styled("no status yet", st(t.dim)),
-    };
-    let rw = w(&right.content);
-    let left = fit(Line::from(left), width.saturating_sub(rw + 1));
-    let mut spans = left.spans.clone();
-    let pad = width.saturating_sub(line_width(&left) + rw);
-    if width > rw + 12 {
-        spans.push(Span::raw(" ".repeat(pad)));
-        spans.push(right);
+    let wide = width >= 80;
+    // the pulse: who is at work and how recently anything ran; quiet when nothing has
+    let mut pulse: Vec<Span<'static>> = Vec::new();
+    if let Some(f) = &h.failure {
+        pulse.push(Span::styled(format!("✗ {} ", clean(f)), st(t.error)));
     }
-    Block { lines: vec![Line::from(spans), Line::default()], min: 1, keep: 255, fill: false }
+    match (h.quiet_s, h.last_step_s) {
+        (Some(q), _) => pulse.push(Span::styled(format!("quiet {}", ago(q)), st(t.gold))),
+        (None, Some(l)) => {
+            let n = h.active_agents;
+            let text = match (wide, n) {
+                (true, 0) => format!("last step {}", ago(l)),
+                (true, 1) => format!("1 agent active · last step {}", ago(l)),
+                (true, n) => format!("{n} agents active · last step {}", ago(l)),
+                (false, 0) => ago(l),
+                (false, n) => format!("{n} active · {}", ago(l)),
+            };
+            pulse.push(Span::styled(text, st(t.dim)));
+        }
+        (None, None) => {}
+    }
+    let right = match h.last_post_age_s {
+        Some(p) => format!("posted {} ago", ago(p)),
+        None => "no status yet".into(),
+    };
+    let pw: usize = pulse.iter().map(|s| w(&s.content)).sum();
+    let rw = if wide { w(&right) } else { 0 };
+    let left = fit(Line::from(left), width.saturating_sub(pw + rw + if pw > 0 { 3 } else { 1 }).max(width.min(12)));
+    let lw = line_width(&left);
+    let mut spans = left.spans.clone();
+    if pw > 0 && lw + 2 + pw <= width {
+        // the pulse in the middle when there is room, else right after the title
+        let room = width.saturating_sub(lw + pw + rw);
+        let gap = if wide { (room / 2).max(2) } else { room.max(2) };
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.extend(pulse);
+    }
+    if wide {
+        let used: usize = spans.iter().map(|s| w(&s.content)).sum();
+        if used + 2 + rw <= width {
+            spans.push(Span::raw(" ".repeat(width - used - rw)));
+            spans.push(Span::styled(right, st(t.dim)));
+        }
+    }
+    Block { lines: vec![fit(Line::from(spans), width), Line::default()], min: 1, keep: 255, fill: false, shed: None }
 }
 
 fn ask(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
@@ -158,9 +192,10 @@ fn ask(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
         body.push(Line::from(tail));
     }
     let right = if a.answered { "you replied · answered?" } else { "" };
-    let lines = card("? needs you", right, body, width, t.gold, Style::default().fg(t.bg).bg(t.gold).add_modifier(Modifier::BOLD));
+    let title = if a.who.is_empty() { "? needs you".to_string() } else { format!("? {} needs you", clean(&a.who)) };
+    let lines = card(&title, right, body, width, t.gold, Style::default().fg(t.bg).bg(t.gold).add_modifier(Modifier::BOLD));
     let n = lines.len();
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 250, fill: false })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 250, fill: false, shed: None })
 }
 
 fn now_card(vm: &ViewModel, width: usize, t: &Theme) -> Block {
@@ -181,10 +216,8 @@ fn now_card(vm: &ViewModel, width: usize, t: &Theme) -> Block {
     }
     if let Some(c) = &vm.running {
         body.push(cmd_line("  ⧗", c, "running ", t));
-    } else if let Some(c) = &vm.latest {
-        body.push(cmd_line(if c.ok { "  ↳" } else { "  ✗" }, c, "", t));
     }
-    if let Some(why) = &vm.why {
+    if let Some(why) = vm.why.as_ref().filter(|_| width >= 80) {
         body.extend(wrapped(Span::styled("  because ", st(t.dim)), why, st(t.dim), inner, 2));
     }
     if let Some(c) = &vm.confidence {
@@ -219,11 +252,14 @@ fn now_card(vm: &ViewModel, width: usize, t: &Theme) -> Block {
             ]));
         }
     }
+    if !vm.facts.is_empty() {
+        body.extend(wrapped(Span::raw("  "), &vm.facts.join("  ·  "), st(mix(t.dim, t.bg, 0.2)), inner, 1));
+    }
     if body.is_empty() {
         body.push(Line::from(Span::styled(vm.hint.clone().unwrap_or_default(), st(t.dim))));
     }
     let lines = card("now", "", body, width, t.dim, st(t.dim));
-    Block { min: lines.len().min(5), lines, keep: 240, fill: false }
+    Block { min: lines.len().min(5), lines, keep: 240, fill: false, shed: None }
 }
 
 fn progress(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
@@ -271,7 +307,7 @@ fn progress(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     }
     let lines = section("PROGRESS", "", body, width, t);
     let n = lines.len();
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 220, fill: false })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 220, fill: false, shed: None })
 }
 
 fn watch(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
@@ -286,35 +322,99 @@ fn watch(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     let border = if wt.stalled { t.gold } else { mix(t.dim, t.bg, 0.4) };
     let lines = card(&format!("tail {}", clean(&name)), &right, body, width, border, st(if wt.stalled { t.gold } else { t.dim }));
     let n = lines.len().min(3);
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 210, fill: false })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 210, fill: false, shed: None })
+}
+
+/// A line with `right` set flush right, the left side cut to make room.
+fn flush(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    let rw: usize = right.iter().map(|s| w(&s.content)).sum();
+    if rw == 0 {
+        return fit(Line::from(left), width);
+    }
+    let left = fit(Line::from(left), width.saturating_sub(rw + 2).max(8));
+    let pad = width.saturating_sub(line_width(&left) + rw).max(2);
+    let mut spans = left.spans;
+    spans.push(Span::raw(" ".repeat(pad)));
+    spans.extend(right);
+    fit(Line::from(spans), width)
 }
 
 fn plan(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
+    use crate::fresh::Backing;
     let p = vm.plan.as_ref()?;
+    let wide = width >= 80;
+    let iw = width.saturating_sub(2);
     let mut body = Vec::new();
     let done: Vec<_> = p.items.iter().filter(|i| i.mark == "done").collect();
     if let Some(last) = done.last() {
         let text = if done.len() == 1 { clean(&last.text) } else { format!("{} done · last: {}", done.len(), clean(&last.text)) };
-        body.push(Line::from(vec![Span::styled("✓ ", st(t.sage)), Span::styled(text, st(t.dim))]));
+        body.push(fit(Line::from(vec![Span::styled("✓ ", st(t.sage)), Span::styled(text, st(t.dim))]), iw));
     }
+    let n_done = body.len();
     for i in p.items.iter().filter(|i| i.mark != "done") {
-        let (g, gs, ts) = match i.mark.as_str() {
-            "doing" => ("▶ ", st(t.accent).add_modifier(Modifier::BOLD), st(t.fg).add_modifier(Modifier::BOLD)),
-            "blocked" => ("■ ", st(t.error), st(t.fg)),
-            "waiting" => ("? ", st(t.gold), st(t.gold)),
-            "failed" => ("✗ ", st(t.error), st(t.fg)),
-            _ => ("○ ", st(t.dim), st(t.fg)),
-        };
-        body.extend(wrapped(Span::styled(g, gs), &i.text, ts, width.saturating_sub(2), if i.mark == "doing" { 2 } else { 1 }));
+        match &i.backing {
+            Some(Backing::Unconfirmed { finished_s, line, .. }) => {
+                let right = if wide { format!("finished {} ago, not yet confirmed", ago(*finished_s)) } else { format!("finished {}", ago(*finished_s)) };
+                body.push(flush(vec![Span::styled("◐ ", st(t.sage).add_modifier(Modifier::BOLD)), Span::styled(clean(&i.text), st(t.fg))], vec![Span::styled(right, st(t.sage))], iw));
+                if let Some(l) = line.as_ref().filter(|_| wide) {
+                    body.extend(wrapped(Span::styled("    └ ", st(t.dim)), l, st(t.dim), iw, 2));
+                }
+            }
+            Some(Backing::Running { age_s, steps_done, steps_total, .. }) => {
+                let mut parts: Vec<String> = Vec::new();
+                if wide {
+                    parts.push("helper".into());
+                }
+                if *steps_total > 1 {
+                    parts.push(format!("{steps_done}/{steps_total}"));
+                }
+                parts.push(ago(*age_s));
+                body.push(flush(
+                    vec![Span::styled("▶ ", st(t.accent).add_modifier(Modifier::BOLD)), Span::styled(clean(&i.text), st(t.fg).add_modifier(Modifier::BOLD))],
+                    vec![Span::styled(parts.join(" · "), st(t.dim))],
+                    iw,
+                ));
+            }
+            None => {
+                let (g, gs, ts) = match i.mark.as_str() {
+                    "doing" => ("▶ ", st(t.accent).add_modifier(Modifier::BOLD), st(t.fg).add_modifier(Modifier::BOLD)),
+                    "blocked" => ("■ ", st(t.error), st(t.fg)),
+                    "waiting" => ("? ", st(t.gold), st(t.gold)),
+                    "failed" => ("✗ ", st(t.error), st(t.fg)),
+                    _ => ("○ ", st(t.dim), st(t.fg)),
+                };
+                body.extend(wrapped(Span::styled(g, gs), &i.text, ts, iw, if i.mark == "doing" { 2 } else { 1 }));
+            }
+        }
     }
-    // a thin completion meter in the title
+    // a thin completion meter in the title, and how far behind the plan is
     let cells = p.total.clamp(1, 12);
     let filled = p.done * cells / p.total.max(1);
     let meter: String = (0..cells).map(|k| if k < filled { '▰' } else { '▱' }).collect();
     let title = if p.from_todos { "PLAN · todo list" } else { "PLAN" };
-    let lines = section(title, &format!("{meter} {}/{}", p.done, p.total), body, width, t);
+    let mut head = vec![
+        Span::styled("▌ ", st(t.accent)),
+        Span::styled(title.to_string(), st(t.fg).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("  {meter} {}/{}", p.done, p.total), st(t.dim)),
+    ];
+    let mut right = Vec::new();
+    if let Some(d) = &p.drift {
+        let d = if wide { d.clone() } else { d.replace("touched ", "").replace(" ago", " old").replace("helpers ", "").replace("helper ", "") };
+        right.push(Span::styled(d, st(t.gold)));
+    }
+    if right.is_empty() {
+        head.push(Span::raw(""));
+    }
+    let mut lines = vec![flush(head, right, width)];
+    let indent = |l: Line<'static>| {
+        let mut spans = vec![Span::raw("  ")];
+        spans.extend(l.spans);
+        fit(Line::from(spans), width)
+    };
+    let shed: Vec<Line<'static>> = std::iter::once(lines[0].clone()).chain(body.iter().skip(n_done).cloned().map(indent)).collect();
+    lines.extend(body.into_iter().map(indent));
     let n = lines.len().min(4);
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 180, fill: false })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 180, fill: false, shed: Some(shed) })
 }
 
 fn investigation(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
@@ -341,72 +441,75 @@ fn investigation(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     }
     let lines = section(if inv.finding { "FINDING" } else { "INVESTIGATING" }, "", body, width, t);
     let n = lines.len().min(4);
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 190, fill: false })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 190, fill: false, shed: None })
 }
 
 fn agents(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     if vm.agents.is_empty() {
         return None;
     }
+    let wide = width >= 80;
     let running = vm.agents.iter().filter(|a| a.running).count();
-    let finished = vm.agents.len() - running;
-    let mut body = Vec::new();
-    let shown: Vec<_> = vm.agents.iter().filter(|a| a.running).chain(vm.agents.iter().filter(|a| !a.running).take(3)).collect();
+    let new = vm.agents.len() - running;
     let iw = width.saturating_sub(2);
+    let mut run_lines = Vec::new();
+    let mut new_lines = Vec::new();
+    let shown: Vec<_> = vm.agents.iter().filter(|a| a.running).chain(vm.agents.iter().filter(|a| !a.running)).collect();
     for (k, a) in shown.iter().enumerate() {
-        let last = k + 1 == shown.len() && finished <= 3;
+        let last = k + 1 == shown.len();
         let branch = if last { "╰─" } else { "├─" };
+        let indent = if last { "     " } else { "│    " };
         if a.running {
-            let tl: Vec<Span<'static>> = a.timeline.iter().map(|on| if *on { Span::styled("━", st(t.accent)) } else { Span::styled("─", st(mix(t.dim, t.bg, 0.5))) }).collect();
             let mut right = vec![Span::raw(" ")];
             if a.steps_total > 1 {
                 right.push(Span::styled(format!("{}/{} ", a.steps_done, a.steps_total), st(t.dim)));
             }
-            right.extend(tl);
+            if wide {
+                right.extend(a.timeline.iter().map(|on| if *on { Span::styled("━", st(t.accent)) } else { Span::styled("─", st(mix(t.dim, t.bg, 0.5))) }));
+            }
             right.push(Span::styled(format!(" {}", ago(a.age_s)), st(t.dim)));
             if a.failures > 0 {
                 right.push(Span::styled(format!(" ✗{}", a.failures), st(t.error)));
             }
-            let rw: usize = right.iter().map(|s| w(&s.content)).sum();
-            let left = fit(
-                Line::from(vec![Span::styled(branch, st(t.dim)), Span::styled(" ● ", st(t.accent)), Span::styled(clean(&a.name), st(t.fg).add_modifier(Modifier::BOLD))]),
-                iw.saturating_sub(rw),
-            );
-            let pad = iw.saturating_sub(line_width(&left) + rw);
-            let mut spans = left.spans;
-            spans.push(Span::raw(" ".repeat(pad)));
-            spans.extend(right);
-            body.push(Line::from(spans));
-            let indent = if last { "     " } else { "│    " };
-            body.push(fit(Line::from(vec![Span::styled(indent, st(t.dim)), Span::styled(clean(&a.detail), st(t.fg))]), iw));
+            run_lines.push(flush(vec![Span::styled(branch, st(t.dim)), Span::styled(" ● ", st(t.accent)), Span::styled(clean(&a.name), st(t.fg).add_modifier(Modifier::BOLD))], right, iw));
+            run_lines.push(fit(Line::from(vec![Span::styled(indent, st(t.dim)), Span::styled(clean(&a.detail), st(t.fg))]), iw));
         } else {
-            let took = a.took_s.map(|x| format!("  {}", ago(x))).unwrap_or_default();
-            body.push(fit(
-                Line::from(vec![
-                    Span::styled(branch, st(t.dim)),
-                    Span::styled(" ✓ ", st(t.sage)),
-                    Span::styled(clean(&a.short), st(t.dim)),
-                    Span::styled(format!("  {}", clean(&a.detail)), st(mix(t.dim, t.bg, 0.25))),
-                    Span::styled(took, st(t.dim)),
-                ]),
-                iw,
-            ));
+            let took = a.took_s.map(|x| format!(" · took {}", ago(x))).unwrap_or_default();
+            let result = a.result.clone().unwrap_or_else(|| a.detail.clone());
+            if wide {
+                new_lines.push(flush(
+                    vec![Span::styled(branch, st(t.dim)), Span::styled(" ✓ ", st(t.sage)), Span::styled(clean(&a.name), st(t.fg))],
+                    vec![Span::styled(format!("new{took}"), st(t.sage))],
+                    iw,
+                ));
+                // the result untruncated, on its own rows
+                new_lines.extend(wrapped(Span::styled(indent, st(t.dim)), &result, st(t.fg), iw, 4));
+            } else {
+                new_lines.push(flush(
+                    vec![Span::styled(branch, st(t.dim)), Span::styled(" ✓ ", st(t.sage)), Span::styled(format!("{} — {}", clean(&a.short), clean(&result)), st(t.fg))],
+                    vec![Span::styled("new", st(t.sage))],
+                    iw,
+                ));
+            }
         }
     }
-    if finished > 3 {
-        body.push(Line::from(Span::styled(format!("╰─ ✓ {} more finished", finished - 3), st(t.dim))));
+    let mut right = vec![format!("{running} running")];
+    if new > 0 {
+        right.push(if wide { format!("{new} new result{}", if new == 1 { "" } else { "s" }) } else { format!("{new} new") });
     }
-    let lines = section("AGENTS", &format!("{running} running · {finished} done"), body, width, t);
-    let n = lines.len().min(1 + 2 * running.clamp(1, 3));
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 170, fill: false })
+    if vm.agents_earlier > 0 {
+        right.push(format!("{} earlier", vm.agents_earlier));
+    }
+    let right = right.join(" · ");
+    let shed = (new > 0 && running > 0).then(|| section("AGENTS", &right, run_lines.clone(), width, t));
+    let n_run = run_lines.len();
+    let lines = section("AGENTS", &right, [run_lines, new_lines].concat(), width, t);
+    let n = lines.len().min(1 + n_run.clamp(2, 6));
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 170, fill: false, shed })
 }
 
 fn extras(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
-    let iw = width.saturating_sub(2);
     let mut body = Vec::new();
-    for c in &vm.calls {
-        body.extend(wrapped(Span::styled("◆ ", st(t.gold)), c, st(t.fg), iw, 2));
-    }
     for p in &vm.plots {
         let shown = if p.caption.is_empty() { p.path.clone() } else { p.caption.clone() };
         body.push(Line::from(vec![
@@ -415,92 +518,162 @@ fn extras(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
             Span::styled(if p.caption.is_empty() { String::new() } else { format!("  {}", clean(&p.path)) }, st(t.dim)),
         ]));
     }
-    if !vm.facts.is_empty() {
-        body.extend(wrapped(Span::raw(""), &vm.facts.join("  ·  "), st(t.dim), iw, 2));
-    }
     if body.is_empty() {
         return None;
     }
     let lines = section("NOTES", "", body, width, t);
     let n = lines.len().min(3);
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 120, fill: false })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 120, fill: false, shed: None })
 }
 
-fn activity(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
-    let a = vm.activity.as_ref()?;
-    let spark: Vec<Span<'static>> = sparkline(&a.buckets.iter().map(|c| *c as f64).collect::<Vec<_>>())
-        .chars()
-        .enumerate()
-        .map(|(i, c)| Span::styled(c.to_string(), st(mix(t.dim, t.accent, i as f64 / 19.0))))
-        .collect();
-    let mut head = spark;
-    head.push(Span::styled(format!("  {} calls · {}", a.calls, ago(a.bucket_s * 20.0)), st(t.dim)));
-    if a.failures > 0 {
-        head.push(Span::styled(format!("  ✗ {}", a.failures), st(t.error)));
+/// A path or link as short as it can be read: `~` for home, a link's host dropped to its path.
+fn short_target(s: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if !home.is_empty() && let Some(rest) = s.strip_prefix(&home) {
+        return format!("~{rest}");
     }
-    let mut body = vec![Line::from(head)];
-    for c in a.recent.iter().take(3) {
-        let who = if c.who.is_empty() { String::new() } else { format!("{} › ", c.who) };
-        body.push(Line::from(vec![
-            Span::styled(format!("{:>4}  ", ago(c.age_s)), st(t.dim)),
-            Span::styled(if c.ok { "" } else { "✗ " }, st(t.error)),
-            Span::styled(clean(&who), st(t.dim)),
-            Span::styled(clean(&c.summary), if c.ok { st(t.fg) } else { st(t.error) }),
-        ]));
-    }
-    let lines = section("ACTIVITY", "", body, width, t);
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: 2, keep: 100, fill: false })
+    s.to_string()
 }
 
-/// The history from `scroll`, at most `limit` entries: only what can be on screen is drawn.
-fn history(vm: &ViewModel, scroll: usize, limit: usize, width: usize, t: &Theme) -> Block {
-    let total = vm.history.len() + if vm.previous_history.is_empty() { 0 } else { vm.previous_history.len() + 1 };
-    let start = scroll.min(total.saturating_sub(1));
-    let shown = start..start + limit;
-    let mut all = Vec::new();
-    for (i, h) in vm.history.iter().enumerate() {
-        if !shown.contains(&i) {
+fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) -> Option<Block> {
+    if vm.artifacts.is_empty() {
+        return None;
+    }
+    let t = cx.t;
+    let wide = width >= 80;
+    let iw = width.saturating_sub(2);
+    let new = vm.artifacts.iter().filter(|g| g.new).count();
+    let right = if new > 0 { format!("{} · {new} new", vm.artifacts.len()) } else { vm.artifacts.len().to_string() };
+    let kw = 8;
+    let mut body: Vec<Line<'static>> = Vec::new();
+    let meta = |who: &str, age: f64, temporary: bool| -> Vec<Span<'static>> {
+        let mut v = Vec::new();
+        if temporary {
+            v.push(Span::styled("tmp  ", st(t.gold)));
+        }
+        if wide {
+            let who = if who.is_empty() { "main".to_string() } else { clean(who) };
+            let who = if who.chars().count() > 14 { who.chars().take(13).collect::<String>() + "…" } else { who };
+            v.push(Span::styled(format!("{who:<14}"), st(t.dim)));
+        }
+        v.push(Span::styled(format!(" {:>5}", ago(age)), st(t.dim)));
+        v
+    };
+    const ROWS: usize = 8;
+    for (gi, g) in vm.artifacts.iter().enumerate() {
+        if body.len() >= ROWS {
+            body.push(Line::from(Span::styled(format!("… {} more", vm.artifacts.len() - gi), st(t.dim))));
+            break;
+        }
+        let dot = if g.new { Span::styled("• ", st(t.accent).add_modifier(Modifier::BOLD)) } else { Span::raw("  ") };
+        let set = g.items.len() > 1 || g.title.is_some();
+        if set {
+            let name = g.title.clone().unwrap_or_else(|| g.name.replace('_', " "));
+            let what = format!("  {} {}", g.items.len(), if g.items.iter().all(|i| i.kind == "picture") { "pictures" } else { "items" });
+            body.push(flush(
+                vec![dot, Span::styled(format!("{:<kw$}", "set"), st(t.dim)), Span::styled(clean(&name), st(t.fg).add_modifier(Modifier::BOLD)), Span::styled(what, st(t.dim))],
+                meta(&g.who, g.age_s, g.temporary),
+                iw,
+            ));
+            // a new set of pictures (options to pick from) is drawn; an older one is listed
+            let pics: Vec<crate::viewmodel::Picture> = g.items.iter().filter_map(|i| i.picture.clone()).collect();
+            // an older set is its one line: its pictures were seen
+            let open = g.new || g.pinned;
+            if open && gi < 3 && !pics.is_empty() && pics.len() == g.items.len() {
+                let p = crate::viewmodel::Panel { id: format!("artifact/{}", g.name), kind: crate::panel::Kind::Image, images: pics, rows: Some(cx.height / 4), ..Default::default() };
+                body.extend(panels::image_lines(&p, iw.saturating_sub(4), cx, out).into_iter().map(|l| {
+                    let mut s = vec![Span::raw("    ")];
+                    s.extend(l.spans);
+                    Line::from(s)
+                }));
+            } else if open {
+                for i in &g.items {
+                    let label = if i.name.is_empty() || i.target.ends_with(&i.name) { String::new() } else { format!("{}  ", clean(&i.name)) };
+                    body.push(fit(Line::from(vec![Span::raw("    "), Span::styled(label, st(t.fg)), Span::styled(clean(&short_target(&i.target)), st(t.dim))]), iw));
+                }
+            }
             continue;
         }
-        let base = match h.kind.as_str() {
-            "failure" => t.error,
-            "ask" => t.gold,
-            "note" | "phase" | "state" => t.fg,
-            _ => t.dim,
+        let Some(i) = g.items.first() else { continue };
+        let (first, second) = match i.kind.as_str() {
+            "commit" | "merge" | "push" => (i.target.clone(), i.name.clone()),
+            "page" => (i.name.clone(), if wide { short_target(&i.target) } else { String::new() }),
+            _ => (short_target(&i.target), String::new()),
         };
-        let mut style = st(if h.unseen { base } else { t.dim });
-        if h.flash {
-            style = style.add_modifier(Modifier::REVERSED);
+        let mut left = vec![dot, Span::styled(format!("{:<kw$}", i.kind), st(t.dim)), Span::styled(clean(&first), st(t.fg))];
+        if !second.is_empty() {
+            left.push(Span::styled(format!("  {}", clean(&second)), st(t.fg)));
         }
-        let who = if h.who.is_empty() { String::new() } else { format!("{} › ", h.who) };
-        all.push(fit(
+        if let Some(wh) = &i.what {
+            left.push(Span::styled(format!("  {}", clean(wh)), st(t.dim)));
+        }
+        body.push(flush(left, meta(&g.who, g.age_s, g.temporary), iw));
+    }
+    let lines = section("ARTIFACTS", &right, body, width, t);
+    let shed = Some(vec![lines[0].clone(), Line::default()]);
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: 1, keep: 110, fill: false, shed })
+}
+
+/// Rows "since you looked" scrolls through: the new ones, a divider, the older ones.
+pub fn since_len(vm: &ViewModel) -> usize {
+    vm.since.len() + vm.older.len() + usize::from(divider_before_older(vm))
+}
+
+fn divider_before_older(vm: &ViewModel) -> bool {
+    vm.older.first().is_some_and(|r| r.kind != "divider")
+}
+
+/// Since you looked, from `scroll`, at most `limit` rows: only what can be on screen is drawn.
+fn since(vm: &ViewModel, scroll: usize, limit: usize, width: usize, t: &Theme) -> Block {
+    let total = since_len(vm);
+    let start = scroll.min(total.saturating_sub(1));
+    let older_at = vm.since.len() + usize::from(divider_before_older(vm));
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    for k in start..(start + limit).min(total) {
+        let (r, new) = if k < vm.since.len() {
+            (&vm.since[k], true)
+        } else if k < older_at {
+            rows.push(fit(Line::from(Span::styled("  ┄┄ earlier ┄┄", st(t.dim))), width));
+            continue;
+        } else {
+            (&vm.older[k - older_at], false)
+        };
+        if r.kind == "divider" {
+            rows.push(fit(Line::from(Span::styled(format!("  ┄┄ {} ┄┄", clean(&r.text)), st(t.dim))), width));
+            continue;
+        }
+        let (glyph, gs, base) = match r.kind.as_str() {
+            "failure" => ("✗ ", st(t.error), t.error),
+            "call" => ("◆ ", st(t.gold), t.fg),
+            "plan_done" => ("", st(t.sage), t.fg),
+            "result" => ("✓ ", st(t.sage), t.fg),
+            "merge" => ("⎇ ", st(t.accent), t.fg),
+            "retired" => ("", st(t.dim), t.dim),
+            _ => ("", st(t.fg), t.fg),
+        };
+        let who = if r.who.is_empty() { String::new() } else { format!("{} › ", r.who) };
+        rows.push(fit(
             Line::from(vec![
-                Span::styled(if h.unseen { "• " } else { "  " }, st(t.accent).add_modifier(Modifier::BOLD)),
-                Span::styled(format!("{:>4}  ", ago(h.age_s)), st(t.dim)),
+                Span::styled(format!("  {:>4}  ", ago(r.age_s)), st(t.dim)),
+                Span::styled(glyph, if new { gs } else { st(t.dim) }),
                 Span::styled(clean(&who), st(t.dim)),
-                Span::styled(clean(&h.text), style),
+                Span::styled(clean(&r.text), st(if new { base } else { t.dim })),
             ]),
             width,
         ));
     }
-    if !vm.previous_history.is_empty() {
-        let at = vm.history.len();
-        if shown.contains(&at) {
-            all.push(fit(Line::from(Span::styled("  ┄┄ earlier conversation ┄┄", st(t.dim))), width));
-        }
-        for (j, h) in vm.previous_history.iter().enumerate() {
-            if !shown.contains(&(at + 1 + j)) {
-                continue;
-            }
-            all.push(fit(Line::from(vec![Span::raw("  "), Span::styled(format!("{:>4}  {}", ago(h.age_s), clean(&h.text)), st(t.dim))]), width));
-        }
-    }
+    let right = if vm.since.is_empty() { "nothing new".to_string() } else { vm.since.len().to_string() };
     let mut lines = vec![fit(
-        Line::from(vec![Span::styled("▌ ", st(t.dim)), Span::styled("HISTORY", st(t.dim).add_modifier(Modifier::BOLD)), Span::styled("  j/k", st(mix(t.dim, t.bg, 0.4)))]),
+        Line::from(vec![
+            Span::styled("▌ ", st(t.accent)),
+            Span::styled("SINCE YOU LOOKED", st(t.fg).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("  {right}"), st(t.dim)),
+            Span::styled(if total > limit { "  j/k" } else { "" }, st(mix(t.dim, t.bg, 0.4))),
+        ]),
         width,
     )];
-    lines.extend(all);
-    Block { lines, min: 3, keep: 90, fill: true }
+    lines.extend(rows);
+    Block { lines, min: 2, keep: 90, fill: true, shed: None }
 }
 
 struct Cx<'a> {
@@ -557,7 +730,8 @@ pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height:
             "investigation" => investigation(vm, width, t),
             "agents" => agents(vm, width, t),
             "notes" => extras(vm, width, t),
-            "activity" => activity(vm, width, t),
+            "artifacts" => artifacts(vm, width, &cx, out),
+            "activity" | "history" | "since" => None,
             id => vm.panels.iter().find(|p| p.id == id).map(|p| panel(p, width, &cx, out)),
         }
     };
@@ -566,7 +740,7 @@ pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height:
     let now_placed = vm.layout.show.iter().any(|n| n == "now");
     // a column may stack several blocks: `now+plan`
     let stack_for = |col: &str, width: usize, out: &mut Vec<Placement>| -> Option<Block> {
-        let mut parts = col.split('+').filter(|n| *n != "history").filter_map(|n| block_for(n, width, out));
+        let mut parts = col.split('+').filter(|n| !matches!(*n, "history" | "since" | "activity")).filter_map(|n| block_for(n, width, out));
         let mut first = parts.next()?;
         for b in parts {
             first.keep = first.keep.max(b.keep);
@@ -577,10 +751,10 @@ pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height:
     };
     if !now_placed {
         blocks.push(now_card(vm, width, t));
-        blocks.push(Block { lines: vec![Line::default()], min: 0, keep: 60, fill: false });
+        blocks.push(Block { lines: vec![Line::default()], min: 0, keep: 60, fill: false, shed: None });
     }
     for row in &vm.layout.rows {
-        let names: Vec<&String> = row.iter().filter(|n| n.as_str() != "history").collect();
+        let names: Vec<&String> = row.iter().filter(|n| !matches!(n.as_str(), "history" | "since" | "activity")).collect();
         // columns under 16 cells are no use: stack them instead
         let gap = 1;
         let fits = names.len() > 1 && width >= names.len() * 16 + gap * (names.len() - 1);
@@ -617,7 +791,7 @@ pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height:
             let mut lines = join(cols, gap);
             let min = lines.len();
             lines.push(Line::default());
-            blocks.push(Block { lines, min, keep, fill: false });
+            blocks.push(Block { lines, min, keep, fill: false, shed: None });
         }
     }
     let placed: Vec<&String> = vm.layout.show.iter().collect();
@@ -626,15 +800,15 @@ pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height:
             blocks.push(panel(p, width, &cx, &mut placements));
         }
     }
-    for name in ["progress", "watch", "plan", "investigation", "agents", "notes", "activity"] {
+    for name in ["progress", "watch", "plan", "investigation", "agents", "notes", "artifacts"] {
         if !placed.iter().any(|n| *n == name) && !hidden(name)
             && let Some(b) = block_for(name, width, &mut placements)
         {
             blocks.push(b);
         }
     }
-    if !hidden("history") {
-        blocks.push(history(vm, scroll, height, width, t));
+    if !hidden("since") {
+        blocks.push(since(vm, scroll, height, width, t));
     }
 
     let total = |bs: &[Block]| bs.iter().filter(|b| !b.fill).map(|b| b.lines.len()).sum::<usize>();
@@ -642,7 +816,8 @@ pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height:
     let budget = height.saturating_sub(fill_min);
     let mut order: Vec<usize> = (0..blocks.len()).filter(|i| !blocks[*i].fill).collect();
     order.sort_by_key(|i| blocks[*i].keep);
-    // first drop the blank spacer lines, then shrink sections, then drop them
+    // first drop the blank spacer lines, then shed (whole steps), then shrink sections,
+    // then drop them
     for &i in &order {
         if total(&blocks) <= budget {
             break;
@@ -650,6 +825,17 @@ pub fn render(vm: &ViewModel, scroll: usize, frame: usize, width: usize, height:
         let b = &mut blocks[i];
         if b.lines.len() > 1 && b.lines.last().is_some_and(|l| line_width(l) == 0) {
             b.lines.pop();
+        }
+    }
+    for &i in &order {
+        if total(&blocks) <= budget {
+            break;
+        }
+        if let Some(shed) = blocks[i].shed.take()
+            && shed.len() < blocks[i].lines.len()
+        {
+            blocks[i].min = blocks[i].min.min(shed.len());
+            blocks[i].lines = shed;
         }
     }
     for &i in &order {
@@ -781,11 +967,11 @@ mod tests {
         lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect()
     }
 
-    /// Only the visible part of the history is drawn; scrolling walks into the earlier
-    /// conversation in order, one entry per step.
+    /// Only the visible part of "since you looked" is drawn; scrolling walks into the
+    /// older rows and the earlier conversation in order, one row per step.
     #[test]
-    fn history_scrolls_through_both_conversations() {
-        let notes = |n: usize, word: &str| -> Vec<Event> { (0..n).map(|i| stv(10.0 + i as f64, MAIN, &format!("note: {word} {i:02}"))).collect() };
+    fn since_scrolls_through_both_conversations() {
+        let notes = |n: usize, word: &str| -> Vec<Event> { (0..n).map(|i| stv(10.0 + 200.0 * i as f64, MAIN, &format!("note: {word} {i:02}"))).collect() };
         let s = Session::from_events("s", &notes(40, "now"));
         let prev = std::sync::Arc::new(Session::from_events("p", &notes(15, "then")));
         // newest first: now 39 … now 00, the divider, then 14 … 00
@@ -793,14 +979,101 @@ mod tests {
         want.push("earlier conversation".into());
         want.extend((0..15).rev().map(|i| format!("then {i:02}")));
         for scroll in [0, 7, 38, 39, 40, 41, 50, 55, 70] {
-            let v = ViewState { now: 100.0, scroll, previous: Some(prev.clone()), ..Default::default() };
+            let v = ViewState { now: 9000.0, scroll, previous: Some(prev.clone()), ..Default::default() };
             let first = want[scroll.min(want.len() - 1)].clone();
             let vm = crate::viewmodel::build(&s, &v);
             let out = text(&view_lines(&vm, scroll, 0, 70, 30, &Theme::default()));
-            let h = out.iter().position(|l| l.starts_with("▌ HISTORY")).expect("history");
+            let h = out.iter().position(|l| l.starts_with("▌ SINCE YOU LOOKED")).expect("since");
             assert!(out[h + 1].contains(&first), "scroll {scroll}: {:?}", &out[h..]);
             assert!(out.iter().filter(|l| l.contains("earlier conversation")).count() <= 1);
         }
+    }
+
+    #[test]
+    fn header_shows_pulse_not_activity() {
+        let out = text(&view_lines(&busy(), 0, 0, 100, 60, &Theme::default()));
+        assert!(out[0].contains("2 agents active · last step 7s"), "{:?}", out[0]);
+        assert!(!out.iter().any(|l| l.contains("ACTIVITY") || l.contains("tool calls")), "{out:#?}");
+        let narrow = text(&view_lines(&busy(), 0, 0, 60, 40, &Theme::default()));
+        assert!(narrow[0].contains("2 active · 7s"), "{:?}", narrow[0]);
+        // nothing ran for a while: quiet
+        let s = Session::from_events("s", &[ev(0.0, MAIN, "prompt", json!({})), stv(1.0, MAIN, "doing: x"), ev(2.0, MAIN, "command", json!({"summary": "a", "ok": true}))]);
+        let vm = crate::viewmodel::build(&s, &ViewState { now: 400.0, ..Default::default() });
+        assert!(text(&view_lines(&vm, 0, 0, 100, 20, &Theme::default()))[0].contains("quiet 6m"));
+    }
+
+    fn redesign() -> Session {
+        Session::from_events(
+            "s",
+            &[
+                ev(0.0, MAIN, "prompt", json!({})),
+                stv(1.0, MAIN, "goal: Cut the size; hunt bugs\ndoing: Fixing the library bugs\nnext: one ranked list\nplan:\n- [x] Desktop size cuts\n- [>] Bug hunt: tests + builds\n- [>] Bug hunt: sheet viewer\n- [ ] Ranked list for you\nartifact: /w/RANKED.md — ranked size cuts\nartifact pick: a=/nope/a.png b=/nope/b.png c=/nope/c.png \"pick a header\"\nnote: desktop cuts merged"),
+                ev(2.0, "h1", "agent_start", json!({"label": "Bug hunt: test infra and builds"})),
+                ev(3.0, "h2", "agent_start", json!({"label": "Bug hunt: sheet viewer changes"})),
+                stv(4.0, "h2", "doing: 3 bugs reproduced\nplan: [x] a; [ ] b; [ ] c; [ ] d; [ ] e"),
+                ev(5.0, "h1", "agent_result", json!({"text": "10 bugs: 5 missed gates, 2 silent drifts"})),
+                ev(60.0, "h1", "agent_stop", json!({})),
+                ev(100.0, "h2", "command", json!({"summary": "firefox repro", "ok": true})),
+                ev(110.0, MAIN, "artifact", json!({"kind": "merge", "name": "Merge branch 'size-phone'", "target": "45d97ae"})),
+            ],
+        )
+    }
+
+    #[test]
+    fn unconfirmed_item_drawn_with_half_circle() {
+        let vm = crate::viewmodel::build(&redesign(), &ViewState { now: 120.0, ..Default::default() });
+        let out = text(&view_lines(&vm, 0, 0, 100, 60, &Theme::default()));
+        let i = out.iter().position(|l| l.contains("◐ Bug hunt: tests + builds")).unwrap_or_else(|| panic!("{out:#?}"));
+        assert!(out[i].contains("finished 1m ago, not yet confirmed"), "{}", out[i]);
+        assert!(out[i + 1].contains("└ 10 bugs: 5 missed gates"), "{out:#?}");
+        let r = out.iter().find(|l| l.contains("▶ Bug hunt: sheet viewer")).unwrap();
+        assert!(r.contains("helper · 1/5 · 1m"), "{r}");
+        let n = text(&view_lines(&vm, 0, 0, 60, 60, &Theme::default()));
+        assert!(n.iter().any(|l| l.contains("◐ Bug hunt") && l.contains("finished 1m")), "{n:#?}");
+    }
+
+    #[test]
+    fn artifact_group_draws_under_its_name() {
+        let vm = crate::viewmodel::build(&redesign(), &ViewState { now: 120.0, ..Default::default() });
+        let out = text(&view_lines(&vm, 0, 0, 100, 60, &Theme::default()));
+        let h = out.iter().position(|l| l.starts_with("▌ ARTIFACTS")).unwrap_or_else(|| panic!("{out:#?}"));
+        assert!(out[h].contains("3 · 3 new"), "{}", out[h]);
+        let g = out.iter().position(|l| l.contains("pick a header")).expect("the set's title");
+        assert!(g > h && out[g + 1..g + 4].iter().all(|l| l.contains("/nope/")), "{out:#?}");
+        assert!(out.iter().any(|l| l.contains("merge") && l.contains("45d97ae")), "{out:#?}");
+        assert!(out.iter().any(|l| l.contains("doc") && l.contains("RANKED.md") && l.contains("ranked size cuts")), "{out:#?}");
+    }
+
+    #[test]
+    fn since_section_empties_after_seen() {
+        let s = redesign();
+        let out = text(&view_lines(&crate::viewmodel::build(&s, &ViewState { now: 120.0, ..Default::default() }), 0, 0, 100, 60, &Theme::default()));
+        let h = out.iter().position(|l| l.starts_with("▌ SINCE YOU LOOKED")).unwrap();
+        assert!(out[h + 1..].iter().any(|l| l.contains("Merge branch 'size-phone' (45d97ae)")), "{out:#?}");
+        assert!(out[h + 1..].iter().any(|l| l.contains("Bug hunt: test infra and builds: 10 bugs")), "{out:#?}");
+        let vm = crate::viewmodel::build(&s, &ViewState { now: 120.0, seen_at: Some(115.0), ..Default::default() });
+        let out = text(&view_lines(&vm, 0, 0, 100, 60, &Theme::default()));
+        let h = out.iter().position(|l| l.starts_with("▌ SINCE YOU LOOKED")).unwrap();
+        assert!(out[h].contains("nothing new"), "{}", out[h]);
+        assert!(out[h + 1].contains("earlier"), "{out:#?}");
+    }
+
+    #[test]
+    fn short_pane_shrinks_in_order() {
+        let vm = crate::viewmodel::build(&redesign(), &ViewState { now: 120.0, ..Default::default() });
+        let tall = text(&view_lines(&vm, 0, 0, 100, 60, &Theme::default()));
+        assert!(tall.iter().any(|l| l.contains("desktop cuts merged")), "{tall:#?}");
+        let out = text(&view_lines(&vm, 0, 0, 100, 26, &Theme::default()));
+        let has = |p: &str| out.iter().any(|l| l.contains(p));
+        // the now card, the open plan items and the running helper stay
+        assert!(has("Fixing the library bugs") && has("Ranked list for you") && has("Bug hunt: sheet viewer changes"), "{out:#?}");
+        // since you looked gives way first, then Artifacts shrinks to its count line
+        assert!(has("ARTIFACTS") && !has("RANKED.md"), "{out:#?}");
+        // then the finished helpers, then the done items
+        let out = text(&view_lines(&vm, 0, 0, 100, 19, &Theme::default()));
+        let has = |p: &str| out.iter().any(|l| l.contains(p));
+        assert!(has("Fixing the library bugs") && has("Bug hunt: sheet viewer changes") && has("Ranked list for you"), "{out:#?}");
+        assert!(!has("took") && !has("✓ Desktop size cuts"), "{out:#?}");
     }
 
     #[test]
@@ -814,7 +1087,7 @@ mod tests {
         assert!(out.iter().any(|l| l.contains("41%")));
         assert!(out.iter().any(|l| l.starts_with("▌ PLAN")));
         assert!(out.iter().any(|l| l.starts_with("▌ AGENTS") && l.contains("1 running")));
-        assert!(out.iter().any(|l| l.starts_with("▌ HISTORY")));
+        assert!(out.iter().any(|l| l.starts_with("▌ SINCE YOU LOOKED")));
     }
 
     #[test]
@@ -830,7 +1103,7 @@ mod tests {
                 let out = text(&lines);
                 if height >= 24 {
                     assert!(out.iter().any(|l| l.contains("Downloading")), "{width}x{height} {out:#?}");
-                    assert!(out.iter().any(|l| l.contains("HISTORY")), "{width}x{height} {out:#?}");
+                    assert!(out.iter().any(|l| l.contains("SINCE YOU LOOKED")), "{width}x{height} {out:#?}");
                 }
             }
         }
@@ -841,13 +1114,13 @@ mod tests {
         let mut vm = busy();
         vm.layout.show = vec!["tests".into(), "agents".into()];
         vm.layout.rows = vec![vec!["tests".into()], vec!["agents".into()]];
-        vm.layout.hide = vec!["activity".into(), "plan".into()];
+        vm.layout.hide = vec!["investigation".into(), "plan".into()];
         vm.panels = vec![panel_vm("tests", "text", &["41/43 passing"])];
         let out = text(&view_lines(&vm, 0, 0, 84, 70, &Theme::default()));
         let pos = |p: &str| out.iter().position(|l| l.starts_with(p));
         assert!(pos("▌ TESTS").is_some() && out.iter().any(|l| l.contains("41/43 passing")), "{out:#?}");
         assert!(pos("▌ TESTS") < pos("▌ AGENTS") && pos("▌ AGENTS") < pos("▌ PROGRESS"), "{out:#?}");
-        assert!(pos("▌ ACTIVITY").is_none() && pos("▌ PLAN").is_none());
+        assert!(pos("▌ INVESTIGATING").is_none() && pos("▌ PLAN").is_none());
         // shown sections outlive the others in a short pane
         let out = text(&view_lines(&vm, 0, 0, 84, 26, &Theme::default()));
         assert!(out.iter().any(|l| l.contains("41/43 passing")), "{out:#?}");
