@@ -377,7 +377,8 @@ pub fn since(s: &Session, seen: Option<f64>, retired: &[Retired]) -> (Vec<SinceI
         };
         all.push(SinceItem { ts: x.ts, agent: x.agent.clone(), kind: "merge", text });
     }
-    for r in retired.iter().filter(|r| r.how != Retire::Stale) {
+    // a phase line that went because its work was over is no news
+    for r in retired.iter().filter(|r| r.how != Retire::Stale && r.id != "phase") {
         let to = if r.how == Retire::ToArtifacts { " → Artifacts" } else { "" };
         all.push(SinceItem { ts: r.at, agent: r.owner.clone(), kind: "retired", text: format!("retired {}{to}", r.label) });
     }
@@ -392,6 +393,17 @@ pub fn since(s: &Session, seen: Option<f64>, retired: &[Retired]) -> (Vec<SinceI
     for i in idx {
         let it = &all[i];
         if out.iter().any(|o| key(&o.text) == key(&it.text) && (o.ts - it.ts).abs() <= 120.0) {
+            continue;
+        }
+        // items ticked in one post are one line
+        if it.kind == "plan_done"
+            && let Some(o) = out.last_mut()
+            && o.kind == "plan_done"
+            && o.agent == it.agent
+            && (o.ts - it.ts).abs() < 1.0
+        {
+            // written in plan order, read here newest first: put it in front
+            o.text = format!("✓ {}, {}", it.text.trim_start_matches("✓ "), o.text.trim_start_matches("✓ "));
             continue;
         }
         out.push(it.clone());
@@ -449,6 +461,14 @@ mod tests {
     fn ticked_item_has_no_backing() {
         let s = Session::from_events("s", &[st(1.0, MAIN, "plan:\n- [x] Search lane work"), start(2.0, "h1", "search lane work")]);
         assert_eq!(backing(&s, 10.0), vec![None]);
+    }
+
+    #[test]
+    fn items_ticked_in_one_post_are_one_line() {
+        let s = Session::from_events("s", &[st(1.0, MAIN, "plan: [>] a; [ ] b; [ ] c"), st(5.0, MAIN, "plan: [x] a; [x] b; [x] c\nphase: x > [y]")]);
+        let (new, _) = since(&s, None, &retired(&s, 6.0, None, &no_mtime));
+        let texts: Vec<&str> = new.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, ["✓ a, b, c"], "{texts:?}");
     }
 
     #[test]
