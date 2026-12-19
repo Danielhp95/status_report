@@ -8,14 +8,21 @@ scenario=$1; model=${2:-sonnet}
 repo=${DOGFOOD_REPO:-$(cd "$(dirname "$0")/.." && pwd)}
 bin=${3:-$repo/target/release}
 stamp=$(date +%Y%m%d-%H%M%S)
-out=${DOGFOOD_OUT:-/tmp/claude-1000/s/576744849835/scratchpad/dogfood}/$scenario-$stamp
+out=${DOGFOOD_OUT:-${TMPDIR:-/tmp}/agent-status-dogfood}/$scenario-$stamp
 work=$out/work; state=$out/state; snaps=$out/snaps
-mkdir -p "$work" "$state" "$snaps"
+mkdir -p "$work" "$state" "$snaps" "$out/decoy" "$out/bin"
+# This build, through wrappers that name the run's store. The session itself gets a
+# decoy AGENT_STATUS_DIR: hooks installed system-wide (managed settings) run in every
+# claude and follow that variable, so they write their events there, not into ours.
+for b in agent-status agent-status-view; do
+  printf '#!/usr/bin/env bash\nAGENT_STATUS_DIR=%q exec %q "$@"\n' "$state" "$bin/$b" > "$out/bin/$b"
+  chmod +x "$out/bin/$b"
+done
 cp -r "$repo/dogfood/scenarios/$scenario/." "$work/"
 mkdir -p "$work/.claude/skills/agent-status"
 cp "$repo/skill/SKILL.md" "$work/.claude/skills/agent-status/SKILL.md"
 # hooks pointing at this build
-sed "s|@agentStatus@|$bin/agent-status|g" "$repo/nix/hooks.json" | jq '{hooks: .}' > "$out/settings.json"
+sed "s|@agentStatus@|$out/bin/agent-status|g" "$repo/nix/hooks.json" | jq '{hooks: .}' > "$out/settings.json"
 prompt=$(cat "$work/prompt.txt")
 sock="as-dog-$scenario"
 T() { tmux -L "$sock" "$@"; }
@@ -30,7 +37,7 @@ cp "$HOME/.claude.json" "$out/cfg/.claude.json"
 cat > "$out/session.sh" <<EOF
 #!/usr/bin/env bash
 cd "$work"
-export PATH="$bin:\$PATH" AGENT_STATUS_DIR="$state"
+export PATH="$out/bin:\$PATH" AGENT_STATUS_DIR="$out/decoy"
 # a private Claude config: credentials only, so no installed skills or CLAUDE.md leak in
 export CLAUDE_CONFIG_DIR="$out/cfg"
 claude -p --model "$model" --settings "$out/settings.json" \\

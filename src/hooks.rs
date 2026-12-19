@@ -214,7 +214,12 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
                 link_previous(store, session, ctx);
             }
             prune_daily(store, ctx.now, session);
-            let _ = store.update_meta(session, obj(&[("ask_watch", json!(true))]));
+            // the 10-minute reminder's keys, from before drift requests replaced it
+            let mut fields = obj(&[("ask_watch", json!(true))]);
+            for k in meta.keys().filter(|k| k.starts_with("last_nudge_")) {
+                fields.insert(k.clone(), Value::Null);
+            }
+            let _ = store.update_meta(session, fields);
             return watch(store, session, event);
         }
         _ => {}
@@ -737,6 +742,16 @@ mod tests {
         let out = run(&t, "UserPromptSubmit", now + 2.0, json!({})).unwrap();
         assert_eq!(out["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
         assert!(run(&t, "UserPromptSubmit", now + 3.0, json!({})).is_none());
+    }
+
+    #[test]
+    fn session_start_drops_the_old_reminders_keys() {
+        let t = t();
+        t.store.update_meta("s1", obj(&[("last_nudge_main", json!(1.0)), ("last_nudge_a1", json!(2.0)), ("last_post_main", json!(3.0))])).unwrap();
+        run(&t, "SessionStart", 5.0, json!({"source": "resume"}));
+        let meta = t.store.read_meta("s1");
+        assert!(!meta.keys().any(|k| k.starts_with("last_nudge_")), "{meta:?}");
+        assert_eq!(meta["last_post_main"], 3.0);
     }
 
     #[test]

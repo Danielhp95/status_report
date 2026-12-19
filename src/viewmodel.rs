@@ -203,10 +203,12 @@ pub fn layout_of(m: &Agent, prefs: Option<&str>) -> Layout {
             rows.push(row);
         }
     }
-    // history became "since you looked", and activity is gone: an old layout still draws
+    // history became "since you looked", activity is gone, and a set of pictures to
+    // choose between (`options`, `gallery`) lives in Artifacts: an old layout still draws
+    let a_set = |n: &str| m.fields.get(&format!("panel.{n}")).and_then(Field::text).is_some_and(|sp| crate::panel::parse_spec(sp).group);
     for r in rows.iter_mut() {
         for c in r.iter_mut() {
-            *c = c.split('+').filter(|n| *n != "activity").map(|n| if n == "history" { "since" } else { n }).collect::<Vec<_>>().join("+");
+            *c = c.split('+').filter(|n| *n != "activity" && !a_set(n)).map(|n| if n == "history" { "since" } else { n }).collect::<Vec<_>>().join("+");
         }
         r.retain(|c| !c.is_empty());
     }
@@ -962,6 +964,35 @@ mod tests {
         assert!(vm.agents[0].running);
         let json = serde_json::to_string(&vm).unwrap();
         assert!(json.contains("\"state\":\"waiting_on_you\""));
+    }
+
+    /// A session from before the redesign, with old prefs, opens in the new pane.
+    #[test]
+    fn old_session_and_prefs_still_draw() {
+        let s = Session::from_events(
+            "s",
+            &[
+                ev(0.0, MAIN, "prompt", json!({})),
+                st(1.0, MAIN, "doing: x\nprogress: 1/3 steps\nhide: activity, history\nlayout: now | history; pick\npanel pick: options a=/nope.png b=/nope2.png \"which?\"\nshow: activity\nnote: hello"),
+                ev(2.0, MAIN, "command", json!({"summary": "ls", "ok": true})),
+            ],
+        );
+        let v = ViewState { now: 10.0, prefs: Some("hide: activity\nturn_end: on-drift\n".into()), ..Default::default() };
+        let vm = build(&s, &v);
+        assert_eq!(vm.layout.rows, vec![vec!["now".to_string(), "since".to_string()]]);
+        assert!(vm.layout.hide.is_empty(), "{:?}", vm.layout.hide);
+        assert!(vm.panels.is_empty(), "{:?}", vm.panels);
+        assert!(vm.artifacts.iter().any(|g| g.name == "pick" && g.items.len() == 2), "{:?}", vm.artifacts);
+        assert_eq!(vm.since.first().map(|r| r.text.as_str()), Some("hello"));
+        for (w, h) in [(100, 45), (60, 30)] {
+            let out: Vec<String> = crate::gloss::view_lines(&vm, 0, 0, w, h, &crate::render::Theme::default())
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect();
+            assert!(out.iter().any(|l| l.contains("SINCE YOU LOOKED")) && out.iter().any(|l| l.contains("ARTIFACTS")), "{w}x{h} {out:#?}");
+            assert!(!out.iter().any(|l| l.contains("ACTIVITY") || l.contains("HISTORY")), "{out:#?}");
+        }
+        let _ = crate::render::view_lines(&s, &v, 60, 30, &crate::render::Theme::default());
     }
 
     #[test]
