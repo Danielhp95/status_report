@@ -109,6 +109,37 @@ pub fn prefs_path(env: crate::cli::Env) -> PathBuf {
     })
 }
 
+/// When the pane holds the main agent for one more step at its turn end: the prefs
+/// file's `turn_end:` line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnEnd {
+    /// Every turn: the status as shown, to check once more (the default).
+    EveryTurn,
+    /// Only when the status disagrees with the log.
+    OnDrift,
+    Never,
+}
+
+impl TurnEnd {
+    pub const WORDS: &str = "every-turn, on-drift or never";
+    pub fn parse(word: &str) -> Option<TurnEnd> {
+        match word.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "every-turn" | "every" | "always" => Some(TurnEnd::EveryTurn),
+            "on-drift" | "drift" => Some(TurnEnd::OnDrift),
+            "never" | "off" => Some(TurnEnd::Never),
+            _ => None,
+        }
+    }
+}
+
+/// The `turn_end:` setting; a missing, unreadable or unknown one is `EveryTurn`.
+pub fn turn_end_pref(env: crate::cli::Env) -> TurnEnd {
+    std::fs::read_to_string(prefs_path(env))
+        .ok()
+        .and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("turn_end:").and_then(TurnEnd::parse)))
+        .unwrap_or(TurnEnd::EveryTurn)
+}
+
 pub fn read_prefs() -> Option<String> {
     std::fs::read_to_string(prefs_path(&|k| std::env::var(k).ok())).ok().filter(|s| !s.trim().is_empty())
 }

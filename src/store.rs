@@ -108,6 +108,24 @@ impl Store {
 
     /// Merge fields into meta.json under an exclusive lock; a Null value removes its key.
     pub fn update_meta(&self, session: &str, fields: Map<String, Value>) -> std::io::Result<Map<String, Value>> {
+        self.update_meta_if(session, |_| Some(fields)).map(|(m, _)| m)
+    }
+
+    /// Set `key` to `now` unless it was set within `within` seconds: one caller of many
+    /// (hooks of one event run at once) gets `true`.
+    pub fn claim(&self, session: &str, key: &str, now: f64, within: f64) -> bool {
+        self.update_meta_if(session, |m| {
+            if m.get(key).and_then(Value::as_f64).is_some_and(|t| (now - t).abs() < within) {
+                return None;
+            }
+            Some(Map::from_iter([(key.to_string(), Value::from(now))]))
+        })
+        .is_ok_and(|(_, changed)| changed)
+    }
+
+    /// Under the meta lock, `decide` sees meta.json and returns the fields to merge, or
+    /// None to change nothing. Returns the meta after, and whether it changed.
+    pub fn update_meta_if(&self, session: &str, decide: impl FnOnce(&Map<String, Value>) -> Option<Map<String, Value>>) -> std::io::Result<(Map<String, Value>, bool)> {
         let dir = self.dir(session).ok_or_else(|| std::io::Error::other("bad session name"))?;
         mkdirs(&dir)?;
         let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).mode(0o600).open(dir.join(".meta.lock"))?;
@@ -116,6 +134,9 @@ impl Store {
             libc::flock(fd, libc::LOCK_EX);
         }
         let mut meta = self.read_meta(session);
+        let Some(fields) = decide(&meta) else {
+            return Ok((meta, false));
+        };
         for (k, v) in fields {
             if v.is_null() {
                 meta.remove(&k);
@@ -125,7 +146,7 @@ impl Store {
         }
         write_atomic(&dir.join("meta.json"), &serde_json::to_vec(&Value::Object(meta.clone())).map_err(std::io::Error::other)?)?;
         drop(lock); // closing the fd releases the lock
-        Ok(meta)
+        Ok((meta, true))
     }
 
     pub fn touch_heartbeat(&self, session: &str) {

@@ -4,7 +4,14 @@ use crate::store::{Store, safe_name};
 use serde_json::{Map, Value, json};
 use std::path::Path;
 
-pub const REMIND_AFTER: f64 = 600.0;
+/// `open` asks the session for a status unless it posted or was asked this recently.
+pub const ASK_AGAIN_AFTER: f64 = 600.0;
+/// At most one drift request per agent in this long.
+pub const DRIFT_EVERY: f64 = 180.0;
+/// A step checks for drift at most this often per agent (the check folds the log).
+pub const DRIFT_CHECK_EVERY: f64 = 30.0;
+/// Two `Stop` hooks this close together are one turn end: hold once.
+const HOLD_CLAIM: f64 = 3.0;
 const PRUNE_EVERY: f64 = 86400.0;
 const PRUNE_DAYS: f64 = 14.0;
 const SUMMARY_MAX: usize = 120;
@@ -171,7 +178,7 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
     }
     let meta = ensure_meta(store, session, payload, ctx);
     match event {
-        "PostToolUse" | "PostToolUseFailure" => return post_tool(session, agent, payload, &meta, ctx, event == "PostToolUseFailure"),
+        "PostToolUse" | "PostToolUseFailure" => return post_tool(session, agent, payload, &meta, ctx, event),
         "SubagentStart" => {
             let mut data = obj(&[("agent_type", json!(s(payload, "agent_type")))]);
             if let Some(l) = subagent_label(s(payload, "transcript_path"), None, agent) {
@@ -192,10 +199,14 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
         }
         "Stop" => {
             let _ = store.append(session, agent, "turn_end", json!({}), Some(ctx.now));
+            return hold(session, agent, payload, ctx).map(|reason| json!({"decision": "block", "reason": reason}));
         }
         "UserPromptSubmit" => {
             let _ = store.append(session, agent, "prompt", json!({}), Some(ctx.now));
-            return pending_ask(store, session, agent, &meta, ctx.now).map(|text| added(event, text));
+            return pending_ask(store, session, agent, &meta, ctx.now)
+                .map(str::to_string)
+                .or_else(|| drift_request(session, agent, &meta, ctx, crate::drift::Moment::Prompt))
+                .map(|text| added(event, &text));
         }
         "CwdChanged" => return watch(store, session, event),
         "SessionStart" => {
@@ -238,7 +249,8 @@ fn pre_tool(session: &str, agent: &str, payload: &Value) -> Option<Value> {
     Some(json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": new}}))
 }
 
-fn post_tool(session: &str, agent: &str, payload: &Value, meta: &Map<String, Value>, ctx: &Ctx, failed: bool) -> Option<Value> {
+fn post_tool(session: &str, agent: &str, payload: &Value, meta: &Map<String, Value>, ctx: &Ctx, event: &str) -> Option<Value> {
+    let failed = event == "PostToolUseFailure";
     let store = ctx.store;
     let tool = s(payload, "tool_name").unwrap_or("tool");
     let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
@@ -279,8 +291,53 @@ fn post_tool(session: &str, agent: &str, payload: &Value, meta: &Map<String, Val
         }
     }
     pending_ask(store, session, agent, meta, ctx.now)
-        .map(|text| added("PostToolUse", text))
-        .or_else(|| reminder(store, session, agent, meta, ctx.now))
+        .map(str::to_string)
+        .or_else(|| drift_request(session, agent, meta, ctx, crate::drift::Moment::Step))
+        .map(|text| added(event, &text))
+}
+
+/// The one drift request for this agent, when the pane is open and it is due: after a
+/// step at most every `DRIFT_CHECK_EVERY` s and one per `DRIFT_EVERY` s; on a prompt, the
+/// user's reply to an open ask.
+fn drift_request(session: &str, agent: &str, meta: &Map<String, Value>, ctx: &Ctx, at: crate::drift::Moment) -> Option<String> {
+    let store = ctx.store;
+    if !store.view_alive(session, 10.0) {
+        return None;
+    }
+    let recent = |k: &str, within: f64| meta.get(&format!("{k}_{agent}")).and_then(Value::as_f64).is_some_and(|t| ctx.now - t < within);
+    if at == crate::drift::Moment::Step && (recent("drift_at", DRIFT_EVERY) || recent("drift_checked", DRIFT_CHECK_EVERY)) {
+        return None;
+    }
+    if at == crate::drift::Moment::Step {
+        let _ = store.update_meta(session, obj(&[(&format!("drift_checked_{agent}"), json!(ctx.now))]));
+    }
+    let (s, _) = crate::model::Session::from_log(session, store.events_path(session)?);
+    let r = crate::drift::detect(&s, agent, ctx.now, at)?;
+    let _ = store.update_meta(session, obj(&[(&format!("drift_at_{agent}"), json!(ctx.now))]));
+    Some(r.text)
+}
+
+/// At the main agent's turn end, while the pane is open: what to hold it one more step
+/// with, by the `turn_end:` setting. Never a turn already held (`stop_hook_active`).
+fn hold(session: &str, agent: &str, payload: &Value, ctx: &Ctx) -> Option<String> {
+    use crate::show::TurnEnd;
+    let store = ctx.store;
+    if agent != "main" || payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false) || !store.view_alive(session, 10.0) {
+        return None;
+    }
+    let pref = crate::show::turn_end_pref(ctx.env);
+    if pref == TurnEnd::Never || !store.claim(session, "held_at", ctx.now, HOLD_CLAIM) {
+        return None;
+    }
+    let (s, _) = crate::model::Session::from_log(session, store.events_path(session)?);
+    match crate::drift::detect(&s, agent, ctx.now, crate::drift::Moment::TurnEnd) {
+        Some(r) => {
+            let _ = store.update_meta(session, obj(&[("drift_at_main", json!(ctx.now))]));
+            Some(r.text)
+        }
+        None if pref == TurnEnd::EveryTurn => Some(crate::drift::turn_end_text(&s, ctx.now)),
+        None => None,
+    }
 }
 
 /// What the session is told when the user opens the pane for it.
@@ -320,7 +377,7 @@ fn claim_ask(store: &Store, session: &str, now: f64) -> Option<&'static str> {
     if !store.read_meta(session).get("ask_pending").and_then(Value::as_bool).unwrap_or(false) {
         return None;
     }
-    let _ = store.update_meta(session, obj(&[("ask_pending", Value::Null), ("last_nudge_main", json!(now))]));
+    let _ = store.update_meta(session, obj(&[("ask_pending", Value::Null), ("drift_at_main", json!(now))]));
     Some(ASK)
 }
 
@@ -357,31 +414,6 @@ fn prune_pids(store: &Store) {
             let _ = std::fs::remove_file(e.path());
         }
     }
-}
-
-fn reminder(store: &Store, session: &str, agent: &str, meta: &Map<String, Value>, now: f64) -> Option<Value> {
-    if !store.view_alive(session, 10.0) {
-        return None;
-    }
-    let last = meta.get(&format!("last_post_{agent}")).and_then(Value::as_f64);
-    if last.is_none() && agent != "main" {
-        return None; // a helper never asked to post isn't nagged
-    }
-    if last.is_some_and(|t| now - t < REMIND_AFTER) {
-        return None;
-    }
-    if meta.get(&format!("last_nudge_{agent}")).and_then(Value::as_f64).is_some_and(|t| now - t < REMIND_AFTER) {
-        return None;
-    }
-    let _ = store.update_meta(session, obj(&[(&format!("last_nudge_{agent}"), json!(now))]));
-    let when = match last {
-        None => "you have not posted a status yet".to_string(),
-        Some(t) => format!("your last status post was {} min ago", ((now - t) / 60.0) as i64),
-    };
-    let text = format!(
-        "The status pane for this session is open and {when}. If anything changed, post an update with `agent-status <<'STATUS'` (only the keys that changed; see the agent-status skill)."
-    );
-    Some(json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}))
 }
 
 /// After /clear or a resume in a pane whose view is open, point old and new at each other.
@@ -535,17 +567,153 @@ mod tests {
         assert!(!serde_json::to_string(&ev).unwrap().contains("secret"));
     }
 
+    fn ctx_of(t: &T, event: &str, now: f64, extra: Value, env: &dyn Fn(&str) -> Option<String>) -> Option<Value> {
+        let mut p = json!({"session_id": "s1", "cwd": "/p", "transcript_path": "/p/s1.jsonl", "hook_event_name": event});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        handle(event, &p, &Ctx { store: &t.store, env, now })
+    }
+    fn post(t: &T, now: f64, text: &str) {
+        t.store.append("s1", "main", "status", serde_json::to_value(crate::format::parse(text)).unwrap(), Some(now)).unwrap();
+    }
+    fn context(out: Option<Value>) -> Option<String> {
+        out.and_then(|o| o["hookSpecificOutput"]["additionalContext"].as_str().map(str::to_string))
+    }
+    /// A helper finished and its item is still doing: the drift a step delivers.
+    fn finished_helper(t: &T, now: f64) {
+        run(t, "UserPromptSubmit", now - 100.0, json!({}));
+        post(t, now - 90.0, "plan:\n- [>] Search\ndoing: d");
+        run(t, "SubagentStart", now - 80.0, json!({"agent_id": "a1"}));
+        t.store.append("s1", "a1", "agent_label", json!({"label": "search lane"}), Some(now - 80.0)).unwrap();
+        run(t, "SubagentStop", now - 60.0, json!({"agent_id": "a1", "last_assistant_message": "5 tests pass"}));
+    }
+
     #[test]
-    fn reminder_only_when_view_alive_stale_and_rate_limited() {
+    fn step_delivers_drift_once_per_3_min() {
         let t = t();
         let now = crate::store::now();
-        assert!(run(&t, "PostToolUse", now, bash("ls")).is_none());
+        finished_helper(&t, now);
         t.store.touch_heartbeat("s1");
-        assert!(run(&t, "PostToolUse", now, bash("ls")).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("not posted"));
-        assert!(run(&t, "PostToolUse", now + 300.0, bash("ls")).is_none());
-        t.store.update_meta("s1", obj(&[("last_post_main", json!(now + 650.0))])).unwrap();
-        assert!(run(&t, "PostToolUse", now + 700.0, bash("ls")).is_none());
-        assert!(run(&t, "PostToolUse", now + 1300.0, bash("ls")).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("10 min ago"));
+        let text = context(run(&t, "PostToolUse", now, bash("ls"))).expect("a request");
+        assert!(text.contains("'search lane' finished 1m ago ('5 tests pass')") && text.contains("done: Search"), "{text}");
+        assert!(run(&t, "PostToolUse", now + 40.0, bash("ls")).is_none(), "one per 3 min");
+        assert!(context(run(&t, "PostToolUse", now + 200.0, bash("ls"))).is_some(), "still drifting after 3 min");
+        post(&t, now + 210.0, "done: Search");
+        assert!(run(&t, "PostToolUse", now + 400.0, bash("ls")).is_none(), "answered");
+    }
+
+    #[test]
+    fn checks_at_most_every_30s() {
+        let t = t();
+        let now = crate::store::now();
+        t.store.touch_heartbeat("s1");
+        run(&t, "UserPromptSubmit", now - 100.0, json!({}));
+        post(&t, now - 90.0, "plan:\n- [>] Search\ndoing: d");
+        assert!(run(&t, "PostToolUse", now, bash("ls")).is_none());
+        // a helper finishes right after the check: the next check waits its 30 s
+        run(&t, "SubagentStart", now + 1.0, json!({"agent_id": "a1"}));
+        t.store.append("s1", "a1", "agent_label", json!({"label": "search lane"}), Some(now + 1.0)).unwrap();
+        run(&t, "SubagentStop", now + 2.0, json!({"agent_id": "a1"}));
+        assert!(run(&t, "PostToolUse", now + 10.0, bash("ls")).is_none());
+        assert!(context(run(&t, "PostToolUse", now + 31.0, bash("ls"))).is_some());
+    }
+
+    #[test]
+    fn no_view_no_hold_no_request() {
+        let t = t();
+        let now = crate::store::now();
+        finished_helper(&t, now);
+        assert!(run(&t, "PostToolUse", now, bash("ls")).is_none());
+        assert!(run(&t, "UserPromptSubmit", now + 1.0, json!({})).is_none());
+        assert!(run(&t, "Stop", now + 2.0, json!({"stop_hook_active": false})).is_none());
+    }
+
+    #[test]
+    fn hold_every_turn_by_default() {
+        let t = t();
+        let now = crate::store::now();
+        t.store.touch_heartbeat("s1");
+        run(&t, "UserPromptSubmit", now - 10.0, json!({}));
+        post(&t, now - 5.0, "doing: Fixing X\nstate: done");
+        let out = run(&t, "Stop", now, json!({"stop_hook_active": false})).unwrap();
+        assert_eq!(out["decision"], "block");
+        let reason = out["reason"].as_str().unwrap();
+        assert!(reason.contains("doing: Fixing X") && reason.ends_with("without adding to your reply."), "{reason}");
+        // the turn_end event is still logged
+        assert_eq!(t.store.read_events("s1").last().unwrap().kind, "turn_end");
+    }
+
+    #[test]
+    fn hold_once_per_turn() {
+        let t = t();
+        let now = crate::store::now();
+        t.store.touch_heartbeat("s1");
+        run(&t, "UserPromptSubmit", now - 10.0, json!({}));
+        post(&t, now - 5.0, "doing: x");
+        assert!(run(&t, "Stop", now, json!({"stop_hook_active": false})).is_some());
+        // the step it was held for ends: Claude says the hook is active
+        assert!(run(&t, "Stop", now + 5.0, json!({"stop_hook_active": true})).is_none());
+        // two Stop hooks of one turn end (hooks of one event run at once)
+        assert!(run(&t, "Stop", now + 1.0, json!({"stop_hook_active": false})).is_none());
+        // a new turn is held again
+        run(&t, "UserPromptSubmit", now + 20.0, json!({}));
+        assert!(run(&t, "Stop", now + 30.0, json!({"stop_hook_active": false})).is_some());
+        // a helper's stop is never held
+        assert!(run(&t, "Stop", now + 60.0, json!({"agent_id": "a1"})).is_none());
+    }
+
+    #[test]
+    fn on_drift_holds_only_on_drift_and_never_never_holds() {
+        let d = tempfile::tempdir().unwrap();
+        let prefs = d.path().join("layout");
+        let p = prefs.to_string_lossy().to_string();
+        let env = move |k: &str| (k == "AGENT_STATUS_PREFS").then(|| p.clone());
+        let t = t();
+        let now = crate::store::now();
+        t.store.touch_heartbeat("s1");
+        run(&t, "UserPromptSubmit", now - 10.0, json!({}));
+        post(&t, now - 5.0, "doing: x\nstate: done");
+        std::fs::write(&prefs, "hide: notes\nturn_end: on-drift\n").unwrap();
+        assert!(ctx_of(&t, "Stop", now, json!({}), &env).is_none(), "nothing drifts");
+        finished_helper(&t, now + 200.0);
+        let out = ctx_of(&t, "Stop", now + 200.0, json!({}), &env).unwrap();
+        assert!(out["reason"].as_str().unwrap().contains("'search lane' finished"), "{out}");
+        std::fs::write(&prefs, "turn_end: never\n").unwrap();
+        assert!(ctx_of(&t, "Stop", now + 300.0, json!({}), &env).is_none());
+    }
+
+    #[test]
+    fn bad_prefs_default_every_turn() {
+        let d = tempfile::tempdir().unwrap();
+        let prefs = d.path().join("layout");
+        std::fs::write(&prefs, "turn_end: sometimes\n\u{0}garbage").unwrap();
+        let p = prefs.to_string_lossy().to_string();
+        assert_eq!(crate::show::turn_end_pref(&move |k: &str| (k == "AGENT_STATUS_PREFS").then(|| p.clone())), crate::show::TurnEnd::EveryTurn);
+        assert_eq!(crate::show::turn_end_pref(&|_: &str| Some("/nonexistent/x".into())), crate::show::TurnEnd::EveryTurn);
+    }
+
+    #[test]
+    fn prompt_delivers_ask_answered() {
+        let t = t();
+        let now = crate::store::now();
+        t.store.touch_heartbeat("s1");
+        post(&t, now - 30.0, "ask: Merge now? | guess: yes");
+        let text = context(run(&t, "UserPromptSubmit", now, json!({}))).expect("a request");
+        assert!(text.contains("'Merge now?'") && text.contains("ask: -"), "{text}");
+    }
+
+    #[test]
+    fn pending_ask_still_wins() {
+        let t = t();
+        let now = crate::store::now();
+        finished_helper(&t, now);
+        t.store.touch_heartbeat("s1");
+        t.store.update_meta("s1", obj(&[("ask_pending", json!(true))])).unwrap();
+        assert_eq!(context(run(&t, "PostToolUse", now, bash("ls"))).as_deref(), Some(ASK));
+        // and the drift waits its 3 minutes after it
+        assert!(run(&t, "PostToolUse", now + 60.0, bash("ls")).is_none());
+        assert!(context(run(&t, "PostToolUse", now + 200.0, bash("ls"))).is_some());
     }
 
     #[test]
@@ -562,7 +730,7 @@ mod tests {
         assert_eq!(out["hookSpecificOutput"]["additionalContext"], ASK);
         assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PostToolUse");
         assert!(!t.store.read_meta("s1").contains_key("ask_pending"));
-        // and the generic reminder stays quiet after it
+        // and nothing else is asked right after it
         assert!(run(&t, "PostToolUse", now + 1.0, bash("ls")).is_none());
         // on a prompt, with that event's name
         t.store.update_meta("s1", obj(&[("ask_pending", json!(true))])).unwrap();

@@ -15,7 +15,7 @@ pub const TEXT_KEYS: &[&str] = &[
     "hypothesis", "watch", "show", "hide", "layout",
 ];
 /// Values that mean "nothing" for keys where nothing is the absence of the key.
-const EMPTY_WORDS: &[&str] = &["none", "no", "n/a", "na", "nothing", "-", "null", "nil", "(none)"];
+pub(crate) const EMPTY_WORDS: &[&str] = &["none", "no", "n/a", "na", "nothing", "-", "null", "nil", "(none)"];
 const CLEAR_ON_EMPTY: &[&str] = &["ask", "question", "hypothesis", "watch", "progress", "phase", "show", "hide", "layout"];
 /// The pane's sections, by the names `show:` and `hide:` use.
 /// `activity` and `history` are old names: accepted, `history` drawn as `since`.

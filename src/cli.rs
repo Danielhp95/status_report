@@ -245,7 +245,7 @@ fn wants_ask(env: Env, flag: Option<bool>) -> bool {
 }
 
 /// Ask the session for a full status, unless it posted or was asked within
-/// `hooks::REMIND_AFTER`: set `ask_pending` and write the file its `FileChanged` hook
+/// `hooks::ASK_AGAIN_AFTER`: set `ask_pending` and write the file its `FileChanged` hook
 /// watches. A session that isn't watching is told at its next step instead. Returns
 /// what to add to `open`'s message.
 pub fn maybe_ask(store: &Store, env: Env, session: &str, flag: Option<bool>) -> Option<String> {
@@ -254,7 +254,7 @@ pub fn maybe_ask(store: &Store, env: Env, session: &str, flag: Option<bool>) -> 
     }
     let meta = store.read_meta(session);
     let t = now();
-    let recent = |k: &str| meta.get(k).and_then(Value::as_f64).is_some_and(|x| t - x < hooks::REMIND_AFTER);
+    let recent = |k: &str| meta.get(k).and_then(Value::as_f64).is_some_and(|x| t - x < hooks::ASK_AGAIN_AFTER);
     if recent("last_post_main") || recent("asked_at") {
         return None;
     }
@@ -331,10 +331,22 @@ pub fn hook(store: &Store, env: Env, event: &str, stdin: &str) -> Option<String>
 }
 
 /// Run the command line; returns the exit code.
-/// Merge `show:`/`hide:` lines into the prefs file; `key: -` removes one.
+/// Merge `show:`/`hide:`/`layout:`/`turn_end:` lines into the prefs file; `key: -` removes one.
 fn prefs(path: &std::path::Path, current: &str, input: &str) -> (i32, String) {
-    let old = crate::format::parse(current);
-    let new = crate::format::parse(input);
+    // turn_end is a setting, not a layout name: read it from the lines themselves
+    let turn_end = |text: &str| text.lines().find_map(|l| l.trim().strip_prefix("turn_end:").map(|v| v.trim().to_string()));
+    let (given, kept) = (turn_end(input), turn_end(current));
+    let without = |text: &str| text.lines().filter(|l| !l.trim().starts_with("turn_end:")).collect::<Vec<_>>().join("\n");
+    let turn_end_line = match given.as_deref() {
+        Some(v) if crate::format::EMPTY_WORDS.contains(&v.to_ascii_lowercase().as_str()) || v.is_empty() => None,
+        Some(v) => match crate::show::TurnEnd::parse(v) {
+            Some(_) => Some(v.to_ascii_lowercase()),
+            None => return (2, format!("agent-status prefs: turn_end must be {} (got {v:?})", crate::show::TurnEnd::WORDS)),
+        },
+        None => kept,
+    };
+    let old = crate::format::parse(&without(current));
+    let new = crate::format::parse(&without(input));
     let mut lines = Vec::new();
     for key in ["show", "hide", "layout"] {
         if new.clear.iter().any(|k| k == key) {
@@ -346,12 +358,15 @@ fn prefs(path: &std::path::Path, current: &str, input: &str) -> (i32, String) {
             lines.push(format!("{key}: {v}"));
         }
     }
+    if let Some(v) = turn_end_line {
+        lines.push(format!("turn_end: {v}"));
+    }
     let other: Vec<&String> = new.set.keys().filter(|k| !matches!(k.as_str(), "show" | "hide" | "layout")).collect();
     if !other.is_empty() {
         return (
             2,
             format!(
-                "agent-status prefs: only show:, hide: and layout: are kept (got {}); save panels with `agent-status template NAME`",
+                "agent-status prefs: only show:, hide:, layout: and turn_end: are kept (got {}); save panels with `agent-status template NAME`",
                 other.iter().map(|k| k.trim_start_matches("x.")).collect::<Vec<_>>().join(", ")
             ),
         );
@@ -638,6 +653,30 @@ mod tests {
         let (code, msg) = prefs(&p, "", "layout: now | look; plan\n");
         assert_eq!(code, 0, "{msg}");
         assert!(std::fs::read_to_string(&p).unwrap().contains("layout: now | look; plan"));
+    }
+
+    #[test]
+    fn prefs_keep_turn_end_and_reject_bad_values() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("layout");
+        let (code, msg) = prefs(&p, "hide: notes\n", "turn_end: on-drift\n");
+        assert_eq!(code, 0, "{msg}");
+        let saved = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(saved, "hide: notes\nturn_end: on-drift\n");
+        let env = |k: &str| (k == "AGENT_STATUS_PREFS").then(|| p.to_string_lossy().to_string());
+        assert_eq!(crate::show::turn_end_pref(&env), crate::show::TurnEnd::OnDrift);
+        // another change keeps it; a bad value changes nothing and names the three
+        let (code, _) = prefs(&p, &saved, "show: plan\n");
+        assert_eq!(code, 0);
+        let saved = std::fs::read_to_string(&p).unwrap();
+        assert!(saved.contains("turn_end: on-drift") && saved.contains("show: plan"), "{saved}");
+        let (code, msg) = prefs(&p, &saved, "turn_end: sometimes\n");
+        assert_eq!(code, 2);
+        assert!(msg.contains("every-turn, on-drift or never"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), saved);
+        // `turn_end: -` goes back to the default
+        prefs(&p, &saved, "turn_end: -\n");
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("turn_end"));
     }
 
     #[test]

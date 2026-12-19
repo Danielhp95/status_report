@@ -54,7 +54,7 @@
         {
           "type": "command",
           "command": "@agentStatus@ hook Stop",
-          "timeout": 5
+          "timeout": 10
         }
       ]
     }
