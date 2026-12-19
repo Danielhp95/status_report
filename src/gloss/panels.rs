@@ -222,6 +222,12 @@ fn table_lines(p: &crate::viewmodel::Panel, iw: usize, t: &Theme) -> Vec<Line<'s
 
 /// Pictures side by side when there's room (each at least 14 cells), else stacked.
 pub(super) fn image_lines(p: &crate::viewmodel::Panel, iw: usize, cx: &Cx, out: &mut Vec<Placement>) -> Vec<Line<'static>> {
+    image_cells(p, iw, cx, out).0
+}
+
+/// [`image_lines`], and where each picture is: (line, columns, picture index), its label
+/// and caption rows included.
+pub(super) fn image_cells(p: &crate::viewmodel::Panel, iw: usize, cx: &Cx, out: &mut Vec<Placement>) -> (Vec<Line<'static>>, Vec<(usize, Range<usize>, usize)>) {
     let t = cx.t;
     let n = p.images.len().max(1);
     let gap = 2;
@@ -247,11 +253,22 @@ pub(super) fn image_lines(p: &crate::viewmodel::Panel, iw: usize, cx: &Cx, out: 
         }
         lines
     };
+    let mut hits = Vec::new();
     if side {
-        let cols = p.images.iter().enumerate().map(|(k, pic)| (one(k, pic, out), cw)).collect();
-        join(cols, gap)
+        let cols: Vec<(Vec<Line<'static>>, usize)> = p.images.iter().enumerate().map(|(k, pic)| (one(k, pic, out), cw)).collect();
+        for (k, (lines, _)) in cols.iter().enumerate() {
+            let x = k * (cw + gap);
+            hits.extend((0..lines.len()).map(|r| (r, x..x + cw, k)));
+        }
+        (join(cols, gap), hits)
     } else {
-        p.images.iter().enumerate().flat_map(|(k, pic)| one(k, pic, out)).collect()
+        let mut lines = Vec::new();
+        for (k, pic) in p.images.iter().enumerate() {
+            let ls = one(k, pic, out);
+            hits.extend((lines.len()..lines.len() + ls.len()).map(|r| (r, 0..iw, k)));
+            lines.extend(ls);
+        }
+        (lines, hits)
     }
 }
 
@@ -283,6 +300,6 @@ pub(super) fn panel(p: &crate::viewmodel::Panel, width: usize, cx: &Cx, out: &mu
     let lines = section(&p.title.to_uppercase(), &format!("{} ago", ago(p.age_s)), body, width, t);
     // a picture is never cut; other panels keep their first lines
     let n = if p.kind == Kind::Image { lines.len() } else { lines.len().min(6) };
-    Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 220, fill: false, shed: None }
+    Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 220, fill: false, shed: None, hits: Vec::new() }
 }
 
