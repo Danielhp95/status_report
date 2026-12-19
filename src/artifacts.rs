@@ -1,0 +1,517 @@
+//! What a session made for its owner to open: pages published, files sent, documents
+//! and pictures written, commits and merges on the main branch, and what the agents name
+//! themselves (`artifact: …`). Hooks record them (`from_tool`), posts add to them, and
+//! `groups` gathers them into named sets (a set of pictures to choose between).
+
+use crate::model::Session;
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArtKind {
+    Page,
+    Sent,
+    Picture,
+    Doc,
+    Commit,
+    Merge,
+    Push,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Artifact {
+    pub ts: f64,
+    pub agent: String,
+    pub kind: ArtKind,
+    pub name: String,
+    pub target: String,
+    pub what: Option<String>,
+    pub group: Option<String>,
+    pub temporary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub name: String,
+    pub title: Option<String>,
+    pub items: Vec<Artifact>,
+    /// A panel declared with `pin`: its pictures stay drawn.
+    pub pinned: bool,
+}
+
+impl ArtKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            ArtKind::Page => "page",
+            ArtKind::Sent => "sent",
+            ArtKind::Picture => "picture",
+            ArtKind::Doc => "doc",
+            ArtKind::Commit => "commit",
+            ArtKind::Merge => "merge",
+            ArtKind::Push => "push",
+        }
+    }
+    fn from_name(s: &str) -> Option<ArtKind> {
+        Some(match s {
+            "page" => ArtKind::Page,
+            "sent" => ArtKind::Sent,
+            "picture" => ArtKind::Picture,
+            "doc" => ArtKind::Doc,
+            "commit" => ArtKind::Commit,
+            "merge" => ArtKind::Merge,
+            "push" => ArtKind::Push,
+            _ => return None,
+        })
+    }
+}
+
+impl Group {
+    /// When the set last changed: its newest item.
+    pub fn ts(&self) -> f64 {
+        self.items.iter().map(|a| a.ts).fold(0.0, f64::max)
+    }
+}
+
+const PICTURES: &[&str] = &["png", "jpg", "jpeg", "svg", "webp", "gif"];
+const DOCS: &[&str] = &["md", "html", "htm", "pdf"];
+
+fn ext(path: &str) -> String {
+    std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
+}
+
+fn basename(path: &str) -> String {
+    std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path).to_string()
+}
+
+fn temporary(path: &str) -> bool {
+    path.starts_with("/tmp/") || path.starts_with("/dev/shm/")
+}
+
+/// A document the user may open: not code, not the repo's own instructions, not memory.
+fn is_document(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    let name = basename(path);
+    DOCS.contains(&ext(path).as_str())
+        && !matches!(name.as_str(), "README.md" | "AGENTS.md" | "CLAUDE.md" | "SKILL.md" | "MEMORY.md" | "CHANGELOG.md")
+        && !p.components().any(|c| matches!(c.as_os_str().to_str(), Some("src" | "tests" | "test" | ".claude" | "node_modules")))
+}
+
+fn event(kind: ArtKind, name: String, target: String, what: Option<String>, group: Option<String>) -> Value {
+    let mut v = serde_json::json!({"kind": kind.name(), "name": name, "temporary": temporary(&target), "target": target});
+    if let Some(w) = what.filter(|w| !w.trim().is_empty()) {
+        v["what"] = Value::String(w);
+    }
+    if let Some(g) = group.filter(|g| !g.trim().is_empty()) {
+        v["group"] = Value::String(g);
+    }
+    v
+}
+
+fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(Value::as_str).filter(|x| !x.is_empty())
+}
+
+/// The texts of a tool result: a string, `[{type: text, text}]`, or `{content: [...]}`.
+fn texts(v: &Value) -> Vec<String> {
+    match v {
+        Value::String(t) => vec![t.clone()],
+        Value::Array(items) => items.iter().flat_map(texts).collect(),
+        Value::Object(o) => match (o.get("text"), o.get("content")) {
+            (Some(Value::String(t)), _) => vec![t.clone()],
+            (_, Some(c)) => texts(c),
+            _ => vec![v.to_string()],
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn page(tool: &str, input: &Value, response: &Value) -> Option<Value> {
+    let (mut url, mut title, mut slug) = (None, None, s(input, "slug").map(str::to_string));
+    for t in texts(response) {
+        if let Ok(j) = serde_json::from_str::<Value>(t.trim()) {
+            url = url.or_else(|| s(&j, "url").map(str::to_string));
+            title = title.or_else(|| s(&j, "title").map(str::to_string));
+            slug = slug.or_else(|| s(&j, "slug").map(str::to_string));
+        }
+        if url.is_none()
+            && let Some(i) = t.find("https://")
+        {
+            let rest = &t[i..];
+            let end = rest.find(|c: char| c == '"' || c == '\\' || c.is_whitespace() || c == ')').unwrap_or(rest.len());
+            url = Some(rest[..end].to_string());
+        }
+    }
+    let _ = tool;
+    let name = s(input, "title")
+        .or(s(input, "artifact_title"))
+        .map(str::to_string)
+        .or(title)
+        .or_else(|| slug.as_ref().map(|sl| format!("page {}", sl.split('-').next().unwrap_or(sl))))
+        .unwrap_or_else(|| "page".into());
+    let target = url.or(slug)?;
+    Some(event(ArtKind::Page, name, target, None, None))
+}
+
+/// The git commands of a shell command: (folder, subcommand), reading `cd DIR` and `git -C DIR`.
+fn git_steps(cmd: &str, cwd: &str) -> Vec<(String, String)> {
+    let mut dir = cwd.to_string();
+    let mut out = Vec::new();
+    let join = |base: &str, d: &str| -> String {
+        let d = d.trim_matches(|c| c == '"' || c == '\'');
+        let d = crate::panel::expand_home(d);
+        if d.starts_with('/') || d.starts_with('~') { d } else { format!("{}/{d}", base.trim_end_matches('/')) }
+    };
+    for seg in cmd.split(['\n', ';', '|', '&']) {
+        let words: Vec<&str> = seg.split_whitespace().collect();
+        match words.as_slice() {
+            ["cd", d, ..] => dir = join(&dir, d),
+            [g, rest @ ..] if *g == "git" || g.ends_with("/git") => {
+                let mut here = dir.clone();
+                let mut i = 0;
+                while i < rest.len() && rest[i].starts_with('-') {
+                    if rest[i] == "-C" && i + 1 < rest.len() {
+                        here = join(&dir, rest[i + 1]);
+                        i += 1;
+                    } else if rest[i] == "-c" {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                if let Some(sub) = rest.get(i) {
+                    out.push((here, sub.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn commit(cmd: &str, cwd: Option<&str>, git: &dyn Fn(&str, &[&str]) -> Option<String>) -> Option<Value> {
+    if !cmd.contains("git") {
+        return None;
+    }
+    let steps: Vec<(String, String)> = git_steps(cmd, cwd.unwrap_or(".")).into_iter().filter(|(_, sub)| matches!(sub.as_str(), "commit" | "merge" | "push")).collect();
+    let (dir, _) = steps.last()?.clone();
+    let branch = git(&dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if !matches!(branch.trim(), "main" | "master") {
+        return None;
+    }
+    let line = git(&dir, &["log", "-1", "--format=%h%x09%s"])?;
+    let (hash, subject) = line.trim().split_once('\t')?;
+    let made = steps.iter().any(|(_, s)| s != "push");
+    let pushed = steps.iter().any(|(_, s)| s == "push");
+    let kind = match (made, subject.starts_with("Merge")) {
+        (true, true) => ArtKind::Merge,
+        (true, false) => ArtKind::Commit,
+        (false, _) => ArtKind::Push,
+    };
+    let what = (made && pushed).then(|| "pushed".to_string());
+    Some(event(kind, subject.to_string(), hash.to_string(), what, None))
+}
+
+/// The `artifact` events a finished tool call makes, if any. `git(dir, args)` runs git
+/// (only for a shell command that commits, merges or pushes).
+pub fn from_tool(tool: &str, input: &Value, response: &Value, cwd: Option<&str>, git: &dyn Fn(&str, &[&str]) -> Option<String>) -> Vec<Value> {
+    match tool {
+        "SendUserFile" => {
+            let files: Vec<&str> = input.get("files").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            let caption = s(input, "caption").map(str::to_string);
+            let several = files.len() > 1;
+            files
+                .iter()
+                .map(|f| {
+                    let (what, group) = if several { (None, caption.clone()) } else { (caption.clone(), None) };
+                    event(ArtKind::Sent, basename(f), f.to_string(), what, group)
+                })
+                .collect()
+        }
+        "Write" => {
+            let Some(p) = s(input, "file_path") else { return Vec::new() };
+            if PICTURES.contains(&ext(p).as_str()) {
+                vec![event(ArtKind::Picture, basename(p), p.to_string(), None, None)]
+            } else if is_document(p) {
+                vec![event(ArtKind::Doc, basename(p), p.to_string(), None, None)]
+            } else {
+                Vec::new()
+            }
+        }
+        "Bash" => s(input, "command").and_then(|c| commit(c, cwd, git)).into_iter().collect(),
+        t if ["__publish_version", "__publish_files", "__edit_version", "__create_from_type"].iter().any(|e| t.ends_with(e)) => page(t, input, response).into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// git, run in `dir` with a one-second budget; None on any failure.
+pub fn run_git(dir: &str, args: &[&str]) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("git").arg("-C").arg(dir).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return None,
+            Ok(None) if start.elapsed() > std::time::Duration::from_secs(1) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(_) => return None,
+        }
+    }
+    let mut out = String::new();
+    std::io::Read::read_to_string(child.stdout.as_mut()?, &mut out).ok()?;
+    Some(out.trim().to_string())
+}
+
+/// An `artifact` event's data as an artifact.
+pub fn from_event(ts: f64, agent: &str, d: &Value) -> Option<Artifact> {
+    let kind = ArtKind::from_name(s(d, "kind")?)?;
+    let target = s(d, "target").unwrap_or("").to_string();
+    Some(Artifact {
+        ts,
+        agent: agent.to_string(),
+        kind,
+        name: s(d, "name").map(str::to_string).unwrap_or_else(|| basename(&target)),
+        temporary: d.get("temporary").and_then(Value::as_bool).unwrap_or_else(|| temporary(&target)),
+        target,
+        what: s(d, "what").map(str::to_string),
+        group: s(d, "group").map(str::to_string),
+    })
+}
+
+/// A target's kind, for what an agent names itself.
+fn kind_of_target(target: &str) -> ArtKind {
+    if target.starts_with("http://") || target.starts_with("https://") {
+        ArtKind::Page
+    } else if PICTURES.contains(&ext(target).as_str()) {
+        ArtKind::Picture
+    } else {
+        ArtKind::Doc
+    }
+}
+
+/// What a posted `artifact:` line names: one item, or a set of `label=path` pictures with a title.
+pub fn from_post(ts: f64, agent: &str, p: &crate::format::PostedArtifact) -> (Vec<Artifact>, Option<String>) {
+    let text = p.text.trim();
+    let mk = |target: &str, name: String, what: Option<String>| Artifact {
+        ts,
+        agent: agent.to_string(),
+        kind: kind_of_target(target),
+        name,
+        target: target.to_string(),
+        what,
+        group: p.group.clone(),
+        temporary: temporary(target),
+    };
+    let set = p.group.is_some() && (text.contains('"') || text.split_whitespace().filter(|w| w.contains('=')).count() >= 1);
+    if set {
+        let spec = crate::panel::parse_spec(&format!("gallery {text}"));
+        let items = crate::panel::pictures(&spec, None)
+            .into_iter()
+            .map(|(label, path)| {
+                let name = if label.is_empty() { basename(&path) } else { label };
+                mk(&path, name, None)
+            })
+            .collect();
+        return (items, spec.title);
+    }
+    let (target, what) = text.split_once(" — ").or_else(|| text.split_once(" - ")).map_or((text, None), |(a, b)| (a.trim(), Some(b.trim().to_string())));
+    let target = crate::panel::expand_home(target);
+    let name = if target.starts_with("http") { what.clone().unwrap_or_else(|| target.clone()) } else { basename(&target) };
+    (vec![mk(&target, name, what)], None)
+}
+
+/// Add one, keeping one per target: a later one moves it to its time, and a push of a
+/// listed commit marks that commit pushed.
+pub fn add(list: &mut Vec<Artifact>, mut a: Artifact) {
+    if !a.target.is_empty()
+        && let Some(i) = list.iter().position(|o| o.target == a.target)
+    {
+        let old = list.remove(i);
+        if a.kind == ArtKind::Push && matches!(old.kind, ArtKind::Commit | ArtKind::Merge) {
+            a.kind = old.kind;
+            a.name = old.name.clone();
+            a.what = Some("pushed".into());
+        }
+        if a.what.is_none() {
+            a.what = old.what;
+        }
+        if a.group.is_none() {
+            a.group = old.group;
+        }
+    }
+    list.push(a);
+}
+
+/// Everything made, in named sets, newest first. An artifact outside a set is a set of
+/// one named after it; an `options`/`gallery` panel is a set named by its id.
+pub fn groups(s: &Session) -> Vec<Group> {
+    let mut out: Vec<Group> = Vec::new();
+    for a in s.artifacts.iter() {
+        match &a.group {
+            Some(g) => match out.iter_mut().find(|x| x.name == *g && x.items.iter().all(|i| i.group.as_deref() == Some(g))) {
+                Some(x) => x.items.push(a.clone()),
+                None => out.push(Group { name: g.clone(), title: s.artifact_titles.get(g).cloned(), items: vec![a.clone()], pinned: false }),
+            },
+            None => out.push(Group { name: a.name.clone(), title: None, items: vec![a.clone()], pinned: false }),
+        }
+    }
+    for a in std::iter::once(s.main()).chain(s.helpers()) {
+        for (id, spec) in crate::panel::declared(&a.fields, &a.set_at).into_iter().filter(|(_, sp)| sp.group) {
+            let key = format!("x.{id}");
+            let value: Option<Vec<String>> = a.fields.get(&key).map(|f| match f {
+                crate::format::Field::Text(t) => vec![t.clone()],
+                crate::format::Field::List(l) => l.clone(),
+            });
+            let ts = a.set_at.get(&key).copied().unwrap_or(0.0).max(a.set_at.get(&format!("panel.{id}")).copied().unwrap_or(0.0));
+            let items = crate::panel::pictures(&spec, value.as_deref())
+                .into_iter()
+                .map(|(label, path)| Artifact {
+                    ts,
+                    agent: a.id.clone(),
+                    kind: ArtKind::Picture,
+                    name: if label.is_empty() { basename(&path) } else { label },
+                    temporary: temporary(&path),
+                    target: path,
+                    what: None,
+                    group: Some(id.clone()),
+                })
+                .collect();
+            out.push(Group { name: id, title: spec.title.clone(), items, pinned: spec.opt("pin").is_some() || spec.args.iter().any(|w| w == "pin") });
+        }
+    }
+    for g in out.iter_mut() {
+        g.items.sort_by(|x, y| x.ts.total_cmp(&y.ts));
+    }
+    out.sort_by(|a, b| b.ts().total_cmp(&a.ts()));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::MAIN;
+    use crate::store::Event;
+    use serde_json::json;
+
+    fn no_git(_: &str, _: &[&str]) -> Option<String> {
+        None
+    }
+    fn ev(ts: f64, agent: &str, kind: &str, data: Value) -> Event {
+        Event { v: 2, ts, session: "s".into(), agent: agent.into(), kind: kind.into(), data }
+    }
+    fn st(ts: f64, agent: &str, text: &str) -> Event {
+        ev(ts, agent, "status", serde_json::to_value(crate::format::parse(text)).unwrap())
+    }
+
+    #[test]
+    fn sent_files_become_one_group_named_by_caption() {
+        let ev = from_tool("SendUserFile", &json!({"files": ["/tmp/a.png", "/w/b.png"], "caption": "header options"}), &json!(null), Some("/w"), &no_git);
+        assert_eq!(ev.len(), 2);
+        assert_eq!(ev[0]["kind"], "sent");
+        assert_eq!(ev[0]["group"], "header options");
+        assert_eq!(ev[0]["temporary"], true);
+        assert_eq!(ev[1]["temporary"], false);
+        let one = from_tool("SendUserFile", &json!({"files": ["/w/r.pdf"], "caption": "the report"}), &json!(null), Some("/w"), &no_git);
+        assert_eq!((one[0]["name"].as_str(), one[0]["what"].as_str(), one[0].get("group")), (Some("r.pdf"), Some("the report"), None));
+    }
+
+    #[test]
+    fn a_published_page_keeps_its_link() {
+        let resp = json!([{"type":"text","text":"{\"url\":\"https://claude.ai/artifact/abc\",\"title\":\"Sheet density\"}"}]);
+        let ev = from_tool("mcp__claude-artifacts__publish_version", &json!({"title": "Sheet density"}), &resp, None, &no_git);
+        assert_eq!((ev[0]["kind"].as_str(), ev[0]["target"].as_str()), (Some("page"), Some("https://claude.ai/artifact/abc")));
+        assert_eq!(ev[0]["name"], "Sheet density");
+        // a republish of files: no title in the input, the slug in the result
+        let resp = json!([{"type":"text","text":"{\"authorship_notice\":\"x\",\"slug\":\"29e858c7-03de\",\"url\":\"https://claude.ai/artifact/6B9T\"}"}]);
+        let ev = from_tool("mcp__claude-artifacts__publish_files", &json!({"slug": "29e858c7-03de", "files": []}), &resp, None, &no_git);
+        assert_eq!((ev[0]["target"].as_str(), ev[0]["name"].as_str()), (Some("https://claude.ai/artifact/6B9T"), Some("page 29e858c7")));
+    }
+
+    #[test]
+    fn documents_and_pictures_written_count_code_does_not() {
+        for (p, k) in [
+            ("/w/RANKED.md", Some("doc")),
+            ("/w/r.html", Some("doc")),
+            ("/w/x.pdf", Some("doc")),
+            ("/w/s.png", Some("picture")),
+            ("/w/src/a.rs", None),
+            ("/w/README.md", None),
+            ("/w/AGENTS.md", None),
+            ("/w/src/notes.md", None),
+            ("/home/u/.claude/projects/p/memory/x.md", None),
+            ("/w/skill/SKILL.md", None),
+        ] {
+            let ev = from_tool("Write", &json!({"file_path": p}), &json!({}), Some("/w"), &no_git);
+            assert_eq!(ev.first().map(|e| e["kind"].as_str().unwrap()), k, "{p}");
+        }
+    }
+
+    #[test]
+    fn commits_and_merges_only_on_the_main_branch() {
+        let git = |_: &str, args: &[&str]| Some(match args[0] { "rev-parse" => "main".into(), _ => "45d97ae\tMerge branch 'size-phone'".into() });
+        let ev = from_tool("Bash", &json!({"command": "git merge size-phone"}), &json!({"stdout": ""}), Some("/w"), &git);
+        assert_eq!((ev[0]["kind"].as_str(), ev[0]["target"].as_str()), (Some("merge"), Some("45d97ae")));
+        let on_branch = |_: &str, args: &[&str]| Some(if args[0] == "rev-parse" { "fix-x".into() } else { "1\tx".into() });
+        assert!(from_tool("Bash", &json!({"command": "git commit -m x"}), &json!({}), Some("/w"), &on_branch).is_empty());
+        // ordinary commands never ask git
+        let never = |_: &str, _: &[&str]| -> Option<String> { panic!("asked git") };
+        assert!(from_tool("Bash", &json!({"command": "cargo test && git status"}), &json!({}), Some("/w"), &never).is_empty());
+    }
+
+    #[test]
+    fn git_runs_where_the_command_says() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let git = |dir: &str, args: &[&str]| {
+            seen.borrow_mut().push(dir.to_string());
+            Some(if args[0] == "rev-parse" { "main".into() } else { "abc1234\tfix: x".into() })
+        };
+        from_tool("Bash", &json!({"command": "cd /repo/wt && git commit -qm x && git push"}), &json!({}), Some("/w"), &git);
+        from_tool("Bash", &json!({"command": "git -C /other merge b"}), &json!({}), Some("/w"), &git);
+        assert_eq!(seen.borrow()[0], "/repo/wt");
+        assert_eq!(seen.borrow()[2], "/other");
+        let ev = from_tool("Bash", &json!({"command": "git commit -m y && git push origin main"}), &json!({}), Some("/w"), &git);
+        assert_eq!((ev.len(), ev[0]["kind"].as_str(), ev[0]["what"].as_str()), (1, Some("commit"), Some("pushed")));
+    }
+
+    #[test]
+    fn posted_artifacts_and_option_panels_form_named_groups() {
+        let s = Session::from_events(
+            "s",
+            &[st(1.0, MAIN, "artifact: /w/RANKED.md — ranked size cuts\nartifact pick: a=/w/a.png b=/w/b.png \"pick a header\"\npanel opts: options x=/w/x.png y=/w/y.png \"which footer?\"\npanel cmp: compare t=/w/t.png c=/w/c.png")],
+        );
+        let g = groups(&s);
+        let mut names: Vec<&str> = g.iter().map(|g| g.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["RANKED.md", "opts", "pick"]);
+        let pick = g.iter().find(|g| g.name == "pick").unwrap();
+        assert_eq!((pick.title.as_deref(), pick.items.len()), (Some("pick a header"), 2));
+        let opts = g.iter().find(|g| g.name == "opts").unwrap();
+        assert_eq!((opts.items[0].name.as_str(), opts.items[0].kind), ("x", ArtKind::Picture));
+        let doc = g.iter().find(|g| g.name == "RANKED.md").unwrap();
+        assert_eq!((doc.items[0].kind, doc.items[0].what.as_deref()), (ArtKind::Doc, Some("ranked size cuts")));
+    }
+
+    #[test]
+    fn the_same_target_is_one_artifact() {
+        let page = |ts: f64| ev(ts, MAIN, "artifact", json!({"kind": "page", "name": "Sheet", "target": "https://claude.ai/artifact/x", "temporary": false}));
+        let s = Session::from_events(
+            "s",
+            &[
+                page(1.0),
+                ev(2.0, MAIN, "artifact", json!({"kind": "merge", "name": "Merge branch 'a'", "target": "45d97ae", "temporary": false})),
+                page(3.0),
+                ev(4.0, MAIN, "artifact", json!({"kind": "push", "name": "Merge branch 'a'", "target": "45d97ae", "temporary": false})),
+            ],
+        );
+        assert_eq!(s.artifacts.len(), 2);
+        let m = s.artifacts.iter().find(|a| a.target == "45d97ae").unwrap();
+        assert_eq!((m.kind, m.what.as_deref()), (ArtKind::Merge, Some("pushed")));
+        assert_eq!(s.artifacts.iter().find(|a| a.kind == ArtKind::Page).unwrap().ts, 3.0);
+        // newest first
+        assert_eq!(groups(&s)[0].items[0].target, "45d97ae");
+    }
+}

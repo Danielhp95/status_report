@@ -254,6 +254,13 @@ fn post_tool(session: &str, agent: &str, payload: &Value, meta: &Map<String, Val
             data.insert("error".into(), json!(cap(err.chars().take(400).collect())));
         }
         let _ = store.append(session, agent, "command", Value::Object(data), Some(ctx.now));
+        // What it made for the user: a page, a file sent, a document, a commit on main.
+        if ok && !failed {
+            let cwd = s(payload, "cwd");
+            for a in crate::artifacts::from_tool(tool, &input, &response, cwd, &crate::artifacts::run_git) {
+                let _ = store.append(session, agent, "artifact", a, Some(ctx.now));
+            }
+        }
         // A helper launched in the background: its id and description arrive here.
         if (tool == "Agent" || tool == "Task")
             && let (Some(id), Some(desc)) = (s(&response, "agentId"), s(&input, "description"))
@@ -460,6 +467,30 @@ mod tests {
         assert_eq!(ev[1].data["ok"], false);
         assert!(ev[1].data["error"].as_str().unwrap().starts_with("Exit code 1"));
         assert_eq!(t.store.read_meta("s1")["tmux_pane"], "%4");
+    }
+
+    #[test]
+    fn post_tool_records_artifacts() {
+        let t = t();
+        run(&t, "PostToolUse", 1.0, json!({"tool_name": "SendUserFile", "tool_input": {"files": ["/tmp/a.png"], "caption": "look"}}));
+        run(&t, "PostToolUse", 2.0, json!({"tool_name": "Write", "tool_input": {"file_path": "/p/src/main.rs"}}));
+        run(&t, "PostToolUseFailure", 3.0, json!({"tool_name": "Write", "tool_input": {"file_path": "/p/REPORT.md"}, "error": "denied"}));
+        // a commit on main, in a real repository
+        let repo = t._d.path().join("repo");
+        let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().map(|o| o.status.success()).unwrap_or(false);
+        std::fs::create_dir_all(&repo).unwrap();
+        let has_git = git(&["init", "-q", "-b", "main"]) && git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "feat: the thing"]);
+        if has_git {
+            let cmd = format!("cd {} && git commit -m 'feat: the thing'", repo.display());
+            run(&t, "PostToolUse", 4.0, json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "tool_response": {"stdout": ""}}));
+        }
+        let s = Session::from_events("s1", &t.store.read_events("s1"));
+        let kinds: Vec<&str> = s.artifacts.iter().map(|a| a.kind.name()).collect();
+        assert!(kinds.starts_with(&["sent"]) && !kinds.contains(&"doc"), "{kinds:?}");
+        assert_eq!(kinds.len(), 1 + usize::from(has_git), "{kinds:?}");
+        if has_git {
+            assert_eq!((s.artifacts[1].kind.name(), s.artifacts[1].name.as_str()), ("commit", "feat: the thing"));
+        }
     }
 
     #[test]

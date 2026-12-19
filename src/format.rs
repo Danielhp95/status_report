@@ -75,7 +75,7 @@ fn reserved(id: &str) -> bool {
 }
 
 fn known(key: &str) -> bool {
-    TEXT_KEYS.contains(&key) || LIST_KEYS.contains(&key) || matches!(key, "note" | "done" | "start" | "eta" | "use")
+    TEXT_KEYS.contains(&key) || LIST_KEYS.contains(&key) || matches!(key, "note" | "done" | "start" | "eta" | "use" | "artifact")
 }
 
 /// Keys the agent made up are stored as `x.<key>`, so one can be updated or cleared alone.
@@ -86,7 +86,10 @@ fn finish(mut patch: Patch) -> Patch {
         if let Some(id) = k.strip_prefix("panel_").filter(|id| !id.is_empty()) {
             clear.push(format!("panel.{id}"));
             clear.push(format!("x.{id}"));
-        } else if !known(&k) && !k.starts_with("x.") && !k.starts_with("panel.") {
+        } else if let Some(name) = k.strip_prefix("artifact_").filter(|n| !n.is_empty()) {
+            // `artifact pick: -` takes the set away
+            clear.push(format!("artifact.{name}"));
+        } else if !known(&k) && !k.starts_with("x.") && !k.starts_with("panel.") && !k.starts_with("artifact.") {
             clear.push(format!("x.{k}"));
         } else {
             clear.push(k);
@@ -148,14 +151,31 @@ pub struct Patch {
     /// Templates to load first (`use: caracole-ui`); `agent-status put` expands them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uses: Vec<String>,
+    /// What the agent names as made for the user (`artifact: …`, `artifact NAME: …`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<PostedArtifact>,
     /// Lines that could not be read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
 
+/// One `artifact:` line: `path-or-link — what`, or in a named set (`artifact pick: a=x.png b=y.png "title"`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PostedArtifact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    pub text: String,
+}
+
 impl Patch {
     pub fn is_empty(&self) -> bool {
-        self.set.is_empty() && self.clear.is_empty() && self.note.is_none() && self.done.is_empty() && self.start.is_empty() && self.uses.is_empty()
+        self.set.is_empty()
+            && self.clear.is_empty()
+            && self.note.is_none()
+            && self.done.is_empty()
+            && self.start.is_empty()
+            && self.uses.is_empty()
+            && self.artifacts.is_empty()
     }
     /// The keys this patch touches, for the confirmation line.
     pub fn summary(&self) -> String {
@@ -170,6 +190,9 @@ impl Patch {
         }
         parts.extend(self.done.iter().map(|_| "done".to_string()));
         parts.extend(self.start.iter().map(|_| "start".to_string()));
+        if !self.artifacts.is_empty() {
+            parts.push("artifact".into());
+        }
         parts.join(", ")
     }
 }
@@ -231,6 +254,21 @@ fn put(patch: &mut Patch, key: String, value: Field) {
                 Field::List(items) => items.join(","),
             };
             patch.uses.extend(all.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+        }
+        "artifact" => {
+            let items = match value {
+                Field::Text(t) => vec![t],
+                Field::List(items) => items,
+            };
+            patch.artifacts.extend(items.into_iter().filter(|t| !t.trim().is_empty()).map(|text| PostedArtifact { group: None, text }));
+        }
+        k if k.starts_with("artifact_") && k.len() > 9 => {
+            let group = Some(k[9..].to_string());
+            match value {
+                Field::Text(t) if EMPTY_WORDS.contains(&t.trim().to_ascii_lowercase().as_str()) => patch.clear.push(format!("artifact.{}", &k[9..])),
+                Field::Text(text) => patch.artifacts.push(PostedArtifact { group, text }),
+                Field::List(items) => patch.artifacts.extend(items.into_iter().map(|text| PostedArtifact { group: group.clone(), text })),
+            }
         }
         k if k.starts_with("panel_") && k.len() > 6 && reserved(&k[6..]) => {
             patch.warnings.push(format!("panel {0}: `{0}` is a built-in name; pick another id (e.g. my_{0})", &k[6..]));

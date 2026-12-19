@@ -69,6 +69,8 @@ pub struct Spec {
     pub args: Vec<String>,
     /// The kind word wasn't known: drawn as text.
     pub unknown_kind: Option<String>,
+    /// `options` or `gallery`: a set of pictures to choose between, shown in Artifacts.
+    pub group: bool,
 }
 
 impl Spec {
@@ -118,11 +120,12 @@ fn words(s: &str) -> Vec<(String, bool)> {
 /// Never fails: an unknown kind is kept as text and named in `unknown_kind`.
 pub fn parse_spec(text: &str) -> Spec {
     let mut ws = words(text.trim()).into_iter();
-    let mut spec = Spec { kind: Kind::Text, title: None, opts: Vec::new(), args: Vec::new(), unknown_kind: None };
+    let mut spec = Spec { kind: Kind::Text, title: None, opts: Vec::new(), args: Vec::new(), unknown_kind: None, group: false };
     if let Some((first, quoted)) = ws.next() {
         if quoted {
             spec.title = Some(first);
         } else {
+            spec.group = matches!(first.to_ascii_lowercase().as_str(), "options" | "gallery");
             match kind_of(&first) {
                 Some(k) => spec.kind = k,
                 None => spec.unknown_kind = Some(first),

@@ -140,6 +140,10 @@ pub struct Session {
     pub last_turn_end: Option<f64>,
     pub first_ts: Option<f64>,
     pub last_ts: Option<f64>,
+    /// What the session made for its owner, oldest first, one per target.
+    pub artifacts: Vec<crate::artifacts::Artifact>,
+    /// Titles of posted artifact sets (`artifact NAME: … "title"`).
+    pub artifact_titles: BTreeMap<String, String>,
 }
 
 fn text_of(v: &Value) -> String {
@@ -296,6 +300,11 @@ impl Session {
                 let name = a.display_name();
                 self.hist(ts, agent_id, HistKind::Agent, format!("{name} finished"));
             }
+            "artifact" => {
+                if let Some(a) = crate::artifacts::from_event(ts, agent_id, &e.data) {
+                    crate::artifacts::add(&mut self.artifacts, a);
+                }
+            }
             "agent_label" => {
                 if let Some(l) = e.data.get("label").map(text_of).filter(|s| !s.is_empty()) {
                     self.agent_mut(agent_id).label = Some(l);
@@ -311,7 +320,30 @@ impl Session {
         }
     }
 
-    fn apply_patch(&mut self, agent_id: &str, ts: f64, patch: Patch) {
+    fn apply_patch(&mut self, agent_id: &str, ts: f64, mut patch: Patch) {
+        for k in &patch.clear {
+            if let Some(name) = k.strip_prefix("artifact.") {
+                self.artifacts.retain(|a| a.group.as_deref() != Some(name));
+                self.artifact_titles.remove(name);
+            }
+        }
+        // a set posted again replaces what that agent posted in it before
+        let mut replaced: Vec<String> = Vec::new();
+        for p in std::mem::take(&mut patch.artifacts) {
+            if let Some(g) = &p.group
+                && !replaced.contains(g)
+            {
+                self.artifacts.retain(|a| !(a.group.as_ref() == Some(g) && a.agent == agent_id));
+                replaced.push(g.clone());
+            }
+            let (items, title) = crate::artifacts::from_post(ts, agent_id, &p);
+            if let (Some(g), Some(t)) = (&p.group, title) {
+                self.artifact_titles.insert(g.clone(), t);
+            }
+            for a in items {
+                crate::artifacts::add(&mut self.artifacts, a);
+            }
+        }
         let a = self.agent_mut(agent_id);
         let old_state = a.state();
         let old_phase = a.text("phase").map(format::phase).and_then(|(s, i)| i.and_then(|i| s.get(i).cloned()));
