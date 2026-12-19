@@ -49,6 +49,8 @@ pub struct Agent {
     pub progress_samples: Vec<(f64, f64)>,
     /// The agent's last `note:`.
     pub last_note: Option<String>,
+    /// A helper's own report as it finished: its handback's or last message's first line.
+    pub result: Option<String>,
 }
 
 impl Agent {
@@ -113,6 +115,8 @@ pub enum State {
 #[derive(Clone, Debug, PartialEq)]
 pub enum HistKind {
     Note,
+    /// A decision (`calls:` item) as it was added.
+    Call,
     State,
     Ask,
     PlanDone,
@@ -291,10 +295,19 @@ impl Session {
                 let name = a.display_name();
                 self.hist(ts, agent_id, HistKind::Agent, format!("{name} started"));
             }
+            "agent_result" => {
+                if let Some(r) = e.data.get("text").map(text_of).filter(|s| !s.trim().is_empty()) {
+                    self.agent_mut(agent_id).result = Some(r);
+                }
+            }
             "agent_stop" => {
                 let label = e.data.get("label").map(text_of).filter(|s| !s.is_empty());
+                let result = e.data.get("result").map(text_of).filter(|s| !s.trim().is_empty());
                 let a = self.agent_mut(agent_id);
                 a.stopped = Some(ts);
+                if a.result.is_none() {
+                    a.result = result;
+                }
                 a.running_cmds.clear();
                 if label.is_some() {
                     a.label = label;
@@ -351,6 +364,7 @@ impl Session {
         let old_phase = a.text("phase").map(format::phase).and_then(|(s, i)| i.and_then(|i| s.get(i).cloned()));
         let old_ask = a.text("ask").map(str::to_string);
         let old_done: Vec<String> = a.plan().0.into_iter().filter(|i| i.mark == Mark::Done).map(|i| i.text).collect();
+        let old_calls: Vec<String> = a.list("calls").to_vec();
         a.first_ts.get_or_insert(ts);
         a.last_post = Some(ts);
         a.last_activity = Some(ts);
@@ -436,12 +450,16 @@ impl Session {
         let new_ask = a.text("ask").map(str::to_string);
         let new_done: Vec<String> =
             a.plan().0.into_iter().filter(|i| i.mark == Mark::Done && !old_done.contains(&i.text)).map(|i| i.text).collect();
+        let new_calls: Vec<String> = a.list("calls").iter().filter(|c| !old_calls.contains(c)).cloned().collect();
 
         if let Some(n) = patch.note {
             if !n.trim().is_empty() {
                 a.last_note = Some(n.clone());
             }
             self.hist(ts, agent_id, HistKind::Note, n);
+        }
+        for c in new_calls {
+            self.hist(ts, agent_id, HistKind::Call, c);
         }
         for d in new_done {
             self.hist(ts, agent_id, HistKind::PlanDone, format!("✓ {}", format::plan_item_label(&d).0));

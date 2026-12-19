@@ -256,6 +256,130 @@ pub fn retired(s: &Session, now: f64, seen_at: Option<f64>, mtime: &dyn Fn(&str)
     out
 }
 
+/// A helper's result as the user would want it said: its own `doing` when it posted
+/// `state: done`, else its report's first line, else its last `doing` or note.
+pub fn result_of(a: &Agent) -> Option<String> {
+    let said_done = a.text("state").is_some_and(|st| {
+        let st = st.to_ascii_lowercase();
+        st.starts_with("done") || st.starts_with("finish") || st.starts_with("complete")
+    });
+    if said_done && let Some(d) = a.text("doing") {
+        return Some(d.to_string());
+    }
+    a.result.clone().or_else(|| a.text("doing").map(str::to_string)).or_else(|| a.last_note.clone())
+}
+
+/// The first line of a report that says something: markdown marks and headings that end
+/// in a colon skipped, cut to 200 characters.
+pub fn first_line(text: &str) -> Option<String> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| l.replace("**", "").replace("__", "").trim_start_matches(['*', '-', '>', ' ']).trim().to_string())
+        .find(|l| l.chars().any(char::is_alphanumeric) && !(l.ends_with(':') && l.chars().count() < 40))?;
+    Some(if line.chars().count() > 200 { line.chars().take(199).collect::<String>() + "…" } else { line.to_string() })
+}
+
+/// How far the agent's plan is behind what happened: since it was last touched, how long,
+/// how many helpers finished, how many steps it took.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanDrift {
+    pub touched_s: f64,
+    pub finished_since: Vec<String>,
+    pub steps_since: usize,
+}
+
+/// Helpers finished, or steps, since the plan was touched for it to count as behind.
+pub const BEHIND_HELPERS: usize = 2;
+pub const BEHIND_STEPS: usize = 40;
+
+/// The agent's plan drift, when it has a posted plan (a todo list keeps itself current)
+/// and it is behind: two helpers finished, 40 of its own steps, or one helper finished
+/// whose item it hasn't ticked.
+pub fn plan_drift(s: &Session, agent: &Agent, now: f64) -> Option<PlanDrift> {
+    if agent.list("plan").is_empty() {
+        return None;
+    }
+    let at = *agent.set_at.get("plan")?;
+    let finished_since: Vec<String> = if agent.id == crate::model::MAIN {
+        s.helpers().filter(|h| h.stopped.is_some_and(|t| t > at)).map(|h| h.display_name()).collect()
+    } else {
+        Vec::new()
+    };
+    let steps_since = agent.commands.iter().filter(|c| c.ts > at).count();
+    let unconfirmed = agent.id == crate::model::MAIN && backing(s, now).iter().any(|b| matches!(b, Some(Backing::Unconfirmed { .. })));
+    let behind = finished_since.len() >= BEHIND_HELPERS || steps_since >= BEHIND_STEPS || (unconfirmed && !finished_since.is_empty());
+    behind.then(|| PlanDrift { touched_s: (now - at).max(0.0), finished_since, steps_since })
+}
+
+/// One line of "since you looked": a note, a decision, a plan item done, a helper's
+/// result, a failure not yet fixed, a merge, something the pane retired.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SinceItem {
+    pub ts: f64,
+    /// The helper's id, or `main`.
+    pub agent: String,
+    /// note | call | plan_done | result | failure | merge | retired
+    pub kind: &'static str,
+    pub text: String,
+}
+
+/// What happened that a person would say out loud, newest first: (after `seen`, before
+/// it). Start and stop lines, state changes and repeats within two minutes are left out.
+pub fn since(s: &Session, seen: Option<f64>, retired: &[Retired]) -> (Vec<SinceItem>, Vec<SinceItem>) {
+    use crate::model::{HistKind, MAIN};
+    let mut all: Vec<SinceItem> = Vec::new();
+    // a failure is news only until its agent has a step that worked
+    let resolved = |agent: &str, ts: f64| s.agents.get(agent).is_some_and(|a| a.commands.iter().any(|c| c.ts > ts && c.ok) || a.stopped.is_some_and(|st| st > ts));
+    for h in &s.history {
+        let kind = match h.kind {
+            HistKind::Note if h.agent == MAIN => "note",
+            HistKind::Call if h.agent == MAIN => "call",
+            HistKind::PlanDone if h.agent == MAIN => "plan_done",
+            HistKind::Failure if !resolved(&h.agent, h.ts) => "failure",
+            _ => continue,
+        };
+        all.push(SinceItem { ts: h.ts, agent: h.agent.clone(), kind, text: h.text.clone() });
+    }
+    for a in s.helpers() {
+        if let Some(stopped) = a.stopped {
+            let text = match result_of(a) {
+                Some(r) => format!("{}: {r}", a.display_name()),
+                None => format!("{} finished", a.display_name()),
+            };
+            all.push(SinceItem { ts: stopped, agent: a.id.clone(), kind: "result", text });
+        }
+    }
+    for x in s.artifacts.iter().filter(|x| matches!(x.kind, crate::artifacts::ArtKind::Merge | crate::artifacts::ArtKind::Push) || x.what.as_deref() == Some("pushed")) {
+        let verb = match (x.kind, x.what.as_deref()) {
+            (crate::artifacts::ArtKind::Merge, Some("pushed")) => "merged and pushed",
+            (crate::artifacts::ArtKind::Merge, _) => "merged",
+            _ => "pushed",
+        };
+        all.push(SinceItem { ts: x.ts, agent: x.agent.clone(), kind: "merge", text: format!("{verb}: {} ({})", x.name, x.target) });
+    }
+    for r in retired.iter().filter(|r| r.how != Retire::Stale) {
+        let to = if r.how == Retire::ToArtifacts { " → Artifacts" } else { "" };
+        all.push(SinceItem { ts: r.at, agent: r.owner.clone(), kind: "retired", text: format!("retired {}{to}", r.label) });
+    }
+    // newest first; at the same time, the later written first
+    let mut idx: Vec<usize> = (0..all.len()).collect();
+    idx.sort_by(|a, b| all[*b].ts.total_cmp(&all[*a].ts).then(b.cmp(a)));
+    let key = |t: &str| t.trim_start_matches("✓ ").trim().to_lowercase();
+    let mut out: Vec<SinceItem> = Vec::new();
+    for i in idx {
+        let it = &all[i];
+        if out.iter().any(|o| key(&o.text) == key(&it.text) && (o.ts - it.ts).abs() <= 120.0) {
+            continue;
+        }
+        out.push(it.clone());
+    }
+    let cut = out.iter().position(|it| seen.is_some_and(|x| it.ts <= x)).unwrap_or(out.len());
+    let older = out.split_off(cut);
+    (out, older)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

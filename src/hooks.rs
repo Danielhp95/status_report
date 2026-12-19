@@ -184,6 +184,10 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
             if let Some(l) = subagent_label(s(payload, "transcript_path"), s(payload, "agent_transcript_path"), agent) {
                 data.insert("label".into(), json!(l));
             }
+            // its report's first line: the result the pane shows
+            if let Some(r) = s(payload, "last_assistant_message").and_then(crate::fresh::first_line) {
+                data.insert("result".into(), json!(r));
+            }
             let _ = store.append(session, agent, "agent_stop", Value::Object(data), Some(ctx.now));
         }
         "Stop" => {
@@ -243,6 +247,11 @@ fn post_tool(session: &str, agent: &str, payload: &Value, meta: &Map<String, Val
     if tool == "TodoWrite" {
         if let Some(todos) = input.get("todos") {
             let _ = store.append(session, agent, "todo", json!({"todos": todos}), Some(ctx.now));
+        }
+    } else if tool == "SubagentHandback" {
+        // a helper's report to its caller: its first line is the helper's result
+        if let Some(r) = s(&input, "message").and_then(crate::fresh::first_line) {
+            let _ = store.append(session, agent, "agent_result", json!({"text": r}), Some(ctx.now));
         }
     } else if tool != "SubagentHandback" && !own {
         let (summary, ok) = tool_summary(tool, &input, &response);
@@ -491,6 +500,19 @@ mod tests {
         if has_git {
             assert_eq!((s.artifacts[1].kind.name(), s.artifacts[1].name.as_str()), ("commit", "feat: the thing"));
         }
+    }
+
+    #[test]
+    fn a_helpers_report_is_its_result() {
+        let t = t();
+        run(&t, "SubagentStart", 1.0, json!({"agent_id": "a1"}));
+        run(&t, "PostToolUse", 2.0, json!({"agent_id": "a1", "tool_name": "SubagentHandback", "tool_input": {"message": "## Report\n\n**10 bugs found** (5 missed gates)\nmore"}}));
+        run(&t, "SubagentStop", 3.0, json!({"agent_id": "a1", "last_assistant_message": "Done."}));
+        run(&t, "SubagentStart", 4.0, json!({"agent_id": "a2"}));
+        run(&t, "SubagentStop", 5.0, json!({"agent_id": "a2", "last_assistant_message": "Summary:\n7/7 repros pass"}));
+        let s = Session::from_events("s1", &t.store.read_events("s1"));
+        assert_eq!(s.agents["a1"].result.as_deref(), Some("10 bugs found (5 missed gates)"));
+        assert_eq!(s.agents["a2"].result.as_deref(), Some("7/7 repros pass"));
     }
 
     #[test]

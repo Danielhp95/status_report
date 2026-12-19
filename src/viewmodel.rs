@@ -10,7 +10,9 @@ use serde::Serialize;
 
 /// The view model's version, `v` in its JSON (`agent-status snapshot`): bumped when a
 /// field changes meaning or goes away. 2: panels (typed kinds, pictures) and layout rows.
-pub const VERSION: u32 = 2;
+/// 3: artifacts, since you looked, plan backing and drift, the header's pulse; finished
+/// helpers only while new.
+pub const VERSION: u32 = 3;
 const QUIET_SECS: f64 = 300.0;
 /// A watched log retires after this long without output.
 const WATCH_QUIET_SECS: f64 = 600.0;
@@ -53,6 +55,55 @@ pub struct ViewModel {
     pub panels: Vec<Panel>,
     /// What the pane retired by itself (old panels, bars, phase lines), newest first.
     pub retired: Vec<RetiredRow>,
+    /// Finished helpers not in `agents` (their results were seen).
+    pub agents_earlier: usize,
+    /// What the session made for the user, in named sets, newest first.
+    pub artifacts: Vec<ArtifactGroupRow>,
+    /// What happened since the user last looked, newest first.
+    pub since: Vec<SinceRow>,
+    /// The same, from before (and the previous conversation's, after a divider row).
+    pub older: Vec<SinceRow>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct ArtifactGroupRow {
+    pub name: String,
+    pub title: Option<String>,
+    /// The kind of its newest item.
+    pub kind: String,
+    /// Who made it: empty for the main agent, else the helper's short name.
+    pub who: String,
+    pub age_s: f64,
+    /// Made since the user last looked.
+    pub new: bool,
+    pub temporary: bool,
+    pub pinned: bool,
+    pub items: Vec<ArtifactRow>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct ArtifactRow {
+    /// page | sent | picture | doc | commit | merge | push
+    pub kind: String,
+    pub name: String,
+    /// A path, a link, or a commit's short hash.
+    pub target: String,
+    pub what: Option<String>,
+    pub age_s: f64,
+    pub new: bool,
+    pub temporary: bool,
+    /// A PNG's size, to draw it.
+    pub picture: Option<Picture>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct SinceRow {
+    pub age_s: f64,
+    /// Empty for the main agent, else the helper's short name.
+    pub who: String,
+    /// note | call | plan_done | result | failure | merge | retired | divider
+    pub kind: String,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -346,6 +397,12 @@ pub struct Header {
     pub last_post_age_s: Option<f64>,
     /// No activity for 5 min while working.
     pub quiet_s: Option<f64>,
+    /// Agents at work now: running helpers, and the main agent unless its turn ended.
+    pub active_agents: usize,
+    /// Since any agent's last step.
+    pub last_step_s: Option<f64>,
+    /// The newest failed step whose agent hasn't had a step work since.
+    pub failure: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -355,6 +412,8 @@ pub struct Ask {
     pub default: Option<String>,
     /// The user sent a prompt after it was asked: maybe answered.
     pub answered: bool,
+    /// Who asks: empty for the main agent, else the helper's short name.
+    pub who: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -411,6 +470,9 @@ pub struct Item {
     /// done | doing | todo | blocked | waiting | failed
     pub mark: String,
     pub text: String,
+    /// The helper behind an open plan item (plan items only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backing: Option<crate::fresh::Backing>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -419,6 +481,8 @@ pub struct Plan {
     pub done: usize,
     pub total: usize,
     pub from_todos: bool,
+    /// `touched 24m ago · 2 helpers finished since`, when the plan is behind.
+    pub drift: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -446,6 +510,10 @@ pub struct AgentRow {
     pub failures: u64,
     /// 8 cells over the session: true where the helper was alive.
     pub timeline: Vec<bool>,
+    /// A finished helper's result (`fresh::result_of`), untruncated.
+    pub result: Option<String>,
+    /// Finished since the user last looked.
+    pub new: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -506,6 +574,7 @@ fn fmt_num(x: f64) -> String {
 fn hist_kind(k: &HistKind) -> &'static str {
     match k {
         HistKind::Note => "note",
+        HistKind::Call => "call",
         HistKind::State => "state",
         HistKind::Ask => "ask",
         HistKind::PlanDone => "plan_done",
@@ -514,6 +583,70 @@ fn hist_kind(k: &HistKind) -> &'static str {
         HistKind::Failure => "failure",
         HistKind::Divider => "divider",
     }
+}
+
+/// Artifacts for the view: the session's sets, and the pictures the pane retired from panels.
+fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f64>, now: f64) -> Vec<ArtifactGroupRow> {
+    use crate::artifacts::{ArtKind, Artifact, Group};
+    let mut groups = crate::artifacts::groups(s);
+    for r in retired.iter().filter(|r| r.how == crate::fresh::Retire::ToArtifacts) {
+        let Some(a) = s.agents.get(&r.owner) else { continue };
+        let Some(spec) = a.fields.get(&format!("panel.{}", r.id)).and_then(Field::text).map(crate::panel::parse_spec) else { continue };
+        let value = a.fields.get(&format!("x.{}", r.id)).map(value_lines);
+        let ts = a.set_at.get(&format!("x.{}", r.id)).or_else(|| a.set_at.get(&format!("panel.{}", r.id))).copied().unwrap_or(r.at);
+        let items: Vec<Artifact> = crate::panel::pictures(&spec, value.as_deref())
+            .into_iter()
+            .map(|(label, path)| Artifact {
+                ts,
+                agent: a.id.clone(),
+                kind: ArtKind::Picture,
+                name: if label.is_empty() { std::path::Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or(&path).to_string() } else { label },
+                temporary: path.starts_with("/tmp/"),
+                target: path,
+                what: None,
+                group: None,
+            })
+            .collect();
+        if !items.is_empty() {
+            groups.push(Group { name: r.id.clone(), title: spec.title.clone(), items, pinned: false });
+        }
+    }
+    groups.sort_by(|a, b| b.ts().total_cmp(&a.ts()));
+    let is_new = |ts: f64| seen.is_none_or(|x| ts > x);
+    groups
+        .into_iter()
+        .map(|g| {
+            let newest = g.items.iter().max_by(|a, b| a.ts.total_cmp(&b.ts)).cloned();
+            let ts = g.ts();
+            ArtifactGroupRow {
+                kind: newest.as_ref().map_or("", |a| a.kind.name()).into(),
+                who: newest.as_ref().and_then(|a| s.agents.get(&a.agent)).map(who).unwrap_or_default(),
+                age_s: (now - ts).max(0.0),
+                new: is_new(ts),
+                temporary: g.items.iter().all(|a| a.temporary),
+                pinned: g.pinned,
+                items: g
+                    .items
+                    .iter()
+                    .map(|a| ArtifactRow {
+                        kind: a.kind.name().into(),
+                        name: a.name.clone(),
+                        target: a.target.clone(),
+                        what: a.what.clone(),
+                        age_s: (now - a.ts).max(0.0),
+                        new: is_new(a.ts),
+                        temporary: a.temporary,
+                        picture: (a.kind == ArtKind::Picture || a.target.ends_with(".png"))
+                            .then(|| cached(format!("png {}", a.target), || png_size(&a.target)))
+                            .flatten()
+                            .map(|(w, h, mtime)| Picture { label: a.name.clone(), path: a.target.clone(), w, h, mtime }),
+                    })
+                    .collect(),
+                name: g.name,
+                title: g.title,
+            }
+        })
+        .collect()
 }
 
 pub fn build(s: &Session, v: &ViewState) -> ViewModel {
@@ -533,12 +666,23 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         elapsed_s: s.first_ts.map(|f| now - f),
         last_post_age_s: m.last_post.map(|p| now - p),
         quiet_s: last_activity.filter(|a| !idle && state == State::Working && now - a > QUIET_SECS).map(|a| now - a),
+        active_agents: s.helpers().filter(|a| a.running()).count() + usize::from(!s.idle() && state == State::Working),
+        last_step_s: s.agents.values().filter_map(|a| a.commands.back().map(|c| c.ts)).reduce(f64::max).map(|t| (now - t).max(0.0)),
+        failure: s
+            .agents
+            .values()
+            .filter(|a| a.id == MAIN || a.running())
+            .filter_map(|a| a.commands.back().filter(|c| !c.ok).map(|c| (a, c)))
+            .max_by(|x, y| x.1.ts.total_cmp(&y.1.ts))
+            .map(|(a, c)| if a.id == MAIN { c.summary.clone() } else { format!("{} › {}", a.short_name(), c.summary) }),
     };
 
-    let ask_at = m.set_at.get("ask").copied().unwrap_or(0.0);
-    let ask = m.text("ask").map(|a| {
-        let (question, guess, default) = format::ask(a);
-        Ask { question, guess, default, answered: s.last_prompt.is_some_and(|p| p > ask_at) }
+    // the main agent's question first, else a running helper's
+    let asker = std::iter::once(m).chain(s.helpers().filter(|a| a.running())).find(|a| a.text("ask").is_some());
+    let ask = asker.and_then(|a| {
+        let at = a.set_at.get("ask").copied().unwrap_or(0.0);
+        let (question, guess, default) = format::ask(a.text("ask")?);
+        Some(Ask { question, guess, default, answered: s.last_prompt.is_some_and(|p| p > at), who: who(a) })
     });
     let retired = crate::fresh::retired(s, now, v.seen_at, &|p| cached(format!("png {p}"), || png_size(p)).map_or(0.0, |x| x.2));
     let retire_of = |id: &str| retired.iter().find(|r| r.owner == MAIN && r.id == id).map(|r| r.how);
@@ -639,8 +783,24 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
     let plan = (!plan_items.is_empty()).then(|| Plan {
         done: plan_items.iter().filter(|i| i.mark == Mark::Done).count(),
         total: plan_items.len(),
-        items: plan_items.iter().map(|i| Item { mark: mark_word(i.mark).into(), text: format::plan_item_label(&i.text).0.to_string() }).collect(),
+        items: plan_items
+            .iter()
+            .zip(crate::fresh::backing(s, now).into_iter().chain(std::iter::repeat(None)))
+            .map(|(i, b)| Item { mark: mark_word(i.mark).into(), text: format::plan_item_label(&i.text).0.to_string(), backing: b })
+            .collect(),
         from_todos,
+        drift: crate::fresh::plan_drift(s, m, now).map(|d| {
+            let mut parts = vec![format!("touched {} ago", crate::render::ago(d.touched_s))];
+            match d.finished_since.len() {
+                0 => {}
+                1 => parts.push("1 helper finished since".into()),
+                n => parts.push(format!("{n} helpers finished since")),
+            }
+            if d.steps_since >= crate::fresh::BEHIND_STEPS {
+                parts.push(format!("{} steps since", d.steps_since));
+            }
+            parts.join(" · ")
+        }),
     });
 
     let investigation = {
@@ -661,12 +821,13 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
                         Mark::Failed | Mark::Blocked => "against",
                         _ => "neutral",
                     };
-                    Item { mark: mark.into(), text: i.text }
+                    Item { mark: mark.into(), text: i.text, backing: None }
                 })
                 .collect(),
         })
     };
 
+    let seen = s.seen(v.seen_at);
     let span_start = s.first_ts.unwrap_or(now);
     let span = (now - span_start).max(1.0);
     let mut agents: Vec<AgentRow> = s
@@ -703,12 +864,35 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
                 steps_total: p.len(),
                 failures: a.failures,
                 timeline: (0..cells).map(|i| i >= c0 && i < c1).collect(),
+                result: a.stopped.and_then(|_| crate::fresh::result_of(a)),
+                new: a.stopped.is_some_and(|t| seen.is_none_or(|x| t > x)),
             }
         })
         .collect();
+    let agents_earlier = agents.iter().filter(|a| !a.running && !a.new).count();
+    agents.retain(|a| a.running || a.new);
     // running first (oldest first), then finished (most recent first)
     agents.sort_by(|a, b| b.running.cmp(&a.running).then(if a.running { b.age_s.total_cmp(&a.age_s) } else { (a.age_s - a.took_s.unwrap_or(0.0)).total_cmp(&(b.age_s - b.took_s.unwrap_or(0.0))) }));
 
+    let since_rows = {
+        let row = |sess: &Session, it: crate::fresh::SinceItem| SinceRow {
+            age_s: (now - it.ts).max(0.0),
+            who: if it.agent == MAIN || it.kind == "result" { String::new() } else { sess.agents.get(&it.agent).map(|a| a.short_name()).unwrap_or_default() },
+            kind: it.kind.into(),
+            text: it.text,
+        };
+        let (new, old) = crate::fresh::since(s, seen, &retired);
+        let mut older: Vec<SinceRow> = old.into_iter().map(|it| row(s, it)).collect();
+        if let Some(p) = v.previous.as_ref() {
+            let (a, b) = crate::fresh::since(p, None, &[]);
+            let prev: Vec<SinceRow> = a.into_iter().chain(b).map(|it| row(p, it)).collect();
+            if !prev.is_empty() {
+                older.push(SinceRow { kind: "divider".into(), text: "earlier conversation".into(), ..Default::default() });
+                older.extend(prev);
+            }
+        }
+        (new.into_iter().map(|it| row(s, it)).collect::<Vec<_>>(), older)
+    };
     let calls = m.list("calls").to_vec();
     let layout = layout_of(m, v.prefs.as_deref());
     let (panels, facts) = panels_of(s, &layout, now, &retired);
@@ -735,7 +919,6 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         }
     });
 
-    let seen = s.seen(v.seen_at);
     let hist = |sess: &Session, fresh: bool| -> Vec<Hist> {
         let mut items: Vec<_> = sess
             .history
@@ -787,6 +970,10 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         plots,
         activity,
         history: hist(s, true),
+        agents_earlier,
+        artifacts: artifact_rows(s, &retired, seen, now),
+        since: since_rows.0,
+        older: since_rows.1,
         retired: {
             let mut r: Vec<RetiredRow> = retired
                 .iter()
@@ -923,7 +1110,13 @@ mod tests {
         let s = Session::from_events("s", &[st(1.0, MAIN, "doing: x\npanel loss: chart\nloss: 1\npanel look: image /nope.png \"the look\"\nlayout: now | look")]);
         let vm = build(&s, &ViewState { now: 5.0, ..Default::default() });
         let j = serde_json::to_value(&vm).unwrap();
-        assert_eq!(j["v"], 2);
+        assert_eq!(j["v"], 3);
+        for k in ["active_agents", "last_step_s", "failure"] {
+            assert!(j["header"].get(k).is_some(), "header.{k}");
+        }
+        for k in ["artifacts", "since", "older", "agents_earlier", "retired"] {
+            assert!(j.get(k).is_some(), "{k}");
+        }
         assert_eq!(j["layout"]["rows"], json!([["now", "look"]]));
         assert_eq!(j["panels"][0]["kind"], "chart");
         assert_eq!(j["panels"][0]["series"][0]["points"], json!([1.0]));
@@ -974,6 +1167,86 @@ mod tests {
         // a quarter hour of work: the bar is only stale
         let vm = build(&s, &ViewState { now: 1000.0, ..Default::default() });
         assert!(vm.progress.unwrap().retired_stale);
+    }
+
+    #[test]
+    fn v3_fields_carry_backing_artifacts_and_since() {
+        let s = Session::from_events(
+            "s",
+            &[
+                ev(0.0, MAIN, "prompt", json!({})),
+                st(1.0, MAIN, "plan:\n- [>] Search lane\nartifact: /w/RANKED.md — ranked"),
+                ev(2.0, "h1", "agent_start", json!({"label": "search lane"})),
+                ev(3.0, MAIN, "artifact", json!({"kind": "page", "name": "Density", "target": "https://claude.ai/artifact/x"})),
+            ],
+        );
+        let vm = build(&s, &ViewState { now: 10.0, seen_at: Some(2.5), ..Default::default() });
+        let j = serde_json::to_value(&vm).unwrap();
+        assert_eq!(j["plan"]["items"][0]["backing"]["kind"], "running");
+        assert_eq!(j["artifacts"][0]["items"][0]["target"], "https://claude.ai/artifact/x");
+        assert_eq!((j["artifacts"][0]["new"].as_bool(), j["artifacts"][1]["new"].as_bool()), (Some(true), Some(false)));
+        assert_eq!((vm.header.active_agents, vm.header.last_step_s), (2, None));
+    }
+
+    #[test]
+    fn since_keeps_what_a_person_would_say() {
+        let s = Session::from_events(
+            "s",
+            &[
+                st(1.0, MAIN, "plan: [>] a; [ ] b\ncalls:\n- 8 at a time"),
+                ev(2.0, "h1", "agent_start", json!({"label": "search lane", "agent_type": "general-purpose"})),
+                st(3.0, "h1", "note: halfway"),
+                ev(4.0, "h1", "agent_stop", json!({"result": "5 tests pass"})),
+                st(5.0, MAIN, "note: search lane: 5 tests pass\ndone: a\nstate: working"),
+                st(6.0, MAIN, "calls:\n- 8 at a time\n- fuzzy over exact"),
+                ev(7.0, MAIN, "command", json!({"summary": "pytest", "ok": false, "error": "Exit code 1"})),
+            ],
+        );
+        let vm = build(&s, &ViewState { now: 10.0, ..Default::default() });
+        let texts: Vec<&str> = vm.since.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["failed: pytest (Exit code 1)", "fuzzy over exact", "✓ a", "search lane: 5 tests pass", "8 at a time"], "{texts:?}");
+        assert!(vm.since.iter().all(|r| !r.text.contains("started") && !r.text.contains("halfway")));
+        // seen: they move to the older rows
+        let vm = build(&s, &ViewState { now: 10.0, seen_at: Some(9.0), ..Default::default() });
+        assert!(vm.since.is_empty());
+        assert_eq!(vm.older.len(), 5);
+    }
+
+    #[test]
+    fn failure_shown_until_its_agent_succeeds() {
+        let mut s = Session::from_events("s", &[ev(1.0, MAIN, "command", json!({"summary": "pytest", "ok": false}))]);
+        assert_eq!(build(&s, &ViewState { now: 2.0, ..Default::default() }).header.failure.as_deref(), Some("pytest"));
+        s.apply(&ev(3.0, MAIN, "command", json!({"summary": "pytest", "ok": true})));
+        assert_eq!(build(&s, &ViewState { now: 4.0, ..Default::default() }).header.failure, None);
+        assert!(build(&s, &ViewState { now: 4.0, ..Default::default() }).since.iter().all(|r| r.kind != "failure"));
+    }
+
+    #[test]
+    fn finished_helpers_shown_while_new_with_their_result() {
+        let s = Session::from_events(
+            "s",
+            &[
+                ev(1.0, "h1", "agent_start", json!({"label": "old lane"})),
+                ev(2.0, "h1", "agent_stop", json!({})),
+                ev(3.0, "h2", "agent_start", json!({"label": "new lane"})),
+                ev(4.0, "h2", "agent_result", json!({"text": "7/7 repros pass"})),
+                ev(5.0, "h2", "agent_stop", json!({})),
+                ev(6.0, "h3", "agent_start", json!({"label": "running lane"})),
+            ],
+        );
+        let vm = build(&s, &ViewState { now: 10.0, seen_at: Some(3.0), ..Default::default() });
+        let names: Vec<&str> = vm.agents.iter().map(|a| a.short.as_str()).collect();
+        assert_eq!(names, ["running lane", "new lane"]);
+        assert_eq!(vm.agents[1].result.as_deref(), Some("7/7 repros pass"));
+        assert_eq!(vm.agents_earlier, 1);
+    }
+
+    #[test]
+    fn a_helpers_ask_reaches_the_band() {
+        let s = Session::from_events("s", &[ev(1.0, "h1", "agent_start", json!({"label": "lane"})), st(2.0, "h1", "ask: Which API? | guess: v2")]);
+        let vm = build(&s, &ViewState { now: 3.0, ..Default::default() });
+        let a = vm.ask.unwrap();
+        assert_eq!((a.question.as_str(), a.who.as_str()), ("Which API?", "lane"));
     }
 
     #[test]
