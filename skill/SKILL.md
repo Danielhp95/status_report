@@ -86,8 +86,9 @@ STATUS
 **Plan items and helpers.** The pane matches each running helper to the plan
 item it works on by name, and draws the item with the helper's progress. When
 a helper finishes before you tick its item, the item shows as "finished, not
-yet confirmed" until you do. If the names don't match, say which helper an
-item belongs to: `- [>] Search <- search lane`.
+yet confirmed" until you do. If the item's words and the helper's
+`description` (as you gave it to the Agent tool) differ, name the helper:
+`- [>] Search <- Implement search command`.
 
 **Artifacts** are what the session made for the user to open. The hooks
 record files you send, pages you publish, documents (`.md`, `.html`, `.pdf`)
@@ -113,8 +114,8 @@ question (`panel NAME: options …` works too, and lands in Artifacts);
   A `note:` doesn't answer it.
 - **At turn end the pane may hold you for one more step**, showing your
   status as it is drawn. Post what is out of date (and `state: done` or
-  `waiting` when you stop). If all of it is current, end your turn without
-  posting and without adding to your reply.
+  `waiting` when you stop). If all of it is current, don't repeat your answer
+  and don't post: reply with only "Status current."
 
 ## Panels: shape the pane for the task
 

@@ -644,7 +644,7 @@ mod tests {
         let out = run(&t, "Stop", now, json!({"stop_hook_active": false})).unwrap();
         assert_eq!(out["decision"], "block");
         let reason = out["reason"].as_str().unwrap();
-        assert!(reason.contains("doing: Fixing X") && reason.ends_with("without adding to your reply."), "{reason}");
+        assert!(reason.contains("doing: Fixing X") && reason.ends_with(crate::drift::HOLD_DONE), "{reason}");
         // the turn_end event is still logged
         assert_eq!(t.store.read_events("s1").last().unwrap().kind, "turn_end");
     }

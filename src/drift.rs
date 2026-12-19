@@ -40,6 +40,8 @@ pub struct Request {
 }
 
 pub const PREFIX: &str = "agent-status (a request from the pane, not the user):";
+/// How the turn-end hold ends: what to do when nothing is stale.
+pub const HOLD_DONE: &str = "If all of it is current, the user has already read your answer above: don't repeat or summarize it, and don't post. Reply with only: Status current.";
 /// A prompt left untouched this long, or for this many steps, is drift.
 pub const PROMPT_SECS: f64 = 180.0;
 pub const PROMPT_STEPS: usize = 8;
@@ -86,7 +88,8 @@ fn quoted(text: &str) -> String {
 /// What the pane retired on its own lately, said so the agent can re-post or pin it.
 fn retired_line(s: &Session, now: f64) -> Option<String> {
     let r = fresh::retired(s, now, None, &|p| crate::viewmodel::png_size(p).map_or(0.0, |x| x.2));
-    let names: Vec<String> = r.iter().filter(|x| x.how != fresh::Retire::Stale && now - x.at < 600.0).map(|x| x.label.clone()).collect();
+    // the phase line goes because its work is over: nothing to re-post
+    let names: Vec<String> = r.iter().filter(|x| x.how != fresh::Retire::Stale && x.id != "phase" && now - x.at < 600.0).map(|x| x.label.clone()).collect();
     (!names.is_empty()).then(|| format!(" The pane retired {} by itself; re-post it, or add `pin` to a panel to keep it.", names.join(", ")))
 }
 
@@ -209,7 +212,7 @@ pub fn turn_end_text(s: &Session, now: f64) -> String {
             shown.join("\n")
         )
     };
-    format!("{head}{} If all of it is current, end your turn without posting and without adding to your reply.", retired_line(s, now).unwrap_or_default())
+    format!("{head}{} {HOLD_DONE}", retired_line(s, now).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -349,7 +352,7 @@ mod tests {
         let t = turn_end_text(&s, 5.0);
         assert!(t.contains("doing: Fixing X") && t.contains("plan: 1 of 3 done; open:") && t.contains("▶ b") && t.contains("○ c"), "{t}");
         assert!(!t.contains("✓ a"), "{t}");
-        assert!(t.ends_with("If all of it is current, end your turn without posting and without adding to your reply."), "{t}");
+        assert!(t.ends_with(HOLD_DONE), "{t}");
         let empty = turn_end_text(&Session::from_events("s", &[ev(0.0, MAIN, "prompt", json!({}))]), 5.0);
         assert!(empty.contains("shows no status"), "{empty}");
     }
