@@ -73,7 +73,9 @@ pub fn backing(s: &Session, now: f64) -> Vec<Option<Backing>> {
         if let (_, Some(label)) = format::plan_item_label(&it.text) {
             // the closest reading of the label that names anyone: exactly, by its start, by its words
             let label = label.to_lowercase();
-            let tests: [&dyn Fn(&str) -> bool; 3] = [&|n| n == label, &|n| n.starts_with(&label), &|n| same_work(n, &label)];
+            // a label is the agent's own pointer, so two shared words will do as a last resort
+            let two_words = |n: &str| words(n).iter().filter(|w| words(&label).contains(w)).count() >= 2;
+            let tests: [&dyn Fn(&str) -> bool; 4] = [&|n| n == label, &|n| n.starts_with(&label), &|n| same_work(n, &label), &two_words];
             for test in tests {
                 let hits: Vec<usize> = helpers.iter().enumerate().filter(|(_, a)| test(&a.display_name().to_lowercase())).map(|(h, _)| h).collect();
                 if !hits.is_empty() {
@@ -469,6 +471,12 @@ mod tests {
         let (new, _) = since(&s, None, &retired(&s, 6.0, None, &no_mtime));
         let texts: Vec<&str> = new.iter().map(|i| i.text.as_str()).collect();
         assert_eq!(texts, ["✓ a, b, c"], "{texts:?}");
+    }
+
+    #[test]
+    fn a_label_binds_on_two_shared_words() {
+        let s = Session::from_events("s", &[st(1.0, MAIN, "plan:\n- [>] Search <- search command + tests"), start(2.0, "h1", "Implement search command")]);
+        assert!(matches!(backing(&s, 10.0)[0], Some(Backing::Running { .. })));
     }
 
     #[test]

@@ -598,11 +598,18 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
         let (first, second) = match i.kind.as_str() {
             "commit" | "merge" | "push" => (i.target.clone(), i.name.clone()),
             "page" => (i.name.clone(), if wide { short_target(&i.target) } else { String::new() }),
-            _ => (short_target(&i.target), String::new()),
+            // a file: its name, then (wide) the folder it is in
+            _ => {
+                let path = std::path::Path::new(&i.target);
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(&i.target).to_string();
+                let dir = path.parent().map(|d| short_target(&d.to_string_lossy())).filter(|_| wide).unwrap_or_default();
+                (name, dir)
+            }
         };
         let mut left = vec![dot, Span::styled(format!("{:<kw$}", i.kind), st(t.dim)), Span::styled(clean(&first), st(t.fg))];
         if !second.is_empty() {
-            left.push(Span::styled(format!("  {}", clean(&second)), st(t.fg)));
+            let dim = !matches!(i.kind.as_str(), "commit" | "merge" | "push");
+            left.push(Span::styled(format!("  {}", clean(&second)), st(if dim { t.dim } else { t.fg })));
         }
         if let Some(wh) = &i.what {
             left.push(Span::styled(format!("  {}", clean(wh)), st(t.dim)));
