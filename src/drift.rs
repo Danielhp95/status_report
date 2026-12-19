@@ -185,7 +185,7 @@ fn plan_behind(s: &Session, a: &Agent, now: f64) -> Option<Request> {
 pub fn turn_end_text(s: &Session, now: f64) -> String {
     let m = s.main();
     let mut shown: Vec<String> = Vec::new();
-    for k in ["goal", "doing", "next", "state"] {
+    for k in ["goal", "doing", "why", "next", "state"] {
         if let Some(v) = m.text(k) {
             shown.push(format!("  {k}: {}", quoted(v)));
         }

@@ -54,8 +54,10 @@ STATUS
   stays. `key: -` clears a key.
 - `note:` is one line for "since you looked": what just happened. It isn't
   kept as state.
-- To tick a plan item without resending the plan, use `done: <start of its
-  text>` or `start: <start of its text>`.
+- To change one plan item without resending the plan, use `done: <start of its
+  text>`, `start: <start of its text>` or `add: <a new item>`.
+- `next` goes dim and `why` goes away once a plan item is ticked or started
+  after them: post them again with the tick if they still hold.
 
 ## The keys
 
@@ -91,8 +93,10 @@ yet confirmed" until you do. If the item's words and the helper's
 `- [>] Search <- Implement search command`.
 
 **Artifacts** are what the session made for the user to open. The hooks
-record files you send, pages you publish, documents (`.md`, `.html`, `.pdf`)
-and pictures you write, and commits and merges on main. Post the rest:
+record files you send, pages you publish and pictures you upload to them,
+documents (`.md`, `.html`, `.pdf`) and pictures you write with the Write tool,
+pictures a Bash command names and has just made, and commits and merges on
+main. A picture whose name only a script knows is not seen. Post the rest:
 
 ```bash
 agent-status <<'STATUS'
@@ -102,7 +106,8 @@ STATUS
 ```
 
 `artifact NAME:` is a set the user chooses between, shown under its
-question (`panel NAME: options …` works too, and lands in Artifacts);
+question, its pictures drawn until the user replies
+(`panel NAME: options …` works too, and lands in Artifacts);
 `artifact NAME: -` removes it.
 
 The user opens an artifact by clicking it in the pane (a right-click previews

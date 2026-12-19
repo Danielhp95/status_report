@@ -12,6 +12,8 @@ pub const DRIFT_EVERY: f64 = 180.0;
 pub const DRIFT_CHECK_EVERY: f64 = 30.0;
 /// Two `Stop` hooks this close together are one turn end: hold once.
 const HOLD_CLAIM: f64 = 3.0;
+/// A turn with nothing logged for this long may have been interrupted.
+const TURN_QUIET: f64 = 120.0;
 const PRUNE_EVERY: f64 = 86400.0;
 const PRUNE_DAYS: f64 = 14.0;
 const SUMMARY_MAX: usize = 120;
@@ -76,11 +78,12 @@ pub fn tool_summary(tool: &str, input: &Value, response: &Value) -> (String, boo
     (cap(if text.is_empty() { short.to_string() } else { text }), ok)
 }
 
-/// A Bash command that only posts a status or opens the pane (no other work).
-pub fn status_only(cmd: &str) -> bool {
-    if !cmd.contains("agent-status") {
-        return false;
-    }
+fn is_program(word: &str) -> bool {
+    word == "agent-status" || word.ends_with("/agent-status")
+}
+
+/// A command without its heredoc bodies.
+fn without_heredocs(cmd: &str) -> String {
     // drop heredoc bodies (`<<'X'` … `X`), keeping what follows the delimiter on its line
     let mut rest = Vec::new();
     let mut delim: Option<String> = None;
@@ -104,11 +107,32 @@ pub fn status_only(cmd: &str) -> bool {
             None => rest.push(line.to_string()),
         }
     }
-    let program = |seg: &str| -> bool {
-        let first = seg.split_whitespace().next().unwrap_or("");
-        first == "agent-status" || first.ends_with("/agent-status")
-    };
     rest.join("\n")
+}
+
+/// Whether a command runs `agent-status`, not only names it (a `grep`, a path).
+fn runs_status(cmd: &str) -> bool {
+    if !cmd.contains("agent-status") {
+        return false;
+    }
+    without_heredocs(cmd).split(['\n', ';', '&', '|', '(', '`']).any(|seg| {
+        let wrapper = |w: &str| {
+            matches!(w, "{" | "!" | "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "time" | "env" | "exec" | "command" | "nohup" | "timeout" | "export")
+                || w.starts_with('-')
+                || w.starts_with(|c: char| c.is_ascii_digit())
+                || w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        };
+        seg.split_whitespace().find(|w| !wrapper(w)).is_some_and(|w| is_program(['"', '\''].iter().find_map(|q| w.strip_prefix(*q)?.strip_suffix(*q)).unwrap_or(w)))
+    })
+}
+
+/// A Bash command that only posts a status or opens the pane (no other work).
+pub fn status_only(cmd: &str) -> bool {
+    if !cmd.contains("agent-status") {
+        return false;
+    }
+    let program = |seg: &str| is_program(seg.split_whitespace().next().unwrap_or(""));
+    without_heredocs(cmd)
         .replace("2>&1", "")
         .replace(">&2", "")
         .split(['\n', ';', '&', '|'])
@@ -199,10 +223,17 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
         }
         "Stop" => {
             let _ = store.append(session, agent, "turn_end", json!({}), Some(ctx.now));
+            // asked while the turn ran, and no step came to deliver it
+            if !payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false)
+                && let Some(ask) = pending_ask(store, session, agent, &meta, ctx.now)
+            {
+                return Some(json!({"decision": "block", "reason": ask}));
+            }
             return hold(session, agent, payload, ctx).map(|reason| json!({"decision": "block", "reason": reason}));
         }
         "UserPromptSubmit" => {
-            let _ = store.append(session, agent, "prompt", json!({}), Some(ctx.now));
+            let data = if s(payload, "prompt").is_some_and(not_the_user) { json!({"auto": true}) } else { json!({}) };
+            let _ = store.append(session, agent, "prompt", data, Some(ctx.now));
             return pending_ask(store, session, agent, &meta, ctx.now)
                 .map(str::to_string)
                 .or_else(|| drift_request(session, agent, &meta, ctx, crate::drift::Moment::Prompt))
@@ -227,6 +258,12 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
     None
 }
 
+/// A prompt Claude Code sent by itself: a helper's finished notice, or the pane's request.
+fn not_the_user(prompt: &str) -> bool {
+    let head: String = prompt.trim_start().chars().take(200).collect();
+    head.starts_with("<task-notification>") || head.contains("agent-status (a request")
+}
+
 fn ensure_meta(store: &Store, session: &str, payload: &Value, ctx: &Ctx) -> Map<String, Value> {
     let meta = store.read_meta(session);
     let mut missing = Map::new();
@@ -246,7 +283,8 @@ fn pre_tool(session: &str, agent: &str, payload: &Value) -> Option<Value> {
     }
     let input = payload.get("tool_input")?.as_object()?;
     let cmd = input.get("command")?.as_str()?;
-    if !cmd.contains("agent-status") {
+    // only what needs it: a call whose input a hook changes is refused in auto mode
+    if !runs_status(cmd) {
         return None;
     }
     let mut new = input.clone();
@@ -373,8 +411,21 @@ pub fn wake(payload: &Value, ctx: &Ctx) -> Option<&'static str> {
     if !ours || s(payload, "event") == Some("unlink") {
         return None;
     }
+    // mid-turn a wake reads as an error: the turn's next step, or its end, brings the ask
+    if turn_running(ctx.store, session, ctx.now) {
+        return None;
+    }
     // no view_alive check: the view may still be starting
     claim_ask(ctx.store, session, ctx.now)
+}
+
+/// The main agent is in a turn and did something lately. An interrupted turn logs no end,
+/// so one gone quiet counts as over.
+fn turn_running(store: &Store, session: &str, now: f64) -> bool {
+    let Some(path) = store.events_path(session) else { return false };
+    let (s, _) = crate::model::Session::from_log(session, path);
+    let last = [s.last_prompt, s.last_wake, s.main().last_activity].into_iter().flatten().reduce(f64::max);
+    !s.idle() && last.is_some_and(|t| now - t < TURN_QUIET)
 }
 
 /// Take the pending ask, so it is delivered once.
@@ -866,5 +917,48 @@ mod tests {
         assert_eq!(tool_summary("mcp__x__do_thing", &json!({}), &json!({})).0, "do_thing");
         assert!(!tool_summary("Bash", &json!({"command": "x"}), &json!({"interrupted": true})).1);
         assert_eq!(tool_summary("Bash", &json!({"command": "y".repeat(300)}), &json!({})).0.chars().count(), 120);
+    }
+
+    #[test]
+    fn only_a_command_that_runs_it_is_rewritten() {
+        for c in ["agent-status show", "cd /p && agent-status <<'S'\ndoing: x\nS", "X=1 /nix/store/h/bin/agent-status show | head", "if true; then agent-status show; fi", "out=$(agent-status snapshot)", "timeout 5 agent-status show"] {
+            assert!(runs_status(c), "{c}");
+        }
+        for c in ["grep -rn x ~/.local/state/agent-status", "cd ~/agent-status && ls", "cat <<'E'\nagent-status show\nE", "rg 'a|agent-status' src", "pgrep -f agent-status-view", "git commit -m 'fix agent-status'"] {
+            assert!(!runs_status(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn prompts_not_typed_by_the_user_are_marked() {
+        let t = t();
+        for (i, p) in ["<task-notification>\n<task-id>a</task-id>", &format!("Stop hook blocking error from command \"FileChanged\": {ASK}"), "what does agent-status do?"].iter().enumerate() {
+            run(&t, "UserPromptSubmit", i as f64, json!({"prompt": p}));
+        }
+        let auto: Vec<bool> = t.store.read_events("s1").iter().map(|e| e.data.get("auto").is_some()).collect();
+        assert_eq!(auto, [true, true, false]);
+    }
+
+    #[test]
+    fn a_running_turn_is_not_woken_but_told() {
+        let t = t();
+        let now = crate::store::now();
+        t.store.touch_heartbeat("s1");
+        run(&t, "UserPromptSubmit", now - 4.0, json!({"prompt": "hi"}));
+        let pend = || t.store.update_meta("s1", obj(&[("ask_pending", json!(true))])).unwrap();
+        pend();
+        let file = ask_file(&t.store, "s1").unwrap();
+        let wake_at = |at: f64| wake(&json!({"session_id": "s1", "file_path": file, "event": "change"}), &Ctx { store: &t.store, env: &env, now: at });
+        assert_eq!(wake_at(now), None);
+        // no step came: the turn's end tells it
+        let out = run(&t, "Stop", now + 1.0, json!({"stop_hook_active": false})).unwrap();
+        assert_eq!(out["reason"], ASK);
+        // idle: woken
+        pend();
+        assert_eq!(wake_at(now + 2.0), Some(ASK));
+        // a turn that went quiet without an end was interrupted: woken
+        run(&t, "UserPromptSubmit", now + 3.0, json!({"prompt": "hi"}));
+        pend();
+        assert_eq!(wake_at(now + 4.0 + TURN_QUIET), Some(ASK));
     }
 }

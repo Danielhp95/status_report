@@ -211,6 +211,43 @@ fn commit(cmd: &str, cwd: Option<&str>, git: &dyn Fn(&str, &[&str]) -> Option<St
     Some(event(kind, subject.to_string(), hash.to_string(), what, None))
 }
 
+fn is_picture(path: &str) -> bool {
+    PICTURES.contains(&ext(path).as_str())
+}
+
+/// Picture events: one alone, several as a set.
+fn pictures(paths: Vec<String>, set: String) -> Vec<Value> {
+    let group = (paths.len() > 1).then_some(set);
+    paths.into_iter().map(|p| event(ArtKind::Picture, basename(&p), p, None, group.clone())).collect()
+}
+
+/// A picture a command names, written this lately, is one it made.
+const JUST_MADE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The pictures a shell command names and has just written (`magick a.svg out.png`).
+/// One whose name only its script knows is not seen.
+fn pictures_made(cmd: &str, cwd: Option<&str>) -> Vec<Value> {
+    let mut dir = std::path::PathBuf::from(cwd.unwrap_or("/"));
+    let mut found: Vec<String> = Vec::new();
+    for seg in cmd.split(['\n', ';', '|', '&']) {
+        let words: Vec<&str> = seg.split([' ', '\t', '=', '>', '"', '\'', '(', ')', ',']).filter(|w| !w.is_empty()).collect();
+        if let ["cd", d, ..] = words.as_slice() {
+            dir = dir.join(crate::panel::expand_home(d));
+            continue;
+        }
+        for w in words.iter().filter(|w| is_picture(w) && !w.contains("://")) {
+            let path = dir.join(crate::panel::expand_home(w));
+            let fresh = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|e| e < JUST_MADE)));
+            let path = path.to_string_lossy().into_owned();
+            if fresh && !found.contains(&path) {
+                found.push(path);
+            }
+        }
+    }
+    let folder = found.first().and_then(|p| std::path::Path::new(p).parent()).map(|d| basename(&d.to_string_lossy())).unwrap_or_default();
+    pictures(found, format!("pictures in {folder}"))
+}
+
 /// The `artifact` events a finished tool call makes, if any. `git(dir, args)` runs git
 /// (only for a shell command that commits, merges or pushes).
 pub fn from_tool(tool: &str, input: &Value, response: &Value, cwd: Option<&str>, git: &dyn Fn(&str, &[&str]) -> Option<String>) -> Vec<Value> {
@@ -229,7 +266,7 @@ pub fn from_tool(tool: &str, input: &Value, response: &Value, cwd: Option<&str>,
         }
         "Write" => {
             let Some(p) = s(input, "file_path") else { return Vec::new() };
-            if PICTURES.contains(&ext(p).as_str()) {
+            if is_picture(p) {
                 vec![event(ArtKind::Picture, basename(p), p.to_string(), None, None)]
             } else if is_document(p) {
                 vec![event(ArtKind::Doc, basename(p), p.to_string(), None, None)]
@@ -237,7 +274,17 @@ pub fn from_tool(tool: &str, input: &Value, response: &Value, cwd: Option<&str>,
                 Vec::new()
             }
         }
-        "Bash" => s(input, "command").and_then(|c| commit(c, cwd, git)).into_iter().collect(),
+        "Bash" => {
+            let Some(c) = s(input, "command") else { return Vec::new() };
+            commit(c, cwd, git).into_iter().chain(pictures_made(c, cwd)).collect()
+        }
+        // pictures sent to a page: the local files
+        t if t.ends_with("__upload_asset") => {
+            let files = input.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            let pics = files.iter().filter_map(|f| s(f, "path")).filter(|p| p.starts_with('/') && is_picture(p)).map(str::to_string).collect();
+            let page = s(input, "slug").map(|sl| sl.split('-').next().unwrap_or(sl));
+            pictures(pics, page.map_or("uploaded".into(), |p| format!("uploaded to page {p}")))
+        }
         t if ["__publish_version", "__publish_files", "__edit_version", "__create_from_type"].iter().any(|e| t.ends_with(e)) => page(t, input, response).into_iter().collect(),
         _ => Vec::new(),
     }
@@ -286,7 +333,7 @@ pub fn from_event(ts: f64, agent: &str, d: &Value) -> Option<Artifact> {
 fn kind_of_target(target: &str) -> ArtKind {
     if target.starts_with("http://") || target.starts_with("https://") {
         ArtKind::Page
-    } else if PICTURES.contains(&ext(target).as_str()) {
+    } else if is_picture(target) {
         ArtKind::Picture
     } else {
         ArtKind::Doc
@@ -321,6 +368,8 @@ pub fn from_post(ts: f64, agent: &str, p: &crate::format::PostedArtifact) -> (Ve
     let (target, what) = text.split_once(" — ").or_else(|| text.split_once(" - ")).map_or((text, None), |(a, b)| (a.trim(), Some(b.trim().to_string())));
     let target = crate::panel::expand_home(target);
     let name = if target.starts_with("http") { what.clone().unwrap_or_else(|| target.clone()) } else { basename(&target) };
+    // a link is named by what it is: said once
+    let what = what.filter(|w| *w != name);
     (vec![mk(&target, name, what)], None)
 }
 
@@ -513,5 +562,26 @@ mod tests {
         assert_eq!(s.artifacts.iter().find(|a| a.kind == ArtKind::Page).unwrap().ts, 3.0);
         // newest first
         assert_eq!(groups(&s)[0].items[0].target, "45d97ae");
+    }
+
+    #[test]
+    fn uploaded_and_made_pictures_are_recorded() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path().to_str().unwrap();
+        for f in ["a.png", "b.png", "old.png"] {
+            std::fs::write(d.path().join(f), "x").unwrap();
+        }
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::File::options().write(true).open(d.path().join("old.png")).unwrap().set_modified(old).unwrap();
+        let names = |v: &[Value]| v.iter().map(|x| x["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let up = from_tool("mcp__claude-artifacts__upload_asset", &json!({"slug": "365f17fa-ebab", "files": [{"name": "n", "path": "/s/a.png"}, {"path": "/s/b.png"}, {"path": "/s/x.css"}]}), &Value::Null, None, &no_git);
+        assert_eq!(names(&up), ["a.png", "b.png"]);
+        assert_eq!(up[0]["group"], "uploaded to page 365f17fa");
+        let bash = |c: &str| from_tool("Bash", &json!({"command": c}), &Value::Null, Some(cwd), &no_git);
+        // named and new; not one from before, not one that isn't there
+        assert_eq!(names(&bash("magick old.png a.png && shot --out=b.png; ls gone.png")), ["a.png", "b.png"]);
+        let one = bash("shot > a.png");
+        assert_eq!((one.len(), one[0].get("group")), (1, None));
+        assert!(bash("python3 draw.py").is_empty());
     }
 }
