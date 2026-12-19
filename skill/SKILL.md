@@ -7,8 +7,10 @@ description: Keep a live status pane beside this Claude Code session. Use when t
 
 The user follows along in a tmux pane beside the session instead of asking
 "report status". They glance at it to see where things stand and whether to
-steer. You keep it current with short posts; the commands you run, your
-todo list, helper agents and failures are logged for you.
+steer. You keep the plan, what you're doing and your questions current with
+short posts. The rest the pane works out itself: the commands you run, what
+helpers are doing and what they reported, failures, and what you made (files
+sent, pages published, documents and pictures written, commits on main).
 
 ## The first "report status"
 
@@ -39,7 +41,6 @@ goal: Download every course video for offline use
 doing: Downloading lessons, 4 at a time
 why: the site throttles each connection to about 1.5 MB/s
 next: verify sizes against the server, then report
-progress: 12/29 videos
 plan:
 - [x] Map the site's courses
 - [>] Download all lessons
@@ -51,8 +52,8 @@ STATUS
 - Use a quoted heredoc (`<<'STATUS'`) so that `$` and backticks stay literal.
 - **A post is a patch.** Send only the keys that changed, and the rest
   stays. `key: -` clears a key.
-- `note:` is one line for the history: what just happened. It isn't kept
-  as state.
+- `note:` is one line for "since you looked": what just happened. It isn't
+  kept as state.
 - To tick a plan item without resending the plan, use `done: <start of its
   text>` or `start: <start of its text>`.
 
@@ -63,37 +64,67 @@ STATUS
 | key | write it as |
 |---|---|
 | `goal` | what this session is for, once, in the user's terms |
-| `doing` | what you're doing now, in the present progressive ("Downloading…", "Checking…"). This is the bold line the user reads first. |
-| `why` | why you're doing this, in one clause (the reason, not the method) |
-| `next` | what comes after this |
-| `state` | `working`, `waiting` (on something else: helpers, a job), `blocked` or `done`; when you wait on the user, use `ask` instead |
+| `doing` | what you're doing now, in the present progressive ("Downloading…"). The bold line the user reads first. |
+| `plan` | `- [x]` done, `- [>]` doing, `- [ ]` todo, `- [!]` blocked, `- [?]` waiting on the user |
+| `next` / `why` | what comes after this; why you're doing it, in one clause |
+| `state` | `working`, `waiting` (on helpers, a job), `blocked` or `done`; when you wait on the user, use `ask` |
+| `ask` | `question? \| guess: … \| default: …`: the loud **NEEDS YOU** band; clear it with `ask: -` once answered |
+| `calls` | `- decision, with its reason`: decisions the user will notice |
 
-**When it applies:**
+**When they apply:**
 
-| key | write it as | shows as |
-|---|---|---|
-| `ask` | `question? \| guess: … \| default: …` | the loud **NEEDS YOU** band; clear it with `ask: -` once answered |
-| `progress` | `n/m unit`, with optional `\| eta: 4m`; add `\| count: videos/*/*.mp4` when the work leaves files behind | a bar, a rate and an ETA, for countable work only; with `count:` the pane counts the matching files itself, live |
-| `watch` | a log file a background job writes (`watch: setup.log`) | the pane tails its last lines live, and says when it goes quiet: no need to post every percent |
-| `phase` | `plan > [build] > review > ship` | a step pipeline; the brackets mark where you are |
-| `plan` | `- [x]` done, `- [>]` doing, `- [ ]` todo, `- [!]` blocked, `- [?]` waiting on the user | a checklist with done items collapsed |
-| `question` / `hypothesis` / `confidence` | the question you're answering, your current best guess, and how sure you are and what would settle it | the investigation panel |
-| `evidence` | `- [x] for the guess` / `- [-] against it` / `- neutral` | under the hypothesis |
-| `calls` | `- decision, with its reason` | decisions the user will notice |
-| `facts` | `- branch: fix/x`, `- run: 4411` | one dim line |
-| `plots` | `- /path/to/plot.png — what it shows` | a caption with the path (to *show* a picture, declare an `image` panel, below) |
-| any other key | `tests: 41/43 passing`, or a `- item` list (items may carry `[x]`/`[>]`/`[!]` marks) | kept under its own name; a later post updates or clears (`tests: -`) just that key. Shown with the notes, or as its own panel when `show:`/`layout:` names it |
+| key | write it as |
+|---|---|
+| `progress` | `n/m unit`, optional `\| eta: 4m`, `\| count: videos/*/*.mp4` (the pane counts the files itself) |
+| `watch` | a log file a background job writes: the pane tails it live |
+| `phase` | `plan > [build] > review > ship` |
+| `question` / `hypothesis` / `confidence` / `evidence` | an investigation: the question, your best guess, how sure, `- [x]` for / `- [-]` against |
+| `artifact` | `path-or-link — what it is`, for something you made that the hooks can't see (below) |
+| `facts` | `- branch: fix/x`: one dim line |
+| any other key | `tests: 41/43 passing`: kept under its name, shown as its own panel when `show:` names it |
 
-## Panels: shape the pane for the task
+**Plan items and helpers.** The pane matches each running helper to the plan
+item it works on by name, and draws the item with the helper's progress. When
+a helper finishes before you tick its item, the item shows as "finished, not
+yet confirmed" until you do. If the names don't match, say which helper an
+item belongs to: `- [>] Search <- search lane`.
 
-Declare a panel once, then update it by its id. Pick what lets the user see the
-task at a glance: a training run wants a loss chart, a download a bar per file,
-a UI task the look you're aiming for.
+**Artifacts** are what the session made for the user to open. The hooks
+record files you send, pages you publish, documents (`.md`, `.html`, `.pdf`)
+and pictures you write, and commits and merges on main. Post the rest:
 
 ```bash
 agent-status <<'STATUS'
-panel look: image ~/shots/target-390.png "the look I'm going for"
-panel pick: options a=q4-a.png b=q4-b.png c=q4-c.png "which header?"
+artifact: ~/reports/ranked.md — the ranked size cuts
+artifact pick: a=shots/a.png b=shots/b.png c=shots/c.png "which header?"
+STATUS
+```
+
+`artifact NAME:` is a set the user chooses between, shown under its
+question (`panel NAME: options …` works too, and lands in Artifacts);
+`artifact NAME: -` removes it.
+
+## When the pane asks
+
+- **A request names one stale line.** It starts `agent-status (a request
+  from the pane, not the user)` and says which line disagrees with what
+  happened ("'search lane' finished 2m ago … the plan still shows '▶ Search'").
+  Fix that line: post the key it names (`done: Search`, `plan:`, `ask: -`).
+  A `note:` doesn't answer it.
+- **At turn end the pane may hold you for one more step**, showing your
+  status as it is drawn. Post what is out of date (and `state: done` or
+  `waiting` when you stop). If all of it is current, end your turn without
+  posting and without adding to your reply.
+
+## Panels: shape the pane for the task
+
+Declare a panel once, then update it by its id. Pick what lets the user see
+the task at a glance: a training run wants a loss chart, a download a bar per
+file, a UI task the look you're aiming for.
+
+```bash
+agent-status <<'STATUS'
+panel look: image ~/shots/target-390.png pin "the look I'm going for"
 panel loss: chart rows=6 "loss"
 loss: train=0.412 val=0.530
 panel files: bars
@@ -104,8 +135,8 @@ STATUS
 
 | kind | value | draws |
 |---|---|---|
-| `image` (also `compare`, `options`) | paths, or `label=path` pairs | the pictures themselves, side by side (kitty); PNG only. Use it for the target look, target vs current, options for the user to pick from, a rendered plot |
-| `chart` | numbers: `loss: 0.41`, or named series `loss: train=0.41 val=0.53` | a line chart; **each post appends a point**; `- item` lists replace the series; `max=N` points kept (300) |
+| `image` (also `compare`) | paths, or `label=path` pairs | the pictures themselves, side by side (kitty); PNG only |
+| `chart` | numbers: `loss: 0.41`, or named series `loss: train=0.41 val=0.53` | a line chart; **each post appends a point**; `max=N` points kept (300) |
 | `bars` | `name 40%`, `name 3/10`, one per item or comma-separated | a bar per item |
 | `kv` | `step=1200, acc=0.913` or `- key: value` items | aligned keys and values |
 | `table` | `- a \| b \| c` rows; the first is the header | columns |
@@ -113,88 +144,87 @@ STATUS
 | `tail` | a file path; `n=8` | the file's last lines, live |
 | `text` | anything | the text |
 
-- Options: `rows=N` (height), `"a title"` (else the id). `panel look: -` removes it.
+- Options: `rows=N` (height), `"a title"` (else the id), `pin` (below).
+  `panel look: -` removes it.
 - A picture's file can change: the pane redraws it when its mtime changes, so
   re-render to the same path. Convert other formats first (`magick a.jpg a.png`).
-  Relative paths are made absolute when you post.
 - `put` tells you what it can't draw (missing file, not a PNG, unknown kind): fix it.
 - `layout:` arranges rows: `;` or `,` between rows, `|` between columns, `+`
   stacks blocks in one column. Names: `now`, your panel ids, and the sections
-  below. Unnamed panels come after the now card; sections after them.
+  below.
 - Helpers can declare their own panels; they show as `<helper> · <title>`,
   and `layout:` names them as `<helper>/<id>`.
 - **Templates** save a set of panels/layout for a kind of task:
   `agent-status template caracole-ui <<'T' … T`, then `use: caracole-ui` in a
   post. `agent-status template` lists them.
 
+**Panels retire by themselves**, so you don't clear old ones: a helper's
+panels once the user has looked after it finished (or 10 minutes); your
+progress bar after 15 minutes of work without a new value (dimmed, then gone
+at 30); your phase line when the plan is all done or the goal changes; your
+pictures after 30 minutes of work unchanged, or a new goal (they move to
+Artifacts); a watched log quiet for 10 minutes. `pin` keeps a panel up until
+you remove it.
+
 ## When the user wants the pane different
 
-The user may describe what they want the pane to show: "keep the test
-count on top", "I don't care about the activity list", "show me GPU
-memory while it trains", "put the helpers first". Turn that into the
-layout keys and, where needed, a key of your own that you keep current:
+The user may describe what they want the pane to show: "keep the test count
+on top", "show me GPU memory while it trains", "put the helpers first". Turn
+that into the layout keys and, where needed, a key of your own that you keep
+current:
 
 | key | does |
 |---|---|
 | `layout: now + plan \| look; loss` | rows and columns, as above; what it names is drawn first and shrinks last |
-| `show: tests, plan` | these come first, right under the now card, in this order, and are the last to shrink when the pane is short. A name that isn't a section is one of your own keys: it gets its own panel |
-| `hide: activity, notes` | these sections and panels are not drawn |
+| `show: tests, plan` | these come first, right under the now card, in this order. A name that isn't a section is one of your own keys: it gets its own panel |
+| `hide: notes, artifacts` | these sections and panels are not drawn |
 
-Sections: `progress`, `watch` (the log tail), `plan`, `investigation`,
-`agents` (helpers), `notes` (calls, facts, plots, unshown keys of your
-own), `activity`, `history`. The header, the NEEDS YOU band and the now
-card are always shown. `show: -` / `hide: -` go back to the default.
+Sections: `progress`, `watch`, `plan`, `investigation`, `agents`,
+`artifacts`, `since` (since you looked), `notes`. The header, the NEEDS YOU
+band and the now card are always shown. `show: -` / `hide: -` go back to the
+default.
 
 So "show me GPU memory while it trains" becomes `gpu_memory: 18.2/24 GB`
-plus `show: gpu_memory`, and you post the new number whenever you check
-it (or, for numbers a job writes to a log, `watch:` that log instead).
+plus `show: gpu_memory`, and you post the new number whenever you check it.
 
 `layout`/`show`/`hide` last for this session. When the user says it should
-always be so ("from now on", "always", "never show me…"), save it for
-every session as well:
+always be so ("from now on", "always", "never show me…"), save it for every
+session as well:
 
 ```sh
 agent-status prefs <<'L'
-hide: activity
+hide: notes
 L
 ```
 
-`agent-status prefs` with no input prints the saved layout; `show: -`
-or `hide: -` there removes a line. Prefs keep `show`, `hide` and `layout`;
-panels for a kind of task go in a template instead. A session's own keys win
-over the saved ones. Tell the user in one line what you changed.
+`agent-status prefs` with no input prints the saved prefs; `key: -` removes a
+line. The prefs also keep `turn_end:`, how the pane holds you at turn end:
+`every-turn` (the default), `on-drift` (only when your status disagrees with
+what happened) or `never`; change it only when the user asks. A session's own
+keys win over the saved ones. Tell the user in one line what you changed.
 
 When the user shows you a picture of what they want ("this is the look I'm
-going for"), pin it: `panel look: image <path> "the look"`, so it stays in
-view while you work.
+going for"), pin it: `panel look: image <path> pin "the look"`.
 
 ## How to write it
 
 - **Lead with the outcome**, in under 60 characters per line: "3 of 5
   courses done; 2 failed retries", not "I have been working on…".
-- **Use real numbers** ("12/29 videos", "2 of 3 seeds"), never "some" or
-  "a few".
+- **Use real numbers** ("12/29 videos", "2 of 3 seeds"), never "some".
 - **Be honest about uncertainty.** `confidence: unsure; the drop matches
   the lr change but seed 0 is too short to tell`.
-- **Ask in a way the user can answer in one glance.** For example:
-  `ask: Delete the 2 truncated files and re-download? | guess: yes |
-  default: yes in 5m`.
+- **Ask in a way the user can answer in one glance**: `ask: Delete the 2
+  truncated files and re-download? | guess: yes | default: yes in 5m`.
 - When you finish, post `state: done` with `doing:` set to the outcome, in
   the past tense ("Downloaded 29/29 videos, all verified").
 
-**When to post:**
-- your phase or step changes;
-- an item in your plan finishes;
-- your guess changes;
-- you make a call the user will notice;
-- you start waiting on the user;
-- at least every ~10 minutes of work.
-
-Don't post on every tool call: commands are logged for you, and a long
-command shows as running (with its `description`) while it runs. So give
-every Bash call a `description` that says what it does for the goal. If you keep a
-todo list with Claude Code's TodoWrite tool, the pane shows it as your
-plan until you post a `plan:` of your own.
+**When to post:** your phase or step changes, a plan item finishes, your
+guess changes, you make a call the user will notice, you start waiting on the
+user, or the pane asks. Don't post on every tool call: commands are logged
+for you, and a long command shows as running with its `description`. So give
+every Bash call a `description` that says what it does for the goal. If you
+keep a todo list with TodoWrite, the pane shows it as your plan until you
+post a `plan:` of your own.
 
 ## Helper agents
 
@@ -205,5 +235,6 @@ each helper's prompt:
 > step and when you finish: `doing:` (and `plan:` if you have steps). See the
 > agent-status skill.
 
-Each helper gets its own row under yours in the pane, and any panels it declares. Your own status should
+Each helper gets its own row under yours, and its report (its handback or
+last message) shows as its result when it finishes. Your own status should
 summarize the helpers rather than repeat their detail.

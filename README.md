@@ -4,36 +4,51 @@ A live status pane for Claude Code sessions. Say "report status" once, and a
 tmux pane opens beside the session and keeps itself current from then on:
 
 ```
-⠼ working  caracole · 4m                                  posted 12s ago
-goal Add search and a keys histogram to songbook
-▶ Reviewing both helpers' work
-  ↳ Run all tests and try the commands · 3s
-  why both lanes reported done
-  next → final report
-● plan ━ ● build ━ ◉ review ━ ○ ship
-─ PLAN ──────────────────────────────────────────────────────── 4/5 ─
-✓ 4 done · last: keys + README helper
-▶ Review and run all tests
-─ AGENTS ─────────────────────────────────────────── 1 running · 1 done ─
-├─▶ search lane                                      2/3 ░░░░▓▓▓▓ 1m
-│   Checking real queries for false positives
-└─✓ keys + README  finished; 5 tests pass took 11s
-─ ACTIVITY ─────────────────────────────────────────────────────────────
-  ▂ ▅█▃ ▂▅  27 tool calls, last 4m · ✗ 1 failed
-  3s   Run all tests and try the commands
-─ HISTORY ──────────────────────────────────────────────────────── j/k ─
-•  12s ✓ keys + README helper
-   1m search lane: failed: pytest tests/test_search.py (Exit code 1)
+ ⠼ WORKING  caracole  4m        2 agents active · last step 3s         posted 12s ago
+
+╭─ now ──────────────────────────────────────────────────────────────────────────────╮
+│ ◎ Add search and a keys histogram to songbook                                      │
+│ ▶ Reviewing the keys helper's work                                                 │
+│   next → run all tests and try the commands                                        │
+╰────────────────────────────────────────────────────────────────────────────────────╯
+
+▌ PLAN  ▰▰▱▱ 2/4                                     touched 6m ago · 1 helper finished since
+  ✓ 2 done · last: Map the songbook commands
+  ◐ Keys histogram                                       finished 1m ago, not yet confirmed
+      └ 5 tests pass; README updated
+  ▶ Search command                                                     helper · 2/3 · 4m
+  ○ Review and run all tests
+
+▌ AGENTS  1 running · 1 new result
+  ├─ ● search lane                                                     2/3 ━━━━━━━━ 4m
+  │    Checking real queries for false positives
+  ╰─ ✓ keys + README                                                    new · took 3m
+       5 tests pass; README updated
+
+▌ ARTIFACTS  2 · 1 new
+  • commit  4f2a91c  feat: keys histogram                             keys + README     1m
+    doc     ~/songbook/docs/search.md  the search design              main             12m
+
+▌ SINCE YOU LOOKED  3
+      1m  ✓ keys + README: 5 tests pass; README updated
+      4m  ◆ fuzzy matching over exact titles
+      6m  ✓ Map the songbook commands
 ```
 
-- **The frame is fixed.** At the top is the situation: goal, what the agent
-  is doing now and why, what's next, and the one loud state, NEEDS YOU.
-- **In the middle** are panels that appear when the agent has something for
-  them: a progress bar with its rate and ETA, the phase, the plan, an
-  investigation (question, hypothesis, evidence), the helper agents, and a
-  log the pane watches.
-- **At the bottom** are the activity and the history. New items are flagged
-  until you look, by focusing the pane or sending a prompt.
+- **The frame is fixed.** At the top is the state and the pulse (how many
+  agents are at work, how long since the last step, a failure until it is
+  fixed), then the situation: goal, what the agent is doing now, what's next,
+  and the one loud state, NEEDS YOU.
+- **In the middle** is the plan, each item with what backs it: a helper's
+  progress while it works on it, and "finished, not yet confirmed" (◐) once
+  it ends and before the agent ticks it. Then the helpers (finished ones only
+  while their result is new to you), panels the agent declared, and
+  **Artifacts**: what the session made for you to open.
+- **At the bottom** is **since you looked**: notes, decisions, items done,
+  helpers' results, failures, merges. It empties when you focus the pane or
+  send a prompt; `j`/`k` scroll the older ones.
+- **Nothing stays up on its own word.** Old panels, bars and phase lines
+  retire by themselves (pictures move to Artifacts); `pin` keeps one.
 
 The research behind the layout, the copy and the colours is in
 `docs/research/2026-12-16-status-pane-research.md`. The design is in
@@ -63,14 +78,17 @@ The files are the API. Each session has a directory under
 | file | what |
 |---|---|
 | `events.jsonl` | append-only, one event per line: `{"v":2,"ts","session","agent","kind","data"}` |
-| `meta.json` | cwd, transcript, tmux and view panes, last post, reminder, ask (`asked_at`, `ask_pending`, `ask_watch`) and seen times, previous/next conversation |
+| `meta.json` | cwd, transcript, tmux and view panes, last post, drift requests (`drift_at_<agent>`, `drift_checked_<agent>`), the turn-end hold (`held_at`), ask (`asked_at`, `ask_pending`, `ask_watch`) and seen times, previous/next conversation |
 | `view.alive` | the running view's heartbeat |
 
 **Event kinds:**
 - `status`, a patch: `{set, clear, note, done, start}`;
-- `command`, one per tool call;
+- `command_start` and `command`, one per tool call;
 - `todo`, Claude Code's todo list;
-- `agent_start`, `agent_stop` and `agent_label`;
+- `agent_start`, `agent_stop`, `agent_label` and `agent_result` (a helper's
+  report: its handback's or last message's first line);
+- `artifact`, something made for the user: a file sent, a page published, a
+  document or picture written, a commit, merge or push on main;
 - `turn_end`;
 - `prompt`.
 
@@ -79,8 +97,8 @@ An agent's status is the fold of its `status` patches.
 **Who writes:**
 - **The agent posts** with `agent-status`.
 - **Hooks log the rest:** tool calls, failures, todos, helpers starting and
-  stopping, turns. They also tag every `agent-status` command with the
-  session and agent ids.
+  stopping and what they reported, turns, artifacts. They also tag every
+  `agent-status` command with the session and agent ids.
 - **`open` asks the session:** when the user opens the pane from outside
   Claude Code (a tmux key), `open` writes the session's `ask` file. The
   session watches it (`watchPaths`), and its `FileChanged` hook
@@ -90,8 +108,18 @@ An agent's status is the fold of its `status` patches.
   the hooks were installed) gets the same text at its next step.
 - **Finding the session in a pane:** every hook writes `pid-<CLAUDE_PID>` in
   the state directory, holding the session id.
-- **A reminder:** when the pane is open and a post is 10 minutes overdue, a
-  hook adds a reminder to the agent's context.
+- **Drift requests:** while the pane is open, a step checks (at most every
+  30 s) whether the status disagrees with the log: a helper finished and its
+  item is still open, the plan is behind (two helpers or 40 steps since it was
+  touched), a prompt left goal, doing and plan untouched for 3 minutes or 8
+  steps, the user replied while an ask was up. The hook adds one request to
+  the agent's context, quoting the stale line, at most one per 3 minutes; only
+  a post of the key it names answers it.
+- **The turn-end hold:** at the main agent's turn end, the `Stop` hook holds
+  it one more step (`{"decision":"block"}`) with its status as drawn, or with
+  the drift it found, so it can fix what is stale or end without posting. Once
+  per turn. The prefs line `turn_end:` sets it: `every-turn` (default),
+  `on-drift`, `never`.
 
 **Speed:**
 - A hook takes about 0.5 ms.
@@ -109,7 +137,7 @@ An agent's status is the fold of its `status` patches.
 | `agent-status-view [SESSION]` | the live view (`j`/`k` scroll, `g` top, `r` reload, `q` quit) |
 | `agent-status hook <Event>` | the Claude Code hook handler; never fails |
 | `agent-status prune [--days 14]` | remove old sessions |
-| `agent-status prefs` / `template [NAME]` | the lasting layout; saved panel sets |
+| `agent-status prefs` / `template [NAME]` | the lasting layout and the `turn_end:` hold; saved panel sets |
 
 ## Installing (Nix)
 
@@ -131,8 +159,8 @@ updated by id. A training run gets a loss chart, a download a bar per file, a UI
 task the look it's aiming for:
 
 ```
-panel look: image ~/shots/target-390.png "the look I'm going for"
-panel pick: options a=q4-a.png b=q4-b.png c=q4-c.png "which header?"
+panel look: image ~/shots/target-390.png pin "the look I'm going for"
+artifact pick: a=q4-a.png b=q4-b.png c=q4-c.png "which header?"
 panel loss: chart rows=6
 loss: train=0.412 val=0.530      # each post appends a point
 panel files: bars
@@ -140,9 +168,17 @@ files: model.bin 40%, tokenizer.json 3/3
 layout: now + plan | look; loss  # rows ; columns | stacked +
 ```
 
-Kinds: `image` (`compare`, `options`), `chart`, `bars`, `kv`, `table`,
-`checklist`, `tail`, `text`. Helpers' panels appear as `<helper> · <title>`.
-`put` reports what it can't draw (missing file, not a PNG, unknown kind).
+Kinds: `image` (`compare`), `chart`, `bars`, `kv`, `table`, `checklist`,
+`tail`, `text`. Helpers' panels appear as `<helper> · <title>`. `put` reports
+what it can't draw (missing file, not a PNG, unknown kind). A set of pictures
+to choose between is an artifact (`artifact NAME: a=… b=… "question"`, or the
+older `panel NAME: options …`), drawn in Artifacts under its question.
+
+Panels retire by themselves: a helper's once you've looked after it finished
+(or 10 minutes); the main agent's progress bar after 15 minutes of work
+without a new value (dimmed, gone at 30), its phase line when the plan is done
+or the goal changes, its pictures after 30 minutes of work unchanged (to
+Artifacts). `pin` keeps a panel up. "Since you looked" says what retired.
 
 **Pictures** use kitty's graphics protocol with Unicode placeholders: kitty reads
 the PNG from disk itself (`t=f`), and the pane prints placeholder cells where
@@ -152,12 +188,16 @@ its path. `AGENT_STATUS_IMAGES=off|kitty` overrides the detection. A redrawn
 file (same path, new mtime) is sent again.
 
 You can also tell the agent how you want the pane: "keep the test count on top",
-"hide the activity list", "track GPU memory while it trains". It posts
-`layout:`, `show: tests, plan` (first, last to shrink) or `hide: activity`. That
+"hide the notes", "track GPU memory while it trains". It posts
+`layout:`, `show: tests, plan` (first, last to shrink) or `hide: notes`.
+Sections: `progress`, `watch`, `plan`, `investigation`, `agents`, `artifacts`,
+`since`, `notes`; the old `activity` and `history` are accepted (`history`
+draws as `since`). That
 lasts for the session. For every session (`"from now on…"`), the agent saves it
 with `agent-status prefs <<'L' … L` to `~/.config/agent-status/layout`; a set of
 panels for a kind of task goes in a template (`agent-status template NAME <<'T'
 … T`, loaded with `use: NAME`). A session's own keys win over the saved ones.
+The prefs file also holds the turn-end hold: `turn_end: on-drift` or `never`.
 
 ## Two looks
 

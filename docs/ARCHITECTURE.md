@@ -6,7 +6,10 @@ the last two know anything about terminals.
 ```
  agents ── put / hooks ──▶ store ──▶ model ──▶ viewmodel ──▶ renderer ──▶ graphics ──▶ terminal
  (text)    format, cli      JSONL     Session   ViewModel     gloss,       Graphics,     via host
-                            events    (fold)    (JSON, v2)    classic      Sink
+                            events    (fold)    (JSON, v3)    classic      Sink
+                                         │
+                                         ├──▶ fresh, artifacts: what backs the plan, what retired, since you looked
+                                         └──▶ drift ──▶ hooks: the one request, the turn-end hold
 ```
 
 | layer | files | knows about | swap it for |
@@ -15,6 +18,9 @@ the last two know anything about terminals.
 | CLI and hooks | `cli.rs`, `hooks.rs`, `show.rs` | Claude Code hooks, prefs, templates | another agent host |
 | store | `store.rs` | one JSONL event log per session | another log |
 | model | `model.rs` | folding events into sessions and agents | (core) |
+| artifacts | `artifacts.rs` | what a tool call or post made for the user (pages, files sent, documents, pictures, commits on main), in named sets | another source of artifacts |
+| freshness | `fresh.rs` | the helper behind each plan item, what retires (work time, `pin`), "since you looked", helpers' results | other lifetimes |
+| drift | `drift.rs` | where the status disagrees with the log, and the request that says so; the turn-end text | other requests |
 | view model | `viewmodel.rs` | what to show: panels, layout rows, pictures | (the contract) |
 | renderers | `gloss/`, `render.rs` (classic) | ratatui lines, the theme | another front end |
 | graphics | `graphics.rs`, `kitty.rs` | how a picture becomes cells and reaches the terminal | another protocol |
@@ -22,16 +28,35 @@ the last two know anything about terminals.
 
 ## The contract: the view model
 
-`agent-status snapshot SESSION` prints the view model as JSON (`"v": 2`). Every
+`agent-status snapshot SESSION` prints the view model as JSON (`"v": 3`). Every
 renderer works only from this value, so a front end in another process or language
 (a rex block, a web page) can read the snapshot and draw it without linking this crate.
 `viewmodel::tests::snapshot_contract` pins the field names. When a field changes
 meaning or goes away, bump `viewmodel::VERSION`.
 
+Version 3 added: `header.active_agents`, `header.last_step_s`, `header.failure`;
+`ask.answered`, `ask.who`; plan `items[].backing` (`{kind: running|unconfirmed, agent,
+age_s|finished_s, line, steps_done, steps_total}`) and `plan.drift`; `progress.retired_stale`;
+`agents[].result`, `agents[].new` and `agents_earlier` (finished helpers are listed only
+while new); `artifacts[{name,title,kind,who,age_s,new,temporary,pinned,items[{kind,name,
+target,what,age_s,new,temporary,picture}]}]`; `since[]` and `older[]` (`{age_s,who,kind,
+text}`, kind `note call plan_done result failure merge retired divider`); `retired[]`. It
+removed `activity`, `history` and `previous_history`.
+
 Panels: `id`, `owner`, `kind` (`text kv bars chart checklist table tail image`),
 `title`, `age_s`, `lines`, `series[{name,points}]`, `images[{label,path,w,h,mtime}]`,
 `rows`, `problem`. Layout: `rows` (each row a list of columns; a column is
-`name+name` stacked), `show`, `hide`.
+`name+name` stacked), `show`, `hide`. Panels the pane retired, and `options`/`gallery`
+sets (which are artifacts), are not in `panels`.
+
+## Drift and the hold
+
+`drift::detect(session, agent, now, moment)` is a pure function of the folded log. The
+hooks call it: after a step (`PostToolUse`, at most every 30 s, delivered at most every
+3 minutes), on a prompt, and at the main agent's turn end (`Stop`, which prints
+`{"decision":"block","reason":…}` to hold the agent one more step, by the prefs line
+`turn_end:`; never when `stop_hook_active`). All of it only while the view is alive
+(`view.alive` touched in the last 10 s).
 
 ## Pictures: two traits
 
