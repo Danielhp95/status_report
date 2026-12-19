@@ -601,7 +601,8 @@ mod tests {
         finished_helper(&t, now);
         t.store.touch_heartbeat("s1");
         let text = context(run(&t, "PostToolUse", now, bash("ls"))).expect("a request");
-        assert!(text.contains("'search lane' finished 1m ago ('5 tests pass')") && text.contains("done: Search"), "{text}");
+        // its age is "59s" or "1m" by where the clock's fraction falls: say only that it finished
+        assert!(text.contains("'search lane' finished ") && text.contains("('5 tests pass')") && text.contains("done: Search"), "{text}");
         assert!(run(&t, "PostToolUse", now + 40.0, bash("ls")).is_none(), "one per 3 min");
         assert!(context(run(&t, "PostToolUse", now + 200.0, bash("ls"))).is_some(), "still drifting after 3 min");
         post(&t, now + 210.0, "done: Search");
