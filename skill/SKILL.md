@@ -105,6 +105,10 @@ STATUS
 question (`panel NAME: options …` works too, and lands in Artifacts);
 `artifact NAME: -` removes it.
 
+The user opens an artifact by clicking it in the pane (a right-click previews
+it), so name a file the user can open (not a folder or a script) or an
+`https://` link.
+
 ## When the pane asks
 
 - **A request names one stale line.** It starts `agent-status (a request

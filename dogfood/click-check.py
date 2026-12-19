@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""A click on an artifact row reaches the right target, end to end, with no real app.
+
+Runs this checkout's build (target/debug) in a tmux server of its own (`-L`, its own
+socket, killed at the end), attached from a pty that plays kitty: a stand-in for
+Claude's pane on the left (focused), the pane on the right showing a scratch session
+with a doc, a set of three pictures, a page and a commit. `xdg-open` is a fake that logs
+its arguments. Then, typed into the client as kitty would send them:
+
+1. a right-click on picture b's label: a popup runs `agent-status preview` on b.png
+   (its kitty transmit reaches the client), nothing opens, `q` closes it;
+2. a click on picture a: xdg-open gets a.png, focus goes back to the left pane
+   (`last-pane`), and the set stays drawn though the click marked it seen; a click
+   on the set's own row closes it;
+3. a click on the doc's row: xdg-open gets the doc's path, focus goes back; a
+   right-click pages it in a popup;
+4. a click on the page's row: xdg-open gets its URL;
+5. a click on the commit's row: nothing opens, the footer says why.
+
+usage: nix develop -c cargo build && python3 -I dogfood/click-check.py
+Touches nothing outside a temporary folder and its own tmux server.
+"""
+
+import base64, fcntl, os, pty, re, shutil, struct, subprocess, sys, tempfile, termios, threading, time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "target", "debug")
+SOCK = f"as-click-check-{os.getpid()}"
+W, H = 200, 50
+ok = True
+
+
+def check(name, cond, detail=""):
+    global ok
+    ok &= bool(cond)
+    print(f"{'PASS' if cond else 'FAIL'}  {name}" + (f"\n      {detail}" if detail and not cond else ""))
+
+
+def png(path, w, h):
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + struct.pack(">II", w, h) + bytes([8, 6, 0, 0, 0]))
+
+
+tmp = tempfile.mkdtemp(prefix="as-click-")
+try:
+    store, work, fakebin, rt = (os.path.join(tmp, d) for d in ("store", "work", "bin", "run"))
+    for d in (store, work, fakebin, rt):
+        os.makedirs(d)
+    os.chmod(rt, 0o700)
+    open(os.path.join(rt, "wayland-check"), "w").close()  # a display socket, as far as the pane can tell
+    opened = os.path.join(tmp, "opened.log")
+    with open(os.path.join(fakebin, "xdg-open"), "w") as f:
+        f.write(f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{opened}'\n")
+    os.chmod(os.path.join(fakebin, "xdg-open"), 0o755)
+    doc = os.path.join(work, "RANKED.md")
+    with open(doc, "w") as f:
+        f.write("# Only-in-the-file marker\n")
+    pics = {k: os.path.join(work, f"header-{k}.png") for k in "abc"}
+    for p in pics.values():
+        png(p, 390, 200)
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("TMUX", "SSH_", "KITTY", "AGENT_STATUS", "CLAUDE"))}
+    env.update(
+        TERM="xterm-kitty",
+        PATH=f"{fakebin}:{BIN}:{env.get('PATH', '')}",
+        AGENT_STATUS_DIR=store,
+        XDG_RUNTIME_DIR=rt,
+        WAYLAND_DISPLAY="wayland-check",
+        TMUX_TMPDIR=tmp,  # the server's socket in the temporary folder, gone with it
+        DISPLAY="",
+        AGENT_STATUS_SESSION="check",
+        AGENT_STATUS_AGENT="main",
+    )
+    post = (
+        "goal: check clicks\ndoing: checking\n"
+        f"artifact: {doc} — ranked size cuts\n"
+        f"artifact pick: a={pics['a']} b={pics['b']} c={pics['c']} \"which header?\"\n"
+    )
+    subprocess.run([os.path.join(BIN, "agent-status")], input=post, text=True, env=env, check=True, capture_output=True)
+    events = os.path.join(store, "check", "events.jsonl")
+    now = time.time()
+    with open(events, "a") as f:
+        import json
+
+        for i, (kind, name, target) in enumerate([("page", "Search ranking options", "https://claude.ai/artifact/0f1e2d3c"), ("commit", "feat(search): fuzzy", "eb291a7")]):
+            f.write(json.dumps({"v": 2, "ts": now - 20 + i, "session": "check", "agent": "main", "kind": "artifact", "data": {"kind": kind, "name": name, "target": target}}) + "\n")
+
+    conf = os.path.join(tmp, "tmux.conf")
+    with open(conf, "w") as f:
+        f.write("set -g mouse on\nset -g focus-events on\nset -g allow-passthrough on\nset -as terminal-features '*:hyperlinks'\nset -g default-terminal tmux-256color\nset -g status off\n")
+
+    def t(*a):
+        return subprocess.run(["tmux", "-L", SOCK, *a], capture_output=True, text=True, env=env)
+
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvpe("tmux", ["tmux", "-L", SOCK, "-f", conf, "new-session", "-x", str(W), "-y", str(H), "sleep 600"], env)
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", H, W, 0, 0))
+    out = bytearray()
+
+    def reader():
+        while True:
+            try:
+                b = os.read(fd, 65536)
+            except OSError:
+                break
+            if not b:
+                break
+            out.extend(b)
+
+    threading.Thread(target=reader, daemon=True).start()
+    time.sleep(1.0)
+    t("split-window", "-h", "-l", "110", f"{os.path.join(BIN, 'agent-status-view')} check")
+    time.sleep(1.5)
+    panes = t("list-panes", "-F", "#{pane_id} #{pane_left} #{pane_top} #{pane_active}").stdout.split("\n")
+    panes = [p.split() for p in panes if p.strip()]
+    left = next(p for p in panes if p[1] == "0")
+    view = next(p for p in panes if p[1] != "0")
+    vx, vy = int(view[1]), int(view[2])
+    t("select-pane", "-t", left[0])
+    time.sleep(0.5)
+
+    def screen():
+        return t("capture-pane", "-p", "-t", view[0]).stdout.split("\n")
+
+    def row_of(word):
+        for i, l in enumerate(screen()):
+            if word in l:
+                return i, l
+        return None, None
+
+    def active():
+        return t("display", "-p", "#{pane_id}").stdout.strip()
+
+    def press(btn, x, y):
+        # SGR coordinates are 1-based, the client's whole screen
+        os.write(fd, f"\x1b[<{btn};{vx + x + 1};{vy + y + 1}M".encode())
+        time.sleep(0.05)
+        os.write(fd, f"\x1b[<{btn};{vx + x + 1};{vy + y + 1}m".encode())
+        time.sleep(0.8)
+
+    def log():
+        return open(opened).read() if os.path.exists(opened) else ""
+
+    def labels():
+        return next(((i, l) for i, l in enumerate(screen()) if re.search(r"\ba\s{3,}b\s{3,}c\b", l)), (None, None))
+
+    uri = ("file://" + open("/proc/sys/kernel/hostname").read().strip()).encode()
+    if os.environ.get("CLICK_CHECK_DEBUG"):
+        i = out.find(b"]8;")
+        print(repr(bytes(out[i - 40 : i + 200])) if i >= 0 else "no OSC 8 at all")
+    check("0. the rows carry OSC 8 links to the client (shift+click in kitty)", b"\x1b]8;" in out and uri in out, "")
+
+    # the set first, while it is new (drawn open)
+    lab = labels()
+    check("the set's pictures are drawn with their labels", lab[0] is not None, "\n".join(screen()))
+    if lab[0] is not None:
+        bx = re.search(r"\ba\s{3,}(b)\s{3,}c\b", lab[1]).start(1)
+        mark = len(out)
+        press(2, bx, lab[0])
+        time.sleep(1.0)
+        sent = bytes(out[mark:])
+        want = base64.b64encode(os.path.realpath(pics["b"]).encode())
+        check("1. a right-click on picture b previews b.png in a popup (kitty transmit)", want in sent and b"header-b.png" in sent, repr(sent[-400:]))
+        check("1. nothing opens on a right-click", log() == "", log())
+        os.write(fd, b"q")
+        time.sleep(0.8)
+        check("1. q closes the popup, focus is back on the left", active() == left[0], f"active {active()}")
+        lab = labels()
+        ax = re.search(r"\b(a)\s{3,}b\s{3,}c\b", lab[1]).start(1)
+        press(0, ax, lab[0] + 2)  # a row of picture a's placeholder
+        check("2. a click on picture a opens a.png", log().strip().endswith(os.path.realpath(pics["a"])), log())
+        check("2. focus goes back to the pane the click came from", active() == left[0], f"active {active()}, left {left[0]}")
+        time.sleep(1.0)
+        check("2. the set stays drawn once seen, to pick among", labels()[0] is not None, "\n".join(screen()))
+        r, _ = row_of("which header?")
+        press(0, 12, r)
+        time.sleep(0.5)
+        check("2. a click on the set's row closes it", labels()[0] is None and log().count("\n") == 1, "\n".join(screen()))
+
+    r, line = row_of("RANKED.md")
+    check("the pane draws the doc's row", r is not None, "\n".join(screen()))
+    press(0, 12, r)
+    check("3. a click on the doc's row opens the doc", log().strip().endswith(os.path.realpath(doc)), log())
+    check("3. focus goes back", active() == left[0], f"active {active()}, left {left[0]}")
+
+    mark = len(out)
+    press(2, 12, r)
+    time.sleep(1.5)
+    sent = bytes(out[mark:])
+    check("3. a right-click on the doc pages it read-only in a popup", b"Only-in-the-file" in sent and log().count("\n") == 2, repr(sent[-300:]))
+    os.write(fd, b"q")
+    time.sleep(0.8)
+
+    r, line = row_of("Search ranking options")
+    press(0, 12, r)
+    check("4. the page's row carries its link too", b"\x1b]8;id=" in out and b";https://claude.ai/artifact/0f1e2d3c\x1b\\" in out, "")
+    check("4. a click on the page's row opens its URL", log().strip().endswith("https://claude.ai/artifact/0f1e2d3c"), log())
+
+    before = log()
+    r, line = row_of("eb291a7")
+    press(0, 12, r)
+    time.sleep(0.3)
+    check("5. a click on the commit opens nothing", log() == before, log())
+    check("5. the footer says why", any("commits open nothing yet" in l for l in screen()), "\n".join(screen()))
+finally:
+    subprocess.run(["tmux", "-L", SOCK, "kill-server"], capture_output=True, env={**os.environ, "TMUX_TMPDIR": tmp})
+    try:
+        os.waitpid(pid, 0)
+    except (NameError, ChildProcessError):
+        pass
+    shutil.rmtree(tmp, ignore_errors=True)
+
+print("ok" if ok else "FAILED")
+sys.exit(0 if ok else 1)

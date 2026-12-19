@@ -50,6 +50,36 @@ tmux pane opens beside the session and keeps itself current from then on:
 - **Nothing stays up on its own word.** Old panels, bars and phase lines
   retire by themselves (pictures move to Artifacts); `pin` keeps one.
 
+### Opening artifacts
+
+A click on an artifact opens it, and focus goes back to the pane you clicked
+from, so you keep typing:
+
+| artifact | click (or `Enter`/`o`) | right-click (or `p`) | `y` |
+|---|---|---|---|
+| a picture (each of a set's, by its cells) | the default image viewer | the picture large in a popup (←/→ through a set) | its path |
+| a set's own row | opens or closes the set | its pictures in a popup | their folder |
+| a Markdown or text file | the default app (`xdg-open`) | paged read-only (`bat`, else `less`) | its path |
+| an HTML page, a PDF, another file | the default app | its title, pages, kind and size | its path |
+| a page (`https://…`) | the browser | its name and link | the link |
+| a commit, merge or push | nothing yet | nothing yet | its hash |
+
+- **Only what the log recorded** is opened, never text read off the screen: an
+  `http(s)` link, or an absolute path to a regular file that still exists. Never a
+  folder, a device, an executable, a script or a launcher (`.sh`, `.desktop`, …);
+  never through a shell. `xdg-open` runs detached and silent.
+- **The footer under ARTIFACTS** says what opened, or why not: the file is gone,
+  it is executable, there is no display here (SSH: `p` previews, `y` copies, and
+  shift+click opens a page on your machine).
+- **Keys**, once the pane is focused: `Tab` puts a cursor on the artifacts,
+  `j`/`k` (or arrows) move it, `Esc` takes it away; `1`–`9` (drawn in the gutter)
+  pick a row, and in a set `a`/`b`/`c` its picture; `?` lists the keys. Without a
+  cursor `j`/`k` and the wheel scroll "since you looked", `g` goes to its top, `r`
+  reloads, `q` (or `Esc`) quits.
+- **Selecting text** in the pane: the pane takes clicks, so use kitty's
+  shift+drag. Each file's and page's cells also carry an OSC 8 link: shift+click
+  opens it through kitty, and tmux's Alt+right-click menu copies it.
+
 The research behind the layout, the copy and the colours is in
 `docs/research/2026-12-16-status-pane-research.md`. The design is in
 `docs/superpowers/specs/2026-12-16-agent-status-v2-rust-design.md`, and what
@@ -134,7 +164,8 @@ An agent's status is the fold of its `status` patches.
 | `agent-status open [--ask\|--no-ask]` | open the pane beside this session (tmux; exits 3 outside it). Run from outside Claude Code (a tmux key) or with `--ask`, it also asks the session for a full status |
 | `agent-status show [SESSION] [-w N] [-H N] [--classic]` | print it once as plain text |
 | `agent-status snapshot [SESSION]` | the view model as JSON (for other views) |
-| `agent-status-view [SESSION]` | the live view (`j`/`k` scroll, `g` top, `r` reload, `q` quit) |
+| `agent-status-view [SESSION]` | the live view: click an artifact to open it, right-click to preview it; `j`/`k` scroll, `g` top, `r` reload, `q` quit, `Tab` the artifacts, `?` the keys |
+| `agent-status preview PATH…` / `--link URL` | what a right-click shows, in a tmux popup: a picture large, a text file paged read-only, any other file's details |
 | `agent-status hook <Event>` | the Claude Code hook handler; never fails |
 | `agent-status prune [--days 14]` | remove old sessions |
 | `agent-status prefs` / `template [NAME]` | the lasting layout and the `turn_end:` hold; saved panel sets |
@@ -231,4 +262,5 @@ dogfood/run.sh feature sonnet   # a real session; snapshots of the pane
 dogfood/digest.py <run dir>     # what the agents posted; distinct frames
 dogfood/replay.py <run> <state> # replay a run's events live into a state dir
 dogfood/ansi2html.py out.html "title" pane.ansi …   # tmux captures side by side, for screenshots
+python3 -I dogfood/click-check.py # clicks and right-clicks, end to end, in a tmux server of its own
 ```
