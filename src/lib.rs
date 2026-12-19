@@ -15,6 +15,7 @@ pub mod hooks;
 pub mod host;
 pub mod kitty;
 pub mod model;
+pub mod open;
 pub mod panel;
 pub mod render;
 pub mod show;
