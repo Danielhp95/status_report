@@ -594,9 +594,14 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
     let wide = width >= 80;
     let iw = width.saturating_sub(2);
     let new = vm.artifacts.iter().filter(|g| g.new).count();
-    let right = if new > 0 { format!("{} · {new} new", vm.artifacts.len()) } else { vm.artifacts.len().to_string() };
+    let mut right = if new > 0 { format!("{} · {new} new", vm.artifacts.len()) } else { vm.artifacts.len().to_string() };
+    if cx.ui.focused {
+        right.push_str(if width >= 70 { "   click · ⏎ open · p preview · y copy · ? keys" } else { "   ⏎ open · p · y · ?" });
+    }
     let kw = 8;
     let mut body: Vec<Line<'static>> = Vec::new();
+    // each set's own row, for the digits drawn in its gutter while the pane is focused
+    let mut set_rows: Vec<(usize, usize)> = Vec::new();
     // (body line, columns within the body, artifact); None columns: the whole row
     let mut hits: Vec<(usize, Option<Range<usize>>, HitTarget)> = Vec::new();
     let meta = |who: &str, age: f64, temporary: bool| -> Vec<Span<'static>> {
@@ -624,6 +629,7 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
             let name = g.title.clone().unwrap_or_else(|| g.name.replace('_', " "));
             let what = format!("  {} {}", g.items.len(), if g.items.iter().all(|i| i.kind == "picture") { "pictures" } else { "items" });
             hits.push((body.len(), None, HitTarget { group: gi, item: None }));
+            set_rows.push((body.len(), gi));
             body.push(flush(
                 vec![dot, Span::styled(format!("{:<kw$}", "set"), st(t.dim)), Span::styled(clean(&name), st(t.fg).add_modifier(Modifier::BOLD)), Span::styled(what, st(t.dim))],
                 meta(&g.who, g.age_s, g.temporary),
@@ -673,13 +679,30 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
             left.push(Span::styled(format!("  {}", clean(wh)), st(t.dim)));
         }
         hits.push((body.len(), None, HitTarget { group: gi, item: Some(0) }));
+        set_rows.push((body.len(), gi));
         body.push(flush(left, meta(&g.who, g.age_s, g.temporary), iw));
     }
-    let lines = section("ARTIFACTS", &right, body, width, t);
-    let shed = Some(vec![lines[0].clone(), Line::default()]);
+    let mut lines = section("ARTIFACTS", &right, body, width, t);
+    // while focused, the gutter numbers each set (1–9 open it) and points at the cursor's
+    if cx.ui.focused {
+        for (r, gi) in &set_rows {
+            let here = cx.ui.cursor.is_some_and(|c| c.group == *gi);
+            let digit = if *gi < 9 { char::from(b'1' + *gi as u8) } else { ' ' };
+            if let Some(first) = lines.get_mut(r + 1).and_then(|l| l.spans.first_mut()) {
+                *first = Span::styled(format!("{}{digit}", if here { '▸' } else { ' ' }), st(if here { t.accent } else { t.dim }));
+            }
+        }
+    }
+    // what the last action did, right under the title, so a short pane keeps it
+    let said = cx.ui.footer.as_ref().map(|f| fit(Line::from(vec![Span::raw("  "), Span::styled(clean(f), st(t.gold))]), width));
+    let top = 1 + usize::from(said.is_some());
+    if let Some(l) = &said {
+        lines.insert(1, l.clone());
+    }
+    let shed = Some([vec![lines[0].clone()], said.into_iter().collect(), vec![Line::default()]].concat());
     // the section's title is line 0 and indents the body by two columns
-    let hits = hits.into_iter().map(|(r, cols, h)| (r + 1, cols.map_or(0..width, |c| (c.start + 2).min(width)..(c.end + 2).min(width)), h)).collect();
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: 1, keep: 110, fill: false, shed, hits })
+    let hits = hits.into_iter().map(|(r, cols, h)| (r + top, cols.map_or(0..width, |c| (c.start + 2).min(width)..(c.end + 2).min(width)), h)).collect();
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: top, keep: 110, fill: false, shed, hits })
 }
 
 /// Rows "since you looked" scrolls through: the new ones, a divider, the older ones.
@@ -1013,6 +1036,14 @@ pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize,
         })
         .collect();
     Frame { lines: out, placements, hits }
+}
+
+/// Draw the keyboard's cursor: the first row of its target reversed.
+pub fn mark_cursor(buf: &mut Buffer, hits: &[Hit], cursor: Option<HitTarget>) {
+    let Some(h) = cursor.and_then(|c| hits.iter().find(|h| h.target == c)) else { return };
+    let area = buf.area;
+    let r = Rect::new(h.cols.start, h.row, h.cols.end.saturating_sub(h.cols.start), 1).intersection(area);
+    buf.set_style(r, Style::default().add_modifier(Modifier::REVERSED));
 }
 
 pub fn draw(buf: &mut Buffer, area: Rect, vm: &ViewModel, scroll: usize, frame: usize, t: &Theme) {
@@ -1452,6 +1483,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn focus_numbers_the_rows_and_the_footer_says_what_happened() {
+        let vm = crate::viewmodel::build(&redesign(), &ViewState { now: 120.0, ..Default::default() });
+        let rows = |ui: &Ui, h: usize| {
+            let f = frame(&vm, ui, 0, 0, 100, h, &Theme::default(), &TextOnly);
+            let t = text(&f.lines);
+            let at = t.iter().position(|l| l.starts_with("▌ ARTIFACTS")).unwrap_or_else(|| panic!("{t:#?}"));
+            (t, at, f.hits)
+        };
+        let (t, at, hits) = rows(&Ui::default(), 60);
+        assert!(!t[at + 1].starts_with(" 1"), "no digits unfocused: {:?}", t[at + 1]);
+        let focused = Ui { focused: true, ..Default::default() };
+        let (t, at, hits2) = rows(&focused, 60);
+        assert_eq!(hits, hits2, "digits move no target");
+        // one digit per set, in drawing order
+        let digits: Vec<char> = t[at + 1..].iter().take_while(|l| !l.is_empty()).filter_map(|l| l.chars().nth(1).filter(char::is_ascii_digit)).collect();
+        assert_eq!(digits, ['1', '2', '3'], "{t:#?}");
+        assert!(t[at].contains("⏎ open"), "the keys, while focused: {}", t[at]);
+        // the cursor's set is marked
+        let cur = Ui { focused: true, cursor: Some(HitTarget { group: 1, item: Some(0) }), ..Default::default() };
+        let (t, _, _) = rows(&cur, 60);
+        assert!(t.iter().any(|l| l.starts_with("▸2")), "{t:#?}");
+        // the footer, right under the title, and kept when the pane is short
+        let said = Ui { footer: Some("not opened: /tmp/x.md is gone (temporary)".into()), ..Default::default() };
+        let (t, at, hits3) = rows(&said, 60);
+        assert!(t[at + 1].contains("not opened: /tmp/x.md is gone"), "{t:#?}");
+        assert!(hits3.iter().all(|h| !t[h.row as usize].contains("not opened")));
+        for h in 8..30 {
+            let f = frame(&vm, &said, 0, 0, 100, h, &Theme::default(), &TextOnly);
+            let t = text(&f.lines);
+            if t.iter().any(|l| l.starts_with("▌ ARTIFACTS")) {
+                assert!(t.iter().any(|l| l.contains("not opened")), "height {h}: {t:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_set_opens_and_closes_by_hand() {
+        let s = redesign();
+        // everything seen: the set is its one line
+        let vm = crate::viewmodel::build(&s, &ViewState { now: 120.0, seen_at: Some(119.0), ..Default::default() });
+        let gi = vm.artifacts.iter().position(|g| g.title.as_deref() == Some("pick a header")).unwrap();
+        let n = |ui: &Ui| frame(&vm, ui, 0, 0, 100, 60, &Theme::default(), &TextOnly).hits.iter().filter(|h| h.target.group == gi).count();
+        assert_eq!(n(&Ui::default()), 1);
+        let open = Ui { toggled: vec![vm.artifacts[gi].name.clone()], ..Default::default() };
+        assert_eq!(n(&open), 4, "the set's row and its 3 items");
+        // a new set is open; toggled, it closes
+        let vm2 = crate::viewmodel::build(&s, &ViewState { now: 120.0, ..Default::default() });
+        let n2 = frame(&vm2, &open, 0, 0, 100, 60, &Theme::default(), &TextOnly).hits.iter().filter(|h| h.target.group == gi).count();
+        assert_eq!(n2, 1);
+    }
+
+    #[test]
+    fn the_cursor_is_drawn_reversed_on_its_first_row() {
+        let vm = crate::viewmodel::build(&redesign(), &ViewState { now: 120.0, ..Default::default() });
+        let target = HitTarget { group: 1, item: Some(0) };
+        let f = frame(&vm, &Ui { focused: true, cursor: Some(target), ..Default::default() }, 0, 0, 100, 60, &Theme::default(), &TextOnly);
+        let mut b = buf(&f.lines, 100);
+        mark_cursor(&mut b, &f.hits, Some(target));
+        let h = f.hits.iter().find(|h| h.target == target).unwrap();
+        assert!(b[(h.cols.start + 3, h.row)].modifier.contains(Modifier::REVERSED));
+        assert!(!b[(0, 0)].modifier.contains(Modifier::REVERSED));
     }
 
     #[test]
