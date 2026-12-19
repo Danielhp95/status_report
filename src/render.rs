@@ -653,9 +653,12 @@ fn fmt_num(x: f64) -> String {
 }
 
 fn plan_section(m: &Agent, width: usize, t: &Theme) -> Option<Section> {
-    let (items, from_todos) = m.plan();
+    let (mut items, from_todos) = m.plan();
     if items.is_empty() {
         return None;
+    }
+    for i in items.iter_mut() {
+        i.text = format::plan_item_label(&i.text).0.to_string();
     }
     let done: Vec<&PlanItem> = items.iter().filter(|i| i.mark == Mark::Done).collect();
     let title = if from_todos { "PLAN (todo list)" } else { "PLAN" };

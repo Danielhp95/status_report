@@ -523,7 +523,7 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
     let doing = m
         .text("doing")
         .map(|t| Doing { text: t.to_string(), posted: true })
-        .or_else(|| plan_items.iter().find(|i| i.mark == Mark::Doing).map(|i| Doing { text: i.text.clone(), posted: false }))
+        .or_else(|| plan_items.iter().find(|i| i.mark == Mark::Doing).map(|i| Doing { text: format::plan_item_label(&i.text).0.to_string(), posted: false }))
         .or_else(|| m.commands.back().map(|c| Doing { text: c.summary.clone(), posted: false }));
 
     let running = s
@@ -607,7 +607,7 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
     let plan = (!plan_items.is_empty()).then(|| Plan {
         done: plan_items.iter().filter(|i| i.mark == Mark::Done).count(),
         total: plan_items.len(),
-        items: plan_items.iter().map(|i| Item { mark: mark_word(i.mark).into(), text: i.text.clone() }).collect(),
+        items: plan_items.iter().map(|i| Item { mark: mark_word(i.mark).into(), text: format::plan_item_label(&i.text).0.to_string() }).collect(),
         from_todos,
     });
 

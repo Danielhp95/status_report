@@ -502,6 +502,14 @@ pub fn plan_item(line: &str) -> PlanItem {
     PlanItem { mark: Mark::Todo, text: t.to_string() }
 }
 
+/// A plan item may name the helper working on it: `Search <- search lane`.
+pub fn plan_item_label(text: &str) -> (&str, Option<&str>) {
+    match text.rsplit_once(" <- ") {
+        Some((item, label)) if !item.trim().is_empty() && !label.trim().is_empty() => (item.trim_end(), Some(label.trim())),
+        _ => (text, None),
+    }
+}
+
 pub fn plan_line(item: &PlanItem) -> String {
     format!("{} {}", item.mark.token(), item.text)
 }

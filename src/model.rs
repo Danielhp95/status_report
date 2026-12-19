@@ -47,6 +47,8 @@ pub struct Agent {
     pub running_cmds: Vec<(String, f64, String)>,
     /// (ts, done) samples of the progress field, for the rate sparkline.
     pub progress_samples: Vec<(f64, f64)>,
+    /// The agent's last `note:`.
+    pub last_note: Option<String>,
 }
 
 impl Agent {
@@ -418,6 +420,7 @@ impl Session {
                 }
             }
             a.fields.insert("plan".into(), Field::List(items.iter().map(format::plan_line).collect()));
+            a.set_at.insert("plan".into(), ts);
         }
         if let Some(p) = a.text("progress").map(format::progress)
             && let Some(done) = p.done
@@ -435,10 +438,13 @@ impl Session {
             a.plan().0.into_iter().filter(|i| i.mark == Mark::Done && !old_done.contains(&i.text)).map(|i| i.text).collect();
 
         if let Some(n) = patch.note {
+            if !n.trim().is_empty() {
+                a.last_note = Some(n.clone());
+            }
             self.hist(ts, agent_id, HistKind::Note, n);
         }
         for d in new_done {
-            self.hist(ts, agent_id, HistKind::PlanDone, format!("✓ {d}"));
+            self.hist(ts, agent_id, HistKind::PlanDone, format!("✓ {}", format::plan_item_label(&d).0));
         }
         if new_phase != old_phase
             && let Some(p) = new_phase
