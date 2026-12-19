@@ -79,6 +79,15 @@ so only paths travel). Without kitty: `TextOnly` and `()`.
 Adding a protocol (sixel, iTerm2): implement both traits in a new module and add a
 branch to `graphics::detect`. Renderers don't change.
 
+## The tree
+
+`gloss/tree.rs` draws the plan and the helpers as one tree of nodes (`tree::plan`), or the
+helpers alone (`tree::agents`) when there is no plan or the layout sets them apart
+(`tree::joined`). A `Block` keeps its `Tree`, and a short pane asks it for fewer rows
+(`fitted`): whole, then a row each, then the most pressing, each row kept with those it
+hangs from and what is left out counted. The snapshot has what it needs: `agents[].id`,
+`parent`, `waits_on`, `asks`, `state`, and a plan item's `agents`.
+
 ## The host
 
 `host::Host` is the one place tmux appears: `Tmux { pane }` or `Bare`.
@@ -107,7 +116,10 @@ shows something else.
   file that exists and shows rather than runs. `open::display` says whether there is a
   display to open on (tmux's session environment first). `open::Detached` starts the
   default app in its own session, with no input and its output discarded.
-- `preview.rs` is `agent-status preview`, run by `tmux display-popup`.
+- `preview.rs` is `agent-status preview`, run by `tmux display-popup`; a text file opens in
+  the editor in one (`Desktop::edit`).
+- `menu.rs` is the same artifacts as a tmux menu from any pane. A row names its artifact by
+  a key (`menu::key`), looked up in the log again when picked, never a path in a command.
 - The renderer only reads `gloss::Ui` (focus, the cursor, the footer, sets opened or
   closed by hand); the view adds the OSC 8 links (`input::link_cells`) after drawing.
 

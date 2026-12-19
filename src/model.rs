@@ -31,6 +31,8 @@ pub struct Agent {
     pub id: String,
     pub agent_type: Option<String>,
     pub label: Option<String>,
+    /// The agent that started this helper, when the log says.
+    pub parent: Option<String>,
     pub fields: BTreeMap<String, Field>,
     /// When each field was last set.
     pub set_at: BTreeMap<String, f64>,
@@ -398,6 +400,9 @@ impl Session {
             "agent_label" => {
                 if let Some(l) = e.data.get("label").map(text_of).filter(|s| !s.is_empty()) {
                     self.agent_mut(agent_id).label = Some(l);
+                }
+                if let Some(p) = e.data.get("parent").map(text_of).filter(|p| !p.is_empty() && p != agent_id) {
+                    self.agent_mut(agent_id).parent = Some(p);
                 }
             }
             "turn_end" if agent_id == MAIN => {

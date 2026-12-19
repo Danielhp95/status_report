@@ -95,7 +95,7 @@ fn main() {
             "usage: agent-status-view [SESSION]   (the latest session when omitted)\n\
              click an artifact: open it · right-click: preview it\n\
              keys: j/k scroll, g top, r reload, q quit · Tab the artifacts, then j/k move,\n\
-             Enter/o open, p preview, y copy, Esc leave · 1-9 a set's row · ? the keys"
+             Enter/o open, p preview, y copy, Esc leave · o the newest · 1-9 a row · za a set · ? the keys"
         );
         return;
     }

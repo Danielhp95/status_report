@@ -56,6 +56,8 @@ pub struct ViewModel {
     pub retired: Vec<RetiredRow>,
     /// Finished helpers not in `agents` (their results were seen).
     pub agents_earlier: usize,
+    /// The name of the one that finished last.
+    pub agents_earlier_last: Option<String>,
     /// What the session made for the user, in named sets, newest first.
     pub artifacts: Vec<ArtifactGroupRow>,
     /// What happened since the user last looked, newest first.
@@ -485,6 +487,9 @@ pub struct Item {
     /// The helper behind an open plan item (plan items only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backing: Option<crate::fresh::Backing>,
+    /// The helpers on an open plan item: their `id`s (plan items only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -510,6 +515,13 @@ pub struct Investigation {
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct AgentRow {
+    pub id: String,
+    /// The helper that started it, if one did: the nearest one also in `agents`.
+    pub parent: Option<String>,
+    /// Whom it waits on (`waits_on:`), until they finish.
+    pub waits_on: Option<String>,
+    /// It has a question up.
+    pub asks: bool,
     pub name: String,
     pub short: String,
     pub running: bool,
@@ -562,6 +574,15 @@ fn who(a: &Agent) -> String {
 
 fn fmt_num(x: f64) -> String {
     if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x:.1}") }
+}
+
+/// Whether every helper `waits_on:` names (separated by commas) has finished; a name
+/// nobody has is waited for still.
+fn all_finished(s: &Session, names: &str) -> bool {
+    names.split(',').map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()).all(|n| {
+        let mut named = s.helpers().filter(|a| a.display_name().to_lowercase().starts_with(&n)).peekable();
+        named.peek().is_some() && named.all(|a| a.stopped.is_some())
+    })
 }
 
 /// Artifacts for the view: the session's sets, and the pictures the pane retired from panels.
@@ -757,7 +778,8 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         items: plan_items
             .iter()
             .zip(crate::fresh::backing(s, now).into_iter().chain(std::iter::repeat(None)))
-            .map(|(i, b)| Item { mark: mark_word(i.mark).into(), text: format::plan_item_label(&i.text).0.to_string(), backing: b })
+            .zip(crate::fresh::under(s))
+            .map(|((i, b), agents)| Item { mark: mark_word(i.mark).into(), text: format::plan_item_label(&i.text).0.to_string(), backing: b, agents })
             .collect(),
         from_todos,
         drift: crate::fresh::plan_drift(s, m, now).map(|d| {
@@ -792,7 +814,7 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
                         Mark::Failed | Mark::Blocked => "against",
                         _ => "neutral",
                     };
-                    Item { mark: mark.into(), text: i.text, backing: None }
+                    Item { mark: mark.into(), text: i.text, backing: None, agents: Vec::new() }
                 })
                 .collect(),
         })
@@ -818,12 +840,24 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
                 }
                 _ => detail,
             };
+            // a question outranks what it was doing
+            let question = a.text("ask").filter(|_| a.running()).map(|q| format::ask(q).0);
+            let waits_on = a.text("waits_on").filter(|_| a.running()).filter(|w| !all_finished(s, w)).map(str::to_string);
+            let detail = match (&question, &waits_on) {
+                (Some(q), _) => q.clone(),
+                (None, Some(w)) => format!("waits on {w}"),
+                _ => detail,
+            };
             let start = a.started.or(a.first_ts).unwrap_or(now);
             let end = a.stopped.unwrap_or(now);
             let cells = 8usize;
             let c0 = (((start - span_start) / span) * cells as f64).floor().clamp(0.0, (cells - 1) as f64) as usize;
             let c1 = (((end - span_start) / span) * cells as f64).ceil().clamp((c0 + 1) as f64, cells as f64) as usize;
             AgentRow {
+                id: a.id.clone(),
+                parent: a.parent.clone().filter(|p| p != MAIN),
+                waits_on,
+                asks: question.is_some(),
                 name: a.display_name(),
                 short: a.short_name(),
                 running: a.running(),
@@ -840,8 +874,25 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
             }
         })
         .collect();
-    let agents_earlier = agents.iter().filter(|a| !a.running && !a.new).count();
+    let earlier = |a: &&AgentRow| !a.running && !a.new;
+    let agents_earlier = agents.iter().filter(earlier).count();
+    let finished_s = |a: &AgentRow| a.age_s - a.took_s.unwrap_or(0.0);
+    let agents_earlier_last = agents.iter().filter(earlier).min_by(|a, b| finished_s(a).total_cmp(&finished_s(b))).map(|a| a.name.clone());
+    // a helper whose starter is no longer listed hangs under the nearest one that is
+    let parents: std::collections::HashMap<String, Option<String>> = agents.iter().map(|a| (a.id.clone(), a.parent.clone())).collect();
     agents.retain(|a| a.running || a.new);
+    let listed: std::collections::HashSet<String> = agents.iter().map(|a| a.id.clone()).collect();
+    for a in agents.iter_mut() {
+        let mut at = a.parent.take();
+        // as many steps as there are helpers: a loop in the log ends
+        for _ in 0..parents.len() {
+            match at {
+                Some(ref p) if !listed.contains(p) => at = parents.get(p).cloned().flatten(),
+                _ => break,
+            }
+        }
+        a.parent = at.filter(|p| listed.contains(p) && *p != a.id);
+    }
     // running first (oldest first), then finished (most recent first)
     agents.sort_by(|a, b| b.running.cmp(&a.running).then(if a.running { b.age_s.total_cmp(&a.age_s) } else { (a.age_s - a.took_s.unwrap_or(0.0)).total_cmp(&(b.age_s - b.took_s.unwrap_or(0.0))) }));
 
@@ -905,6 +956,7 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         panels,
         plots,
         agents_earlier,
+        agents_earlier_last,
         artifacts: artifact_rows(s, &retired, seen, now),
         since: since_rows.0,
         older: since_rows.1,

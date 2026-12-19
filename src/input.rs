@@ -6,7 +6,9 @@
 //! its top, `r` reloads, `q` (and `Esc`) quit. `Tab` puts a cursor on the first artifact;
 //! then `j`/`k`/arrows move it, `Enter`/`o` open, `p`/`Space` preview, `y` copies, `g`
 //! goes to the first, and `Esc` takes the cursor away. `1`–`9` open a set's row at any
-//! time (a set opens, then `a`/`b`/`c` pick its picture), and `?` lists the keys.
+//! time (a set opens, then `a`/`b`/`c` pick its picture), `o` with no cursor opens the
+//! newest, `za` opens or closes a set, and `?` lists the keys. A text file opens in the
+//! editor, in a popup.
 
 use crate::gloss::{Hit, HitTarget, Ui};
 use crate::open::{self, Display, Refusal, Target};
@@ -22,7 +24,7 @@ const FOOTER: Duration = Duration::from_secs(5);
 /// One open per artifact per this long (a double-click opens one window).
 const AGAIN: Duration = Duration::from_secs(1);
 
-pub const KEYS: &str = "click/⏎ open · right-click/p preview · y copy · tab j k move · 1-9 a set · esc";
+pub const KEYS: &str = "click/⏎ open · o newest · p preview · y copy · tab j k move · 1-9 a row · za a set";
 
 /// What the world does for the pane; tests record it.
 pub trait Effects {
@@ -30,6 +32,8 @@ pub trait Effects {
     fn display(&mut self) -> Display;
     /// Open a checked target with the desktop's default app (detached).
     fn open(&mut self, target: &Target) -> std::io::Result<()>;
+    /// A text file in the editor, in a popup over the session; `back` as `preview`'s.
+    fn edit(&mut self, path: &std::path::Path, back: bool) -> std::io::Result<()>;
     /// Show `agent-status preview ARGS…` in a popup over the session; `back` first gives
     /// focus back to the pane the click came from.
     fn preview(&mut self, args: &[String], title: &str, back: bool) -> std::io::Result<()>;
@@ -53,11 +57,13 @@ impl Effects for Live {
     fn open(&mut self, target: &Target) -> std::io::Result<()> {
         self.desk.open(target)
     }
+    fn edit(&mut self, path: &std::path::Path, back: bool) -> std::io::Result<()> {
+        self.desk.edit(path, back)
+    }
     fn preview(&mut self, args: &[String], title: &str, back: bool) -> std::io::Result<()> {
         let mut cmd = vec![self.exe.clone(), "preview".into()];
         cmd.extend(args.iter().cloned());
-        let a = self.desk.host.popup_args(&cmd, title, back).ok_or_else(|| std::io::Error::other("previews need tmux"))?;
-        self.desk.runner.spawn("tmux", &a, &[])
+        self.desk.popup(&cmd, title, back)
     }
     fn copy(&mut self, text: &str) {
         self.desk.copy(text)
@@ -136,6 +142,8 @@ pub struct Controller {
     opened: HashMap<String, Instant>,
     /// A set picked by its digit: its pictures answer to their letters, for one key.
     picked: Option<usize>,
+    /// `z` was pressed: an `a` next folds or unfolds a set.
+    fold: bool,
 }
 
 fn item(vm: &ViewModel, t: HitTarget) -> Option<(&ArtifactGroupRow, Option<&ArtifactRow>)> {
@@ -226,6 +234,7 @@ impl Controller {
 
     fn key(&mut self, code: KeyCode, mods: KeyModifiers, vm: &ViewModel, hits: &[Hit], now: Instant, fx: &mut dyn Effects) -> Outcome {
         let picked = self.picked.take();
+        let fold = std::mem::take(&mut self.fold);
         let targets = order(hits);
         // a cursor whose target is no longer drawn is gone
         if self.cursor.is_some_and(|c| !targets.contains(&c)) {
@@ -250,6 +259,19 @@ impl Controller {
                 let t = HitTarget { group: gi, item: Some(k) };
                 self.cursor = Some(t);
                 self.open(t, vm, hits, false, now, fx);
+                Outcome::Redraw
+            }
+            KeyCode::Char('z') => {
+                self.fold = true;
+                Outcome::Nothing
+            }
+            KeyCode::Char('a') if fold => {
+                // the cursor's set, else the first there is
+                let set = |gi: usize| vm.artifacts.get(gi).is_some_and(|g| g.items.len() > 1 || g.title.is_some());
+                if let Some(gi) = self.cursor.map(|c| c.group).or_else(|| targets.iter().map(|t| t.group).find(|g| set(*g))).filter(|g| set(*g)) {
+                    self.toggle(gi, vm, hits);
+                    self.cursor = self.cursor.map(|_| HitTarget { group: gi, item: None });
+                }
                 Outcome::Redraw
             }
             KeyCode::Char('q') => Outcome::Quit,
@@ -290,8 +312,17 @@ impl Controller {
                 Outcome::Redraw
             }
             KeyCode::Enter | KeyCode::Char('o') => {
-                if let Some(t) = self.cursor {
-                    self.open(t, vm, hits, false, now, fx);
+                // with no cursor, the newest that opens
+                let t = self.cursor.or_else(|| {
+                    let gi = vm.artifacts.iter().position(crate::menu::opens)?;
+                    let g = &vm.artifacts[gi];
+                    Some(HitTarget { group: gi, item: (g.items.len() == 1 && g.title.is_none()).then_some(0) })
+                });
+                match t {
+                    // a set's own row: all its pictures, large
+                    Some(t) if t.item.is_none() => self.preview(t, vm, false, now, fx),
+                    Some(t) => self.open(t, vm, hits, false, now, fx),
+                    None => self.say("nothing to open yet", now),
                 }
                 Outcome::Redraw
             }
@@ -360,6 +391,12 @@ impl Controller {
                 match open::target(&it.kind, &it.target, it.temporary) {
                     Err(r) => self.say(format!("not opened: {}", r.words()), now),
                     Ok(_) if self.opened.get(&it.target).is_some_and(|at| now.duration_since(*at) < AGAIN) => {}
+                    // text opens in the editor over the session, wherever the display is
+                    Ok(Target::File(p)) if open::look(&p) == open::Look::Text && fx.edit(&p, back).is_ok() => {
+                        self.opened.insert(it.target.clone(), now);
+                        self.say(format!("opened {}", open::short(&shown)), now);
+                        return; // the popup gave focus back itself
+                    }
                     Ok(target) => match fx.display() {
                         Display::Local => match fx.open(&target) {
                             Ok(()) => {
@@ -453,6 +490,7 @@ mod tests {
     #[derive(Default)]
     struct Rec {
         display: Option<Display>,
+        no_popup: bool,
         log: Vec<String>,
     }
     impl Effects for Rec {
@@ -461,6 +499,13 @@ mod tests {
         }
         fn open(&mut self, t: &Target) -> std::io::Result<()> {
             self.log.push(format!("open {t:?}"));
+            Ok(())
+        }
+        fn edit(&mut self, p: &std::path::Path, back: bool) -> std::io::Result<()> {
+            if self.no_popup {
+                return Err(std::io::Error::other("no tmux"));
+            }
+            self.log.push(format!("edit {} back={back}", p.display()));
             Ok(())
         }
         fn preview(&mut self, args: &[String], title: &str, back: bool) -> std::io::Result<()> {
@@ -526,9 +571,9 @@ mod tests {
         let t0 = Instant::now();
         c.handle(&Event::FocusGained, &vm, &hits, t0, &mut fx);
         click(&mut c, &vm, &hits, &mut fx, MouseButton::Left, 10, 1, t0 + Duration::from_millis(5));
-        assert_eq!(fx.log.len(), 2, "{:?}", fx.log);
-        assert!(fx.log[0].starts_with("open File(") && fx.log[0].contains("RANKED.md"), "{:?}", fx.log);
-        assert_eq!(fx.log[1], "back");
+        // a text file: the editor in a popup, which gives focus back itself
+        assert_eq!(fx.log.len(), 1, "{:?}", fx.log);
+        assert!(fx.log[0].starts_with("edit /") && fx.log[0].ends_with("RANKED.md back=true"), "{:?}", fx.log);
         assert!(c.ui(t0).footer.unwrap().starts_with("opened RANKED.md"));
         // the pane already focused: it opens and keeps focus, the cursor on what was clicked
         fx.log.clear();
@@ -606,7 +651,7 @@ mod tests {
     fn refused_and_remote_opens_say_why() {
         let (d, vm, hits) = fixture();
         let mut c = Controller::new();
-        let mut fx = Rec { display: Some(Display::Ssh), ..Default::default() };
+        let mut fx = Rec { display: Some(Display::Ssh), no_popup: true, ..Default::default() };
         let t0 = Instant::now();
         click(&mut c, &vm, &hits, &mut fx, MouseButton::Left, 10, 1, t0);
         assert!(fx.log.is_empty());
@@ -687,6 +732,33 @@ mod tests {
         // ? lists the keys
         c.handle(&key(KeyCode::Char('?')), &vm, &hits, t0, &mut fx);
         assert_eq!(c.ui(t0).footer.as_deref(), Some(KEYS));
+    }
+
+    #[test]
+    fn o_opens_the_newest_and_za_folds_a_set() {
+        let (_d, mut vm, hits) = fixture();
+        let mut c = Controller::new();
+        let mut fx = Rec::default();
+        let t0 = Instant::now();
+        c.handle(&key(KeyCode::Char('o')), &vm, &hits, t0, &mut fx);
+        assert!(fx.log[0].contains("RANKED.md back=false"), "{:?}", fx.log);
+        // a commit on top is passed over; a set shows all its pictures
+        vm.artifacts.remove(0);
+        vm.artifacts.rotate_right(1);
+        c.handle(&key(KeyCode::Char('o')), &vm, &hits, t0, &mut fx);
+        assert!(fx.log[1].starts_with("preview") && fx.log[1].contains("a.png") && fx.log[1].contains("b.png"), "{:?}", fx.log);
+        let (_d, vm, hits) = fixture();
+        let mut c = Controller::new();
+        c.handle(&key(KeyCode::Char('a')), &vm, &hits, t0, &mut fx);
+        assert!(c.ui(t0).closed.is_empty(), "a alone folds nothing");
+        for k in ['z', 'a'] {
+            c.handle(&key(KeyCode::Char(k)), &vm, &hits, t0, &mut fx);
+        }
+        assert_eq!(c.ui(t0).closed, ["pick"]);
+        let n = fx.log.len();
+        c.handle(&key(KeyCode::Char('o')), &ViewModel::default(), &[], t0, &mut fx);
+        assert_eq!(fx.log.len(), n);
+        assert!(c.ui(t0).footer.unwrap().contains("nothing to open yet"));
     }
 
     #[test]
