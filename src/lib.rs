@@ -7,6 +7,7 @@
 pub mod artifacts;
 pub mod cli;
 pub mod format;
+pub mod drift;
 pub mod fresh;
 pub mod gloss;
 pub mod graphics;

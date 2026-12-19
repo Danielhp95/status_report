@@ -89,6 +89,13 @@ fn main() {
     parse_floor(&ls);
     time("fold the log as read", 20, || Session::from_log("s", store.events_path("s").unwrap()).0);
     time("show::load (open the view)", 20, || agent_status::show::load(&store, "s", now));
+    // what a hook does when it checks for drift: fold the log, then detect
+    time("drift::detect (folded)", 200, || agent_status::drift::detect(&s, MAIN, now, agent_status::drift::Moment::TurnEnd));
+    time("fold the log + drift::detect", 20, || {
+        let (s, _) = Session::from_log("s", store.events_path("s").unwrap());
+        agent_status::drift::detect(&s, MAIN, now, agent_status::drift::Moment::TurnEnd)
+    });
+    time("drift::turn_end_text", 200, || agent_status::drift::turn_end_text(&s, now));
 }
 
 #[allow(dead_code)]
