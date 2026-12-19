@@ -1,11 +1,14 @@
 //! The live status pane: redraws when the session's files change (inotify), and
-//! while something animates. Keys: j/k scroll the history, g to the top, r reloads, q quits.
+//! while something animates. A click on an artifact opens it, a right-click previews
+//! it; keys in `agent_status::input` (j/k scroll, g top, r reload, q quit, Tab the
+//! artifacts, ? the keys).
 
 use agent_status::model::Session;
 use agent_status::render::{self, FLASH_SECS, Theme, ViewState};
 use agent_status::store::{Store, Tail, now, safe_name};
 use notify_debouncer_full::{DebounceEventResult, new_debouncer, notify::RecursiveMode};
-use ratatui::crossterm::event::{self, DisableFocusChange, EnableFocusChange, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers};
+use agent_status::input::{Controller, Live, Outcome};
+use ratatui::crossterm::event::{self, DisableFocusChange, EnableFocusChange, Event as TermEvent};
 use ratatui::crossterm::execute;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -88,7 +91,12 @@ fn main() {
     let store = Store::open();
     let arg = std::env::args().nth(1);
     if matches!(arg.as_deref(), Some("-h") | Some("--help")) {
-        println!("usage: agent-status-view [SESSION]   (the latest session when omitted)\nkeys: j/k scroll history, g top, r reload, q quit");
+        println!(
+            "usage: agent-status-view [SESSION]   (the latest session when omitted)\n\
+             click an artifact: open it · right-click: preview it\n\
+             keys: j/k scroll, g top, r reload, q quit · Tab the artifacts, then j/k move,\n\
+             Enter/o open, p preview, y copy, Esc leave · 1-9 a set's row · ? the keys"
+        );
         return;
     }
     let Some(id) = arg.or_else(|| store.latest_session()) else {
@@ -101,10 +109,19 @@ fn main() {
     }
     let _ = std::fs::create_dir_all(store.dir(&id).unwrap());
     if let Err(e) = run(store, id) {
+        mouse(false);
         ratatui::restore();
         eprintln!("agent-status-view: {e}");
         std::process::exit(1);
     }
+}
+
+/// Click reporting on or off (never motion: kitty's shift+drag still selects text).
+fn mouse(on: bool) {
+    use std::io::Write;
+    let mut o = std::io::stdout();
+    let _ = o.write_all(if on { agent_status::open::MOUSE_ON } else { agent_status::open::MOUSE_OFF }.as_bytes());
+    let _ = o.flush();
 }
 
 fn run(store: Store, id: String) -> std::io::Result<()> {
@@ -139,6 +156,21 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
 
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableFocusChange);
+    // the classic look lists its artifacts for the keys alone, and keeps drag-select
+    if !classic {
+        mouse(true);
+        let restore = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            mouse(false);
+            restore(info);
+        }));
+    }
+    let mut ctl = Controller::new();
+    let mut fx = Live { desk: agent_status::open::Desktop::new(), exe: agent_status::cli::sibling("agent-status") };
+    let hostname = agent_status::open::hostname();
+    // what the last frame drew: the targets a click or a key acts on
+    let mut last_vm = agent_status::viewmodel::ViewModel::default();
+    let mut hits: Vec<agent_status::gloss::Hit> = Vec::new();
     // where the pane lives, and how pictures reach the terminal from there
     let env = |k: &str| std::env::var(k).ok();
     let host = agent_status::host::Host::detect(&env);
@@ -158,7 +190,17 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     let mut scroll_len = 0usize;
     let mut last_poll = Instant::now();
 
+    let mut seen_due: Option<Instant> = None;
     let result = loop {
+        if seen_due.is_some_and(|d| Instant::now() >= d) {
+            seen_due = None;
+            let t = now();
+            seen_at = Some(t);
+            let mut m = Map::new();
+            m.insert("seen_at".into(), json!(t));
+            let _ = store.update_meta(&w.id, m);
+            dirty = true;
+        }
         if last_beat.elapsed() >= Duration::from_secs(2) {
             store.touch_heartbeat(&w.id);
             last_beat = Instant::now();
@@ -204,11 +246,18 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                 } else {
                     let vm = agent_status::viewmodel::build(&w.session, &v);
                     scroll_len = agent_status::gloss::since_len(&vm);
-                    let (lines, places) = agent_status::gloss::render(&vm, scroll, frame, area.width as usize, area.height as usize, &theme, pictures.graphics.as_ref());
-                    for (i, line) in lines.iter().enumerate() {
-                        f.buffer_mut().set_line(area.x, area.y + i as u16, line, area.width);
+                    let ui = ctl.ui(Instant::now());
+                    let fr = agent_status::gloss::frame(&vm, &ui, scroll, frame, area.width as usize, area.height as usize, &theme, pictures.graphics.as_ref());
+                    let buf = f.buffer_mut();
+                    for (i, line) in fr.lines.iter().enumerate() {
+                        buf.set_line(area.x, area.y + i as u16, line, area.width);
                     }
-                    placements = places;
+                    agent_status::gloss::mark_cursor(buf, &fr.hits, ui.cursor);
+                    // shift+click opens a file or page through the terminal too (kitty, under tmux)
+                    agent_status::input::link_cells(buf, &fr.hits, &|t| agent_status::input::link_for(&vm, t, &hostname));
+                    placements = fr.placements;
+                    hits = fr.hits;
+                    last_vm = vm;
                 }
             }) {
                 break Err(e);
@@ -217,43 +266,38 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
             dirty = false;
             last_draw = Instant::now();
         }
-        let timeout = if animating { Duration::from_millis(100) } else { Duration::from_millis(1000) };
+        let timeout = if animating || seen_due.is_some() { Duration::from_millis(100) } else { Duration::from_millis(1000) };
         match rx.recv_timeout(timeout) {
             Ok(Msg::Files) => {
                 while let Ok(Msg::Files) = rx.try_recv() {}
                 dirty |= w.update();
             }
-            Ok(Msg::Term(TermEvent::Key(k))) if k.kind != KeyEventKind::Release => match k.code {
-                KeyCode::Char('q') | KeyCode::Esc => break Ok(()),
-                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break Ok(()),
-                KeyCode::Char('j') | KeyCode::Down => {
+            Ok(Msg::Term(ev @ (TermEvent::Key(_) | TermEvent::Mouse(_) | TermEvent::FocusLost))) => match ctl.handle(&ev, &last_vm, &hits, Instant::now(), &mut fx) {
+                Outcome::Quit => break Ok(()),
+                Outcome::Scroll(n) => {
                     // since you looked, then the older rows and the earlier conversation's
-                    scroll = (scroll + 1).min(scroll_len.saturating_sub(1));
+                    scroll = scroll.saturating_add_signed(n).min(scroll_len.saturating_sub(1));
                     dirty = true;
                 }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    scroll = scroll.saturating_sub(1);
-                    dirty = true;
-                }
-                KeyCode::Char('g') | KeyCode::Home => {
+                Outcome::Top => {
                     scroll = 0;
                     dirty = true;
                 }
-                KeyCode::Char('r') => {
+                Outcome::Reload => {
                     let cur = w.id.clone();
                     w = Watched::open(&store, &cur);
                     dirty = true;
                 }
-                _ => {}
+                Outcome::Redraw => dirty = true,
+                Outcome::Nothing => {}
             },
             Ok(Msg::Term(TermEvent::FocusGained)) => {
+                ctl.handle(&TermEvent::FocusGained, &last_vm, &hits, Instant::now(), &mut fx);
                 // another terminal window may be showing this pane now: send the pictures again
                 pictures.sink.forget();
-                let t = now();
-                seen_at = Some(t);
-                let mut m = Map::new();
-                m.insert("seen_at".into(), json!(t));
-                let _ = store.update_meta(&w.id, m);
+                // seen, once the click that may have focused the pane has acted on the
+                // frame it was aimed at (seeing closes the sets it may be picking from)
+                seen_due = Some(Instant::now() + Duration::from_millis(400));
                 dirty = true;
             }
             Ok(Msg::Term(TermEvent::Resize(..))) => {
@@ -273,6 +317,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
         }
     };
     drop(pictures); // frees what the terminal holds for us
+    mouse(false);
     let _ = execute!(std::io::stdout(), DisableFocusChange);
     ratatui::restore();
     result

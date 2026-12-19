@@ -39,6 +39,79 @@ pub trait Effects {
     fn back(&mut self);
 }
 
+/// The real world: the desktop's default app, tmux's popup and panes, the clipboard.
+pub struct Live {
+    pub desk: open::Desktop,
+    /// The `agent-status` binary that draws the popup.
+    pub exe: String,
+}
+
+impl Effects for Live {
+    fn display(&mut self) -> Display {
+        self.desk.display()
+    }
+    fn open(&mut self, target: &Target) -> std::io::Result<()> {
+        self.desk.open(target)
+    }
+    fn preview(&mut self, args: &[String], title: &str, back: bool) -> std::io::Result<()> {
+        let mut cmd = vec![self.exe.clone(), "preview".into()];
+        cmd.extend(args.iter().cloned());
+        let a = self.desk.host.popup_args(&cmd, title, back).ok_or_else(|| std::io::Error::other("previews need tmux"))?;
+        self.desk.runner.spawn("tmux", &a, &[])
+    }
+    fn copy(&mut self, text: &str) {
+        self.desk.copy(text)
+    }
+    fn back(&mut self) {
+        if let Some(a) = self.desk.host.last_pane_args() {
+            let _ = self.desk.runner.spawn("tmux", &a, &[]);
+        }
+    }
+}
+
+/// The link a terminal opens on shift+click for what `t` stands for: a page's URL, a
+/// file's `file://` URI; none for a set's row or a commit.
+pub fn link_for(vm: &ViewModel, t: HitTarget, host: &str) -> Option<String> {
+    let (_, it) = item(vm, t)?;
+    let it = it?;
+    if matches!(it.kind.as_str(), "commit" | "merge" | "push") {
+        return None;
+    }
+    if open::is_link(&it.target) {
+        Some(it.target.clone())
+    } else if it.target.starts_with('/') && !it.target.chars().any(char::is_control) {
+        Some(open::file_uri(host, &it.target))
+    } else {
+        None
+    }
+}
+
+/// Wrap each single-width cell of every linked target in an OSC 8 link (each cell
+/// whole, so a partial redraw never splits one).
+pub fn link_cells(buf: &mut ratatui::buffer::Buffer, hits: &[Hit], link: &dyn Fn(HitTarget) -> Option<String>) {
+    use ratatui::buffer::CellDiffOption;
+    use unicode_width::UnicodeWidthStr;
+    let area = buf.area;
+    for h in hits {
+        let Some(uri) = link(h.target) else { continue };
+        let id = uri.bytes().fold(5381u32, |a, b| a.wrapping_mul(33) ^ b as u32);
+        for x in h.cols.clone() {
+            if h.row >= area.height || x >= area.width {
+                continue;
+            }
+            let cell = &mut buf[(area.x + x, area.y + h.row)];
+            let sym = cell.symbol();
+            // a wide character's cells, or one already linked, stay as they are
+            if sym.starts_with('\x1b') || (sym.width() != 1 && !sym.starts_with('\u{10EEEE}')) {
+                continue;
+            }
+            let wrapped = open::osc8_cell(id, &uri, sym);
+            cell.set_symbol(&wrapped);
+            cell.set_diff_option(CellDiffOption::ForcedWidth(std::num::NonZeroU16::MIN));
+        }
+    }
+}
+
 /// What the view does after an input.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Outcome {
@@ -58,7 +131,8 @@ pub struct Controller {
     cursor: Option<HitTarget>,
     press: Option<(MouseButton, HitTarget, bool)>,
     footer: Option<(String, Instant, Duration)>,
-    toggled: Vec<String>,
+    open: Vec<String>,
+    closed: Vec<String>,
     opened: HashMap<String, Instant>,
     /// A set picked by its digit: its pictures answer to their letters, for one key.
     picked: Option<usize>,
@@ -93,7 +167,8 @@ impl Controller {
             focused: self.focused,
             cursor: self.cursor.filter(|_| self.focused),
             footer: self.footer.as_ref().filter(|(_, at, d)| now.duration_since(*at) < *d).map(|(s, ..)| s.clone()),
-            toggled: self.toggled.clone(),
+            open: self.open.clone(),
+            closed: self.closed.clone(),
         }
     }
 
@@ -134,7 +209,7 @@ impl Controller {
                             self.cursor = Some(t);
                         }
                         match b {
-                            MouseButton::Left => self.open(t, vm, came, now, fx),
+                            MouseButton::Left => self.open(t, vm, hits, came, now, fx),
                             _ => self.preview(t, vm, came, now, fx),
                         }
                         Outcome::Redraw
@@ -174,7 +249,7 @@ impl Controller {
                 let k = vm.artifacts[gi].items.iter().position(|i| i.name == c.to_string()).unwrap_or_default();
                 let t = HitTarget { group: gi, item: Some(k) };
                 self.cursor = Some(t);
-                self.open(t, vm, false, now, fx);
+                self.open(t, vm, hits, false, now, fx);
                 Outcome::Redraw
             }
             KeyCode::Char('q') => Outcome::Quit,
@@ -216,7 +291,7 @@ impl Controller {
             }
             KeyCode::Enter | KeyCode::Char('o') => {
                 if let Some(t) = self.cursor {
-                    self.open(t, vm, false, now, fx);
+                    self.open(t, vm, hits, false, now, fx);
                 }
                 Outcome::Redraw
             }
@@ -244,13 +319,13 @@ impl Controller {
                     self.cursor = Some(t);
                     // a closed set opens; an open one stays open
                     if !targets.iter().any(|t| t.group == gi && t.item.is_some()) {
-                        self.toggle(gi, vm);
+                        self.toggle(gi, vm, hits);
                     }
                     self.picked = Some(gi);
                 } else {
                     let t = HitTarget { group: gi, item: Some(0) };
                     self.cursor = Some(t);
-                    self.open(t, vm, false, now, fx);
+                    self.open(t, vm, hits, false, now, fx);
                 }
                 Outcome::Redraw
             }
@@ -258,21 +333,29 @@ impl Controller {
         }
     }
 
-    fn toggle(&mut self, gi: usize, vm: &ViewModel) {
+    /// Open a set drawn closed, close one drawn open.
+    fn toggle(&mut self, gi: usize, vm: &ViewModel, hits: &[Hit]) {
+        let shown = hits.iter().any(|h| h.target.group == gi && h.target.item.is_some());
+        self.keep(gi, vm, !shown);
+    }
+
+    /// Draw a set open (or closed) from now on, whatever its age.
+    fn keep(&mut self, gi: usize, vm: &ViewModel, open: bool) {
         let Some(g) = vm.artifacts.get(gi) else { return };
-        match self.toggled.iter().position(|n| *n == g.name) {
-            Some(i) => {
-                self.toggled.remove(i);
-            }
-            None => self.toggled.push(g.name.clone()),
-        }
+        self.open.retain(|n| *n != g.name);
+        self.closed.retain(|n| *n != g.name);
+        if open { &mut self.open } else { &mut self.closed }.push(g.name.clone());
     }
 
     /// Open what `t` stands for; a set's own row opens or closes the set.
-    fn open(&mut self, t: HitTarget, vm: &ViewModel, back: bool, now: Instant, fx: &mut dyn Effects) {
+    fn open(&mut self, t: HitTarget, vm: &ViewModel, hits: &[Hit], back: bool, now: Instant, fx: &mut dyn Effects) {
         match item(vm, t) {
-            Some((_, None)) => self.toggle(t.group, vm),
-            Some((_, Some(it))) => {
+            Some((_, None)) => self.toggle(t.group, vm, hits),
+            Some((g, Some(it))) => {
+                // a set clicked into stays open once seen, to pick among its pictures
+                if g.items.len() > 1 || g.title.is_some() {
+                    self.keep(t.group, vm, true);
+                }
                 let shown = std::path::Path::new(&it.target).file_name().and_then(|n| n.to_str()).filter(|_| !open::is_link(&it.target)).unwrap_or(if it.kind == "page" { &it.name } else { &it.target }).to_string();
                 match open::target(&it.kind, &it.target, it.temporary) {
                     Err(r) => self.say(format!("not opened: {}", r.words()), now),
@@ -303,6 +386,9 @@ impl Controller {
     /// Preview what `t` stands for in a popup; a set's row previews its pictures.
     fn preview(&mut self, t: HitTarget, vm: &ViewModel, back: bool, now: Instant, fx: &mut dyn Effects) {
         let Some((g, it)) = item(vm, t) else { return };
+        if g.items.len() > 1 || g.title.is_some() {
+            self.keep(t.group, vm, true);
+        }
         let mut args: Vec<String> = Vec::new();
         let title;
         match it {
@@ -467,11 +553,14 @@ mod tests {
         c.handle(&mouse(MouseEventKind::Down(MouseButton::Left), 7, 3), &vm, &hits, t0, &mut fx);
         c.handle(&mouse(MouseEventKind::Up(MouseButton::Left), 25, 3), &vm, &hits, t0, &mut fx);
         assert_eq!(fx.log.len(), 2, "{:?}", fx.log);
-        // the set's own row opens or closes the set
+        // a set clicked into stays open once seen
+        assert_eq!(c.ui(t0).open, ["pick"]);
+        // the set's own row closes the set drawn open, and opens it drawn closed
         click(&mut c, &vm, &hits, &mut fx, MouseButton::Left, 40, 2, t0);
-        assert_eq!(c.ui(t0).toggled, ["pick"]);
-        click(&mut c, &vm, &hits, &mut fx, MouseButton::Left, 40, 2, t0);
-        assert!(c.ui(t0).toggled.is_empty());
+        assert_eq!((c.ui(t0).open.len(), c.ui(t0).closed.clone()), (0, vec!["pick".to_string()]));
+        let closed: Vec<Hit> = hits.iter().filter(|h| !(h.target.group == 1 && h.target.item.is_some())).cloned().collect();
+        click(&mut c, &vm, &closed, &mut fx, MouseButton::Left, 40, 2, t0);
+        assert_eq!((c.ui(t0).open.clone(), c.ui(t0).closed.len()), (vec!["pick".to_string()], 0));
     }
 
     #[test]
@@ -504,6 +593,7 @@ mod tests {
         fx.log.clear();
         click(&mut c, &vm, &hits, &mut fx, MouseButton::Right, 40, 2, t0);
         assert!(fx.log[0].contains("a.png") && fx.log[0].contains("b.png") && fx.log[0].contains("which header?"), "{:?}", fx.log);
+        assert_eq!(c.ui(t0).open, ["pick"], "a set previewed stays open once seen");
         // a commit: neither opens nor previews, and says so
         fx.log.clear();
         click(&mut c, &vm, &hits, &mut fx, MouseButton::Left, 10, 6, t0);
@@ -591,11 +681,31 @@ mod tests {
         assert_eq!(c.handle(&key(KeyCode::Char('9')), &vm, &hits, t0, &mut fx), Outcome::Nothing);
         // a closed set opens on its digit
         let closed: Vec<Hit> = hits.iter().filter(|h| !(h.target.group == 1 && h.target.item.is_some())).cloned().collect();
+        let mut c = Controller::new();
         c.handle(&key(KeyCode::Char('2')), &vm, &closed, t0, &mut fx);
-        assert_eq!(c.ui(t0).toggled, ["pick"]);
+        assert_eq!(c.ui(t0).open, ["pick"]);
         // ? lists the keys
         c.handle(&key(KeyCode::Char('?')), &vm, &hits, t0, &mut fx);
         assert_eq!(c.ui(t0).footer.as_deref(), Some(KEYS));
+    }
+
+    #[test]
+    fn links_on_the_cells_of_files_and_pages_only() {
+        let (_d, vm, hits) = fixture();
+        assert!(link_for(&vm, HitTarget { group: 0, item: Some(0) }, "lenovo").unwrap().starts_with("file://lenovo/"));
+        assert_eq!(link_for(&vm, HitTarget { group: 2, item: Some(0) }, "h").as_deref(), Some("https://claude.ai/artifact/0f1e"));
+        assert_eq!(link_for(&vm, HitTarget { group: 3, item: Some(0) }, "h"), None, "a commit");
+        assert_eq!(link_for(&vm, HitTarget { group: 1, item: None }, "h"), None, "a set's row");
+        let mut b = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, 8));
+        b.set_string(0, 5, "page    Search ranking", ratatui::style::Style::default());
+        b.set_string(0, 6, "commit  eb291a7", ratatui::style::Style::default());
+        link_cells(&mut b, &hits, &|t| link_for(&vm, t, "h"));
+        assert!(b[(0, 5)].symbol().starts_with("\x1b]8;id=as") && b[(0, 5)].symbol().contains(";https://claude.ai/artifact/0f1e\x1b\\p\x1b]8;;"));
+        assert_eq!(b[(0, 6)].symbol(), "c");
+        // linking twice changes nothing
+        let once = b[(3, 5)].symbol().to_string();
+        link_cells(&mut b, &hits, &|t| link_for(&vm, t, "h"));
+        assert_eq!(b[(3, 5)].symbol(), once);
     }
 
     #[test]

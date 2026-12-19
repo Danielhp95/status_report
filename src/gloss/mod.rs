@@ -67,8 +67,10 @@ pub struct Ui {
     pub focused: bool,
     pub cursor: Option<HitTarget>,
     pub footer: Option<String>,
-    /// Sets (by name) shown the other way round from their default (open when new).
-    pub toggled: Vec<String>,
+    /// Sets (by name) the owner opened, or clicked into: drawn open even once seen.
+    pub open: Vec<String>,
+    /// Sets the owner closed.
+    pub closed: Vec<String>,
 }
 
 /// A drawn pane: its lines, the pictures to place, and what each artifact's cells are.
@@ -638,7 +640,7 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
             // a new set of pictures (options to pick from) is drawn; an older one is listed
             let pics: Vec<crate::viewmodel::Picture> = g.items.iter().filter_map(|i| i.picture.clone()).collect();
             // an older set is its one line: its pictures were seen; a click on it turns that round
-            let open = (g.new || g.pinned) != cx.ui.toggled.contains(&g.name);
+            let open = !cx.ui.closed.contains(&g.name) && (g.new || g.pinned || cx.ui.open.contains(&g.name));
             if open && gi < 3 && !pics.is_empty() && pics.len() == g.items.len() {
                 let p = crate::viewmodel::Panel { id: format!("artifact/{}", g.name), kind: crate::panel::Kind::Image, images: pics, rows: Some(cx.height / 4), ..Default::default() };
                 let (lines, at) = panels::image_cells(&p, iw.saturating_sub(4), cx, out);
@@ -1529,11 +1531,12 @@ mod tests {
         let gi = vm.artifacts.iter().position(|g| g.title.as_deref() == Some("pick a header")).unwrap();
         let n = |ui: &Ui| frame(&vm, ui, 0, 0, 100, 60, &Theme::default(), &TextOnly).hits.iter().filter(|h| h.target.group == gi).count();
         assert_eq!(n(&Ui::default()), 1);
-        let open = Ui { toggled: vec![vm.artifacts[gi].name.clone()], ..Default::default() };
+        let open = Ui { open: vec![vm.artifacts[gi].name.clone()], ..Default::default() };
         assert_eq!(n(&open), 4, "the set's row and its 3 items");
-        // a new set is open; toggled, it closes
+        // a new set is open; closed by hand, it is its one line
         let vm2 = crate::viewmodel::build(&s, &ViewState { now: 120.0, ..Default::default() });
-        let n2 = frame(&vm2, &open, 0, 0, 100, 60, &Theme::default(), &TextOnly).hits.iter().filter(|h| h.target.group == gi).count();
+        let closed = Ui { closed: vec![vm.artifacts[gi].name.clone()], ..Default::default() };
+        let n2 = frame(&vm2, &closed, 0, 0, 100, 60, &Theme::default(), &TextOnly).hits.iter().filter(|h| h.target.group == gi).count();
         assert_eq!(n2, 1);
     }
 
