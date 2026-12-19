@@ -24,7 +24,8 @@ the last two know anything about terminals.
 | view model | `viewmodel.rs` | what to show: panels, layout rows, pictures | (the contract) |
 | renderers | `gloss/`, `render.rs` (classic) | ratatui lines, the theme | another front end |
 | graphics | `graphics.rs`, `kitty.rs` | how a picture becomes cells and reaches the terminal | another protocol |
-| host | `host.rs` | tmux: passthrough, visibility, cell size, `open` | no multiplexer, a rex block |
+| host | `host.rs` | tmux: passthrough, visibility, cell size, `open`, popups, `last-pane`, the clipboard, the session's environment | no multiplexer, a rex block |
+| opening | `open.rs`, `input.rs`, `preview.rs` | which recorded targets may be opened, the display, clicks and keys on the renderer's hit map, the preview popup | another desktop |
 
 ## The contract: the view model
 
@@ -91,6 +92,24 @@ branch to `graphics::detect`. Renderers don't change.
 Leaving tmux: `Host::Bare` already works (the view run straight in a kitty window).
 A rex block would be a new `Host` variant, or a front end reading `snapshot`, with
 nothing above the host changing.
+
+## Opening artifacts
+
+`gloss::frame` returns, beside the lines and the pictures, a **hit map**: for each
+artifact drawn, the row and columns its cells cover (`Hit`, its target an index into
+`vm.artifacts`, never text read back off the screen). Blocks carry their hits through
+stacking, columns and every shrink step, so a target never points at a row that now
+shows something else.
+
+- `input::Controller` turns a key, a click or focus into an action on the last frame's
+  hits; the world sits behind `input::Effects` (`Live` in the view, a recorder in tests).
+- `open::target` is the safety filter: an `http(s)` link, or an absolute path to a regular
+  file that exists and shows rather than runs. `open::display` says whether there is a
+  display to open on (tmux's session environment first). `open::Detached` starts the
+  default app in its own session, with no input and its output discarded.
+- `preview.rs` is `agent-status preview`, run by `tmux display-popup`.
+- The renderer only reads `gloss::Ui` (focus, the cursor, the footer, sets opened or
+  closed by hand); the view adds the OSC 8 links (`input::link_cells`) after drawing.
 
 ## Adding a panel kind
 
