@@ -81,14 +81,15 @@ fn reserved(id: &str) -> bool {
 }
 
 fn known(key: &str) -> bool {
-    TEXT_KEYS.contains(&key) || LIST_KEYS.contains(&key) || matches!(key, "note" | "done" | "start" | "eta" | "use" | "artifact")
+    TEXT_KEYS.contains(&key) || LIST_KEYS.contains(&key) || matches!(key, "note" | "done" | "start" | "add" | "eta" | "use" | "artifact")
 }
 
 /// Keys the agent made up are stored as `x.<key>`, so one can be updated or cleared alone.
 /// `panel <id>: -` clears the panel and its value.
 fn finish(mut patch: Patch) -> Patch {
     let mut clear = Vec::new();
-    for k in patch.clear.drain(..) {
+    // `add: -` adds nothing
+    for k in patch.clear.drain(..).filter(|k| k != "add") {
         if let Some(id) = k.strip_prefix("panel_").filter(|id| !id.is_empty()) {
             clear.push(format!("panel.{id}"));
             clear.push(format!("x.{id}"));
@@ -151,6 +152,9 @@ pub struct Patch {
     pub done: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub start: Vec<String>,
+    /// Items to append to the plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add: Vec<String>,
     /// Panel ids in the order this post declared them (the set above is sorted).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub panels: Vec<String>,
@@ -180,6 +184,7 @@ impl Patch {
             && self.note.is_none()
             && self.done.is_empty()
             && self.start.is_empty()
+            && self.add.is_empty()
             && self.uses.is_empty()
             && self.artifacts.is_empty()
     }
@@ -196,6 +201,7 @@ impl Patch {
         }
         parts.extend(self.done.iter().map(|_| "done".to_string()));
         parts.extend(self.start.iter().map(|_| "start".to_string()));
+        parts.extend(self.add.iter().map(|_| "add".to_string()));
         if !self.artifacts.is_empty() {
             parts.push("artifact".into());
         }
@@ -254,6 +260,13 @@ fn put(patch: &mut Patch, key: String, value: Field) {
         "note" => patch.note = value.text().map(str::to_string).or_else(|| Some(value.list().join("; "))),
         "done" => patch.done.push(value.text().unwrap_or_default().to_string()),
         "start" => patch.start.push(value.text().unwrap_or_default().to_string()),
+        "add" => {
+            let items = match value {
+                Field::Text(t) => split_inline(&t),
+                Field::List(items) => items,
+            };
+            patch.add.extend(items.into_iter().filter(|t| !EMPTY_WORDS.contains(&t.trim().to_ascii_lowercase().as_str())));
+        }
         "use" => {
             let all = match &value {
                 Field::Text(t) => t.clone(),
@@ -429,7 +442,8 @@ fn parse_raw(input: &str) -> Patch {
         }
         // An indented line continues the current value; anything else is unreadable.
         if !line.starts_with(char::is_whitespace) {
-            patch.warnings.push(format!("not a `key: value` line: {line}"));
+            let hint = if line.to_ascii_lowercase().starts_with("plan") { " (for one plan item: `add: text`, `start: its first words`, `done: its first words`)" } else { "" };
+            patch.warnings.push(format!("not a `key: value` line: {line}{hint}"));
             continue;
         }
         match current.as_mut() {
@@ -765,5 +779,13 @@ mod tests {
         assert_eq!(plan_item("plain").mark, Mark::Todo);
         assert_eq!(plan_item("read code (done)"), PlanItem { mark: Mark::Done, text: "read code".into() });
         assert_eq!(plan_item("tests (in progress)").mark, Mark::Doing);
+    }
+
+    #[test]
+    fn plan_plus_is_told_what_works() {
+        let p = parse("plan+: x\nadd: y");
+        assert!(p.warnings[0].contains("`add: text`"), "{:?}", p.warnings);
+        assert_eq!((p.add.clone(), p.summary()), (vec!["y".to_string()], "add".into()));
+        assert!(parse("add: -").is_empty());
     }
 }

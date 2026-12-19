@@ -15,6 +15,8 @@ pub struct Command {
     pub summary: String,
     pub ok: bool,
     pub tool: String,
+    /// The tool call's id; empty in old logs.
+    pub id: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +51,9 @@ pub struct Agent {
     pub progress_samples: Vec<(f64, f64)>,
     /// The agent's last `note:`.
     pub last_note: Option<String>,
+    /// When an item of the plan was last ticked or started: what was said to come next
+    /// before that may have come.
+    pub plan_moved: Option<f64>,
     /// A helper's own report as it finished: its handback's or last message's first line.
     pub result: Option<String>,
 }
@@ -76,6 +81,21 @@ impl Agent {
             })
             .collect();
         (items, true)
+    }
+    /// `next` or `why`, posted before the plan last moved on.
+    pub fn outrun(&self, key: &str) -> bool {
+        match (self.plan_moved, self.set_at.get(key)) {
+            (Some(moved), Some(set)) => moved > *set,
+            _ => false,
+        }
+    }
+    /// Steps that failed since the last one that worked.
+    pub fn failing(&self) -> u64 {
+        self.commands.iter().rev().take_while(|c| !c.ok).count() as u64
+    }
+    /// The newest Bash command still running, at work for 2 s to an hour.
+    pub fn running_now(&self, now: f64) -> Option<&(String, f64, String)> {
+        self.running_cmds.iter().filter(|(_, ts, _)| now - ts >= 2.0 && now - ts < 3600.0).max_by(|x, y| x.1.total_cmp(&y.1))
     }
     pub fn state(&self) -> State {
         if self.text("ask").is_some() {
@@ -142,6 +162,8 @@ pub struct Session {
     pub order: Vec<String>,
     pub history: Vec<HistItem>,
     pub last_prompt: Option<f64>,
+    /// The last turn that began without the user: a helper's finished notice, the pane's request.
+    pub last_wake: Option<f64>,
     /// The main agent's last turn end; the agent is idle when it's after the last prompt.
     pub last_turn_end: Option<f64>,
     pub first_ts: Option<f64>,
@@ -151,6 +173,17 @@ pub struct Session {
     /// Titles of posted artifact sets (`artifact NAME: … "title"`).
     pub artifact_titles: BTreeMap<String, String>,
 }
+
+/// Whether an item was ticked or started between two readings of a plan.
+fn moved_on(old: &[PlanItem], new: &[PlanItem]) -> bool {
+    let label = |i: &PlanItem| format::plan_item_label(&i.text).0.trim().to_lowercase();
+    new.iter()
+        .filter(|i| matches!(i.mark, Mark::Done | Mark::Doing))
+        .any(|i| old.iter().any(|o| o.mark != i.mark && label(o) == label(i)))
+}
+
+/// A parallel call's start can trail its siblings' by this much.
+const PARALLEL_SECS: f64 = 10.0;
 
 fn text_of(v: &Value) -> String {
     match v {
@@ -189,6 +222,13 @@ impl Session {
         }
     }
 
+    fn failed(&mut self, ts: f64, agent: &str, summary: &str, d: &Value) {
+        let err = d.get("error").map(text_of).unwrap_or_default();
+        let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        let text = if first.is_empty() { format!("failed: {summary}") } else { format!("failed: {summary} ({first})") };
+        self.hist(ts, agent, HistKind::Failure, text);
+    }
+
     pub fn apply(&mut self, e: &Event) {
         self.first_ts = Some(self.first_ts.map_or(e.ts, |t| t.min(e.ts)));
         self.last_ts = Some(self.last_ts.map_or(e.ts, |t| t.max(e.ts)));
@@ -196,7 +236,12 @@ impl Session {
         let agent_id = e.agent.as_str();
         match e.kind.as_str() {
             "prompt" => {
-                self.last_prompt = Some(ts);
+                // not the user's words: it starts a turn, and answers and reads nothing
+                if e.data.get("auto").and_then(Value::as_bool).unwrap_or(false) {
+                    self.last_wake = Some(ts);
+                } else {
+                    self.last_prompt = Some(ts);
+                }
                 // a command still "running" from the last turn was interrupted or denied
                 if let Some(m) = self.agents.get_mut(MAIN) {
                     m.running_cmds.clear();
@@ -213,6 +258,10 @@ impl Session {
                 let a = self.agent_mut(agent_id);
                 a.first_ts.get_or_insert(ts);
                 a.last_activity = Some(ts);
+                // a call sent again under its id is one call
+                if !id.is_empty() {
+                    a.running_cmds.retain(|(i, _, _)| *i != id);
+                }
                 a.running_cmds.push((id, ts, summary));
                 if a.running_cmds.len() > 8 {
                     a.running_cmds.remove(0);
@@ -220,8 +269,8 @@ impl Session {
             }
             "command" => {
                 let d = &e.data;
+                let id = d.get("id").map(text_of).unwrap_or_default();
                 {
-                    let id = d.get("id").map(text_of).unwrap_or_default();
                     let summary = d.get("summary").map(text_of).unwrap_or_default();
                     let a = self.agent_mut(agent_id);
                     let pos = if id.is_empty() {
@@ -230,13 +279,29 @@ impl Session {
                         a.running_cmds.iter().position(|(i, _, _)| *i == id)
                     };
                     if let Some(p) = pos {
-                        a.running_cmds.remove(p);
+                        let (_, began, _) = a.running_cmds.remove(p);
+                        // a denied call never ends: an older start that can't be this one's
+                        // parallel sibling, or the same command before its retry, is over
+                        a.running_cmds.retain(|(_, t, s)| *t >= began || (began - t <= PARALLEL_SECS && *s != summary));
                     }
                 }
                 let ok = d.get("ok").and_then(Value::as_bool).unwrap_or(true);
                 let summary = text_of(d.get("summary").unwrap_or(&Value::Null));
                 let tool = text_of(d.get("tool").unwrap_or(&Value::Null));
                 let a = self.agent_mut(agent_id);
+                // Claude Code reports a failed call twice, as failed and as finished: one
+                // step, and the failure wins
+                if !id.is_empty()
+                    && let Some(c) = a.commands.iter_mut().rev().find(|c| c.id == id)
+                {
+                    if ok || !c.ok {
+                        return;
+                    }
+                    c.ok = false;
+                    a.failures += 1;
+                    self.failed(ts, agent_id, &summary, d);
+                    return;
+                }
                 a.first_ts.get_or_insert(ts);
                 a.last_activity = Some(ts);
                 a.tool_count += 1;
@@ -244,15 +309,12 @@ impl Session {
                 if !ok {
                     a.failures += 1;
                 }
-                a.commands.push_back(Command { ts, summary: summary.clone(), ok, tool });
+                a.commands.push_back(Command { ts, summary: summary.clone(), ok, tool, id });
                 while a.commands.len() > KEEP_COMMANDS {
                     a.commands.pop_front();
                 }
                 if !ok {
-                    let err = d.get("error").map(text_of).unwrap_or_default();
-                    let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
-                    let text = if first.is_empty() { format!("failed: {summary}") } else { format!("failed: {summary} ({first})") };
-                    self.hist(ts, agent_id, HistKind::Failure, text);
+                    self.failed(ts, agent_id, &summary, d);
                 }
             }
             "todo" => {
@@ -273,7 +335,11 @@ impl Session {
                     .unwrap_or_default();
                 let a = self.agent_mut(agent_id);
                 let before: Vec<String> = a.todos.iter().filter(|t| t.status == "completed").map(|t| t.content.clone()).collect();
+                let was = a.plan().0;
                 a.todos = todos;
+                if moved_on(&was, &a.plan().0) {
+                    a.plan_moved = Some(ts);
+                }
                 a.last_activity = Some(ts);
                 let newly: Vec<String> =
                     a.todos.iter().filter(|t| t.status == "completed" && !before.contains(&t.content)).map(|t| t.content.clone()).collect();
@@ -303,6 +369,10 @@ impl Session {
             "agent_stop" => {
                 let label = e.data.get("label").map(text_of).filter(|s| !s.is_empty());
                 let result = e.data.get("result").map(text_of).filter(|s| !s.trim().is_empty());
+                // Claude Code's own hidden agents stop without ever having started
+                if label.is_none() && !self.agents.contains_key(agent_id) {
+                    return;
+                }
                 let a = self.agent_mut(agent_id);
                 a.stopped = Some(ts);
                 if a.result.is_none() {
@@ -317,6 +387,11 @@ impl Session {
             }
             "artifact" => {
                 if let Some(a) = crate::artifacts::from_event(ts, agent_id, &e.data) {
+                    // made again: it keeps its place and label in the set it was posted in
+                    if let Some(old) = self.artifacts.iter_mut().find(|o| o.group.is_some() && !a.target.is_empty() && o.target == a.target) {
+                        old.ts = ts;
+                        return;
+                    }
                     crate::artifacts::add(&mut self.artifacts, a);
                 }
             }
@@ -363,7 +438,8 @@ impl Session {
         let old_state = a.state();
         let old_phase = a.text("phase").map(format::phase).and_then(|(s, i)| i.and_then(|i| s.get(i).cloned()));
         let old_ask = a.text("ask").map(str::to_string);
-        let old_done: Vec<String> = a.plan().0.into_iter().filter(|i| i.mark == Mark::Done).map(|i| i.text).collect();
+        let old_plan = a.plan().0;
+        let old_done: Vec<String> = old_plan.iter().filter(|i| i.mark == Mark::Done).map(|i| i.text.clone()).collect();
         let old_calls: Vec<String> = a.list("calls").to_vec();
         a.first_ts.get_or_insert(ts);
         a.last_post = Some(ts);
@@ -417,9 +493,11 @@ impl Session {
             a.set_at.insert(k.clone(), at);
             a.fields.insert(k, v);
         }
-        // done:/start: tick plan items by prefix (case-insensitive)
-        if !patch.done.is_empty() || !patch.start.is_empty() {
-            let mut items: Vec<PlanItem> = a.list("plan").iter().map(|l| format::plan_item(l)).collect();
+        // add: appends items; done:/start: tick them by prefix (case-insensitive)
+        if !patch.done.is_empty() || !patch.start.is_empty() || !patch.add.is_empty() {
+            // an item added to a todo list makes it the posted plan
+            let mut items: Vec<PlanItem> = if patch.add.is_empty() { a.list("plan").iter().map(|l| format::plan_item(l)).collect() } else { a.plan().0 };
+            items.extend(patch.add.iter().map(|l| format::plan_item(l)));
             for (prefixes, mark) in [(&patch.start, Mark::Doing), (&patch.done, Mark::Done)] {
                 for p in prefixes {
                     let p = p.trim().to_lowercase();
@@ -444,6 +522,9 @@ impl Session {
             if a.progress_samples.len() > 200 {
                 a.progress_samples.remove(0);
             }
+        }
+        if moved_on(&old_plan, &a.plan().0) {
+            a.plan_moved = Some(ts);
         }
         let new_state = a.state();
         let new_phase = a.text("phase").map(format::phase).and_then(|(s, i)| i.and_then(|i| s.get(i).cloned()));
@@ -520,7 +601,7 @@ impl Session {
 
     /// The main agent finished its turn and waits for the user's next prompt.
     pub fn idle(&self) -> bool {
-        self.last_turn_end.is_some_and(|t| self.last_prompt.is_none_or(|p| t >= p))
+        self.last_turn_end.is_some_and(|t| [self.last_prompt, self.last_wake].into_iter().flatten().all(|p| t >= p))
     }
 
     /// When the user last engaged: their last prompt, or the view gaining focus.
@@ -699,5 +780,77 @@ mod tests {
     fn events_sorted_by_time() {
         let s = Session::from_events("s", &[status(5.0, MAIN, "note: late"), status(1.0, MAIN, "note: early")]);
         assert_eq!(s.history[0].text, "early");
+    }
+
+    #[test]
+    fn a_failure_reported_twice_is_one_failed_step() {
+        let cmd = |ts, ok| ev(ts, MAIN, "command", json!({"id": "t1", "tool": "Bash", "summary": "x", "ok": ok, "error": if ok { "" } else { "Exit code 1" }}));
+        for order in [[false, true], [true, false], [false, false]] {
+            let s = Session::from_events("s", &[cmd(1.0, order[0]), cmd(1.02, order[1])]);
+            let m = s.main();
+            assert_eq!((m.tool_count, m.failures, m.commands.len(), m.failing()), (1, 1, 1, 1), "{order:?}");
+            assert_eq!(s.history.iter().filter(|h| h.kind == HistKind::Failure).count(), 1);
+        }
+        // a later step that works ends it
+        let s = Session::from_events("s", &[cmd(1.0, false), ev(2.0, MAIN, "command", json!({"id": "t2", "summary": "y", "ok": true}))]);
+        assert_eq!((s.main().failures, s.main().failing()), (1, 0));
+    }
+
+    #[test]
+    fn a_denied_command_stops_running_and_siblings_do_not() {
+        let start = |ts, id: &str, what: &str| ev(ts, MAIN, "command_start", json!({"id": id, "summary": what}));
+        let end = |ts, id: &str, what: &str| ev(ts, MAIN, "command", json!({"id": id, "summary": what, "ok": true}));
+        let left = |evs: &[Event]| Session::from_events("s", evs).main().running_cmds.iter().map(|r| r.0.clone()).collect::<Vec<_>>();
+        // denied, then sent again
+        assert!(left(&[start(1.0, "a", "look"), start(3.0, "b", "look"), end(4.0, "b", "look")]).is_empty());
+        // denied, and the agent went on to something else
+        assert!(left(&[start(1.0, "a", "look"), start(30.0, "b", "other"), end(31.0, "b", "other")]).is_empty());
+        // two at once: one ending leaves the other
+        assert_eq!(left(&[start(1.0, "a", "slow"), start(1.1, "b", "quick"), end(5.0, "b", "quick")]), ["a"]);
+        // one start stored twice
+        assert_eq!(left(&[start(1.0, "a", "x"), start(1.1, "a", "x")]).len(), 1);
+    }
+
+    #[test]
+    fn a_stop_without_a_helper_is_nothing() {
+        let s = Session::from_events("s", &[ev(1.0, "ghost", "agent_stop", json!({"result": "build the card"})), ev(2.0, "real", "agent_stop", json!({"label": "search"}))]);
+        assert_eq!(s.order, ["real"]);
+        assert!(!s.history.iter().any(|h| h.agent == "ghost"));
+    }
+
+    #[test]
+    fn an_automatic_prompt_starts_a_turn_and_answers_nothing() {
+        let s = Session::from_events("s", &[ev(1.0, MAIN, "prompt", json!({})), ev(2.0, MAIN, "turn_end", json!({})), ev(3.0, MAIN, "prompt", json!({"auto": true}))]);
+        assert_eq!((s.last_prompt, s.seen(None), s.idle()), (Some(1.0), Some(1.0), false));
+    }
+
+    #[test]
+    fn next_and_why_are_outrun_when_the_plan_moves() {
+        let mut evs = vec![status(1.0, MAIN, "next: draw\nwhy: w"), status(2.0, MAIN, "plan:\n- [>] read\n- [ ] draw")];
+        assert!(!Session::from_events("s", &evs).main().outrun("next"), "a first plan moves nothing");
+        evs.push(status(3.0, MAIN, "done: read\nstart: draw"));
+        let s = Session::from_events("s", &evs);
+        assert!(s.main().outrun("next") && s.main().outrun("why"));
+        evs.push(status(4.0, MAIN, "done: draw\nnext: ship"));
+        let s = Session::from_events("s", &evs);
+        assert!(!s.main().outrun("next") && s.main().outrun("why"), "posted with the tick, it holds");
+    }
+
+    #[test]
+    fn add_appends_plan_items() {
+        let s = Session::from_events("s", &[status(1.0, MAIN, "plan:\n- [x] a"), status(2.0, MAIN, "add: b\nadd: [>] c\nadd: -")]);
+        let marks: Vec<(Mark, String)> = s.main().plan().0.into_iter().map(|i| (i.mark, i.text)).collect();
+        assert_eq!(marks, [(Mark::Done, "a".into()), (Mark::Todo, "b".into()), (Mark::Doing, "c".into())]);
+        // added to a todo list, it keeps the list
+        let todo = ev(1.0, MAIN, "todo", json!({"todos": [{"content": "t", "status": "pending", "activeForm": ""}]}));
+        assert_eq!(Session::from_events("s", &[todo, status(2.0, MAIN, "add: b")]).main().plan().0.len(), 2);
+    }
+
+    #[test]
+    fn a_picture_made_again_stays_in_its_set() {
+        let again = ev(2.0, MAIN, "artifact", json!({"kind": "picture", "name": "a.png", "target": "/p/a.png", "group": "pictures in p"}));
+        let s = Session::from_events("s", &[status(1.0, MAIN, "artifact pick: a=/p/a.png b=/p/b.png \"which?\""), again]);
+        let got: Vec<_> = s.artifacts.iter().map(|a| (a.name.as_str(), a.group.as_deref(), a.ts)).collect();
+        assert_eq!(got, [("a", Some("pick"), 2.0), ("b", Some("pick"), 1.0)]);
     }
 }

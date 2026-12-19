@@ -193,10 +193,11 @@ fn header(vm: &ViewModel, frame: usize, width: usize, t: &Theme) -> Block {
             let n = h.active_agents;
             let text = match (wide, n) {
                 (true, 0) => format!("last step {}", ago(l)),
-                (true, 1) => format!("1 agent active · last step {}", ago(l)),
-                (true, n) => format!("{n} agents active · last step {}", ago(l)),
+                (true, 1) => format!("1 helper · last step {}", ago(l)),
+                (true, n) => format!("{n} helpers · last step {}", ago(l)),
                 (false, 0) => ago(l),
-                (false, n) => format!("{n} active · {}", ago(l)),
+                (false, 1) => format!("1 helper · {}", ago(l)),
+                (false, n) => format!("{n} helpers · {}", ago(l)),
             };
             pulse.push(Span::styled(text, st(t.dim)));
         }
@@ -277,7 +278,9 @@ fn now_card(vm: &ViewModel, width: usize, t: &Theme) -> Block {
         body.extend(wrapped(Span::styled("  sure? ", st(t.dim)), c, st(t.dim), inner, 1));
     }
     if let Some(n) = &vm.next {
-        body.extend(wrapped(Span::styled("  next → ", st(t.accent)), n, st(t.fg), inner, 2));
+        // said before the plan moved on: it may have come already
+        let (arrow, text) = if vm.next_old { (t.dim, t.dim) } else { (t.accent, t.fg) };
+        body.extend(wrapped(Span::styled("  next → ", st(arrow)), n, st(text), inner, 2));
     }
     if let Some(p) = &vm.phase {
         let mut spans = vec![Span::raw("  ")];
@@ -639,8 +642,9 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
             ));
             // a new set of pictures (options to pick from) is drawn; an older one is listed
             let pics: Vec<crate::viewmodel::Picture> = g.items.iter().filter_map(|i| i.picture.clone()).collect();
-            // an older set is its one line: its pictures were seen; a click on it turns that round
-            let open = !cx.ui.closed.contains(&g.name) && (g.new || g.pinned || cx.ui.open.contains(&g.name));
+            // an older set is its one line, unless a question about it is still up: its
+            // pictures were seen; a click on it turns that round
+            let open = !cx.ui.closed.contains(&g.name) && (g.new || g.asked || g.pinned || cx.ui.open.contains(&g.name));
             if open && gi < 3 && !pics.is_empty() && pics.len() == g.items.len() {
                 let p = crate::viewmodel::Panel { id: format!("artifact/{}", g.name), kind: crate::panel::Kind::Image, images: pics, rows: Some(cx.height / 4), ..Default::default() };
                 let (lines, at) = panels::image_cells(&p, iw.saturating_sub(4), cx, out);
@@ -663,7 +667,7 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
         let Some(i) = g.items.first() else { continue };
         let (first, second) = match i.kind.as_str() {
             "commit" | "merge" | "push" => (i.target.clone(), i.name.clone()),
-            "page" => (i.name.clone(), if wide { short_target(&i.target) } else { String::new() }),
+            "page" => (i.name.clone(), if i.name == i.target { String::new() } else { short_target(&i.target) }),
             // a file: its name, then (wide) the folder it is in
             _ => {
                 let path = std::path::Path::new(&i.target);
@@ -677,7 +681,7 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
             let dim = !matches!(i.kind.as_str(), "commit" | "merge" | "push");
             left.push(Span::styled(format!("  {}", clean(&second)), st(if dim { t.dim } else { t.fg })));
         }
-        if let Some(wh) = &i.what {
+        if let Some(wh) = i.what.as_ref().filter(|w| **w != first) {
             left.push(Span::styled(format!("  {}", clean(wh)), st(t.dim)));
         }
         hits.push((body.len(), None, HitTarget { group: gi, item: Some(0) }));
@@ -1120,10 +1124,10 @@ mod tests {
     #[test]
     fn header_shows_pulse_not_activity() {
         let out = text(&view_lines(&busy(), 0, 0, 100, 60, &Theme::default()));
-        assert!(out[0].contains("2 agents active · last step 7s"), "{:?}", out[0]);
+        assert!(out[0].contains("1 helper · last step 7s"), "{:?}", out[0]);
         assert!(!out.iter().any(|l| l.contains("ACTIVITY") || l.contains("tool calls")), "{out:#?}");
         let narrow = text(&view_lines(&busy(), 0, 0, 60, 40, &Theme::default()));
-        assert!(narrow[0].contains("2 active · 7s"), "{:?}", narrow[0]);
+        assert!(narrow[0].contains("1 helper · 7s"), "{:?}", narrow[0]);
         // nothing ran for a while: quiet
         let s = Session::from_events("s", &[ev(0.0, MAIN, "prompt", json!({})), stv(1.0, MAIN, "doing: x"), ev(2.0, MAIN, "command", json!({"summary": "a", "ok": true}))]);
         let vm = crate::viewmodel::build(&s, &ViewState { now: 400.0, ..Default::default() });
@@ -1558,5 +1562,24 @@ mod tests {
         let opens = out.iter().filter(|l| l.starts_with('╭')).count();
         let closes = out.iter().filter(|l| l.starts_with('╰')).count();
         assert_eq!(opens, closes, "{out:#?}");
+    }
+
+    #[test]
+    fn a_link_is_named_once_and_an_outrun_next_stays_readable() {
+        let s = Session::from_events(
+            "s",
+            &[
+                ev(0.0, MAIN, "prompt", json!({})),
+                stv(1.0, MAIN, "doing: x\nnext: draw it\nwhy: the reason\nplan:\n- [>] read\n- [ ] draw\nartifact: https://claude.ai/artifact/x — card alternatives"),
+                stv(2.0, MAIN, "done: read"),
+            ],
+        );
+        let vm = crate::viewmodel::build(&s, &ViewState { now: 10.0, ..Default::default() });
+        assert!(vm.next_old && vm.why.is_none());
+        let out = text(&view_lines(&vm, 0, 0, 100, 40, &Theme::default()));
+        let row = out.iter().find(|l| l.contains("card alternatives")).unwrap();
+        assert_eq!(row.matches("card alternatives").count(), 1, "{row}");
+        assert!(row.contains("https://claude.ai/artifact/x"), "{row}");
+        assert!(out.iter().any(|l| l.contains("next → draw it")), "{out:#?}");
     }
 }

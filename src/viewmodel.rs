@@ -34,6 +34,8 @@ pub struct ViewModel {
     pub latest: Option<Cmd>,
     pub why: Option<String>,
     pub next: Option<String>,
+    /// The plan has moved on since `next` was posted: drawn dim.
+    pub next_old: bool,
     /// Confidence when there is no hypothesis to attach it to.
     pub confidence: Option<String>,
     pub hint: Option<String>,
@@ -73,6 +75,8 @@ pub struct ArtifactGroupRow {
     pub age_s: f64,
     /// Made since the user last looked.
     pub new: bool,
+    /// Its maker has a question up, unanswered, and made it since the user's last message.
+    pub asked: bool,
     pub temporary: bool,
     pub pinned: bool,
     pub items: Vec<ArtifactRow>,
@@ -405,7 +409,7 @@ pub struct Header {
     pub last_post_age_s: Option<f64>,
     /// No activity for 5 min while working.
     pub quiet_s: Option<f64>,
-    /// Agents at work now: running helpers, and the main agent unless its turn ended.
+    /// Helpers at work now; `state` says whether the main agent is.
     pub active_agents: usize,
     /// Since any agent's last step.
     pub last_step_s: Option<f64>,
@@ -515,6 +519,7 @@ pub struct AgentRow {
     pub took_s: Option<f64>,
     pub steps_done: usize,
     pub steps_total: usize,
+    /// Steps failed since its last one that worked.
     pub failures: u64,
     /// 8 cells over the session: true where the helper was alive.
     pub timeline: Vec<bool>,
@@ -586,6 +591,8 @@ fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f6
         }
     }
     groups.sort_by(|a, b| b.ts().total_cmp(&a.ts()));
+    // who has a question up that the user hasn't replied to
+    let asking = |id: &str| s.agents.get(id).filter(|a| a.id == MAIN || a.running()).is_some_and(|a| a.text("ask").is_some() && s.last_prompt.is_none_or(|p| a.set_at.get("ask").is_some_and(|t| *t >= p)));
     let is_new = |ts: f64| seen.is_none_or(|x| ts > x);
     groups
         .into_iter()
@@ -597,6 +604,7 @@ fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f6
                 who: newest.as_ref().and_then(|a| s.agents.get(&a.agent)).map(who).unwrap_or_default(),
                 age_s: (now - ts).max(0.0),
                 new: is_new(ts),
+                asked: s.last_prompt.is_none_or(|p| ts > p) && newest.as_ref().is_some_and(|a| asking(&a.agent)),
                 temporary: g.items.iter().all(|a| a.temporary),
                 pinned: g.pinned,
                 items: g
@@ -640,7 +648,7 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         elapsed_s: s.first_ts.map(|f| now - f),
         last_post_age_s: m.last_post.map(|p| now - p),
         quiet_s: last_activity.filter(|a| !idle && state == State::Working && now - a > QUIET_SECS).map(|a| now - a),
-        active_agents: s.helpers().filter(|a| a.running()).count() + usize::from(!s.idle()),
+        active_agents: s.helpers().filter(|a| a.running()).count(),
         last_step_s: s.agents.values().filter_map(|a| a.commands.back().map(|c| c.ts)).reduce(f64::max).map(|t| (now - t).max(0.0)),
         failure: s
             .agents
@@ -670,24 +678,13 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         // the turn is over: what it said it was doing is what it last did
         .map(|d| if header.state == "your_turn" { Doing { text: format!("last: {}", d.text), ..d } } else { d });
 
-    let running = s
-        .agents
-        .values()
-        .filter(|a| a.id == MAIN || a.running())
-        .flat_map(|a| a.running_cmds.iter().map(move |r| (a, r)))
-        .filter(|(_, (_, ts, _))| now - ts >= 2.0 && now - ts < 3600.0)
-        .min_by(|x, y| x.1.1.total_cmp(&y.1.1))
-        .map(|(a, (_, ts, summary))| Cmd { who: who(a), summary: summary.clone(), ok: true, age_s: now - ts });
-    let latest = if running.is_some() {
-        None
-    } else {
-        s.agents
-            .values()
-            .filter_map(|a| a.commands.back().map(|c| (a, c)))
-            .max_by(|x, y| x.1.ts.total_cmp(&y.1.ts))
-            .filter(|(_, c)| m.text("doing").is_some() && m.last_post.is_none_or(|p| c.ts > p + 2.0) && !(s.idle() && state != State::Working))
-            .map(|(a, c)| Cmd { who: who(a), summary: c.summary.clone(), ok: c.ok, age_s: now - c.ts })
-    };
+    // the main agent's own command: a helper's is in its row under AGENTS
+    let running = m.running_now(now).map(|(_, ts, summary)| Cmd { who: String::new(), summary: summary.clone(), ok: true, age_s: now - ts });
+    let latest = m
+        .commands
+        .back()
+        .filter(|c| running.is_none() && m.text("doing").is_some() && m.last_post.is_none_or(|p| c.ts > p + 2.0) && !(s.idle() && state != State::Working))
+        .map(|c| Cmd { who: String::new(), summary: c.summary.clone(), ok: c.ok, age_s: now - c.ts });
 
     let hint = (m.text("goal").is_none() && doing.is_none()).then(|| {
         if s.agents.values().all(|a| a.tool_count == 0) { "waiting for the agent's first status…" } else { "the agent hasn't posted a status yet" }.to_string()
@@ -836,7 +833,7 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
                 took_s: a.stopped.map(|e| e - start),
                 steps_done: p.iter().filter(|i| i.mark == Mark::Done).count(),
                 steps_total: p.len(),
-                failures: a.failures,
+                failures: a.failing(),
                 timeline: (0..cells).map(|i| i >= c0 && i < c1).collect(),
                 result: a.stopped.and_then(|_| crate::fresh::result_of(a)),
                 new: a.stopped.is_some_and(|t| seen.is_none_or(|x| t > x)),
@@ -890,7 +887,9 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         doing,
         running,
         latest,
-        why: m.text("why").map(str::to_string),
+        // why it did what the plan has since moved past is no news
+        why: m.text("why").filter(|_| !m.outrun("why")).map(str::to_string),
+        next_old: m.text("next").is_some() && m.outrun("next"),
         next: m.text("next").map(str::to_string),
         confidence: m.text("confidence").filter(|_| m.text("hypothesis").is_none()).map(str::to_string),
         hint,
@@ -1151,7 +1150,7 @@ mod tests {
         assert_eq!(j["plan"]["items"][0]["backing"]["kind"], "running");
         assert_eq!(j["artifacts"][0]["items"][0]["target"], "https://claude.ai/artifact/x");
         assert_eq!((j["artifacts"][0]["new"].as_bool(), j["artifacts"][1]["new"].as_bool()), (Some(true), Some(false)));
-        assert_eq!((vm.header.active_agents, vm.header.last_step_s), (2, None));
+        assert_eq!((vm.header.active_agents, vm.header.last_step_s), (1, None));
     }
 
     #[test]
@@ -1219,5 +1218,25 @@ mod tests {
     fn your_turn_after_turn_end() {
         let s = Session::from_events("s", &[ev(0.0, MAIN, "prompt", json!({})), st(1.0, MAIN, "doing: D"), ev(2.0, MAIN, "turn_end", json!({}))]);
         assert_eq!(build(&s, &ViewState { now: 3.0, ..Default::default() }).header.state, "your_turn");
+    }
+
+    #[test]
+    fn a_set_stays_up_while_its_question_is() {
+        let mut evs = vec![
+            ev(0.0, MAIN, "prompt", json!({})),
+            st(1.0, MAIN, "artifact old: a=/x/1.png b=/x/2.png \"old\""),
+            ev(2.0, MAIN, "prompt", json!({})),
+            st(3.0, MAIN, "artifact pick: a=/x/a.png b=/x/b.png \"which?\"\nask: A or B?"),
+        ];
+        let asked = |evs: &[Event]| {
+            let vm = build(&Session::from_events("s", evs), &ViewState { now: 60.0, seen_at: Some(50.0), ..Default::default() });
+            vm.artifacts.iter().map(|g| (g.name.clone(), g.new, g.asked)).collect::<Vec<_>>()
+        };
+        assert_eq!(asked(&evs), [("pick".to_string(), false, true), ("old".to_string(), false, false)]);
+        // the pane's own request is no answer; the user's message is
+        evs.push(ev(4.0, MAIN, "prompt", json!({"auto": true})));
+        assert!(asked(&evs)[0].2);
+        evs.push(ev(5.0, MAIN, "prompt", json!({})));
+        assert!(!asked(&evs)[0].2);
     }
 }

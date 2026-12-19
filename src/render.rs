@@ -497,53 +497,36 @@ fn situation(s: &Session, v: &ViewState, width: usize, t: &Theme) -> Section {
         let s2 = if m.text("doing").is_some() { t.bold() } else { t.fg() };
         lines.extend(labelled(Span::styled(glyph, style), &d, s2, width, 2));
     }
-    // The newest command, when it is newer than the last post: the agent's
-    // finest-grained intent (its Bash descriptions), live between posts.
-    let newest = s
-        .agents
-        .values()
-        .filter_map(|a| a.commands.back().map(|c| (a, c)))
-        .max_by(|x, y| x.1.ts.total_cmp(&y.1.ts));
-    let running = s
-        .agents
-        .values()
-        .filter(|a| a.running())
-        .chain(std::iter::once(m))
-        .flat_map(|a| a.running_cmds.iter().map(move |r| (a, r)))
-        .filter(|(_, (_, ts, _))| v.now - ts >= 2.0)
-        .min_by(|x, y| x.1.1.total_cmp(&y.1.1));
-    if let Some((a, (_, ts, summary))) = running {
-        let who = if a.id == crate::model::MAIN { String::new() } else { format!("{}: ", a.short_name()) };
+    // The main agent's newest command, when it is newer than the last post: its
+    // finest-grained intent (its Bash descriptions), live between posts. A helper's is
+    // in its own row.
+    if let Some((_, ts, summary)) = m.running_now(v.now) {
         lines.push(fit(
             Line::from(vec![
                 Span::styled("  ⧗ ", t.accent()),
-                Span::styled(clean(&format!("{who}{summary}")), t.fg()),
+                Span::styled(clean(summary), t.fg()),
                 Span::styled(format!(" · running {}", ago(v.now - ts)), t.accent()),
             ]),
             width,
         ));
-    } else if let Some((a, c)) = newest
+    } else if let Some(c) = m.commands.back()
         && m.text("doing").is_some()
         && m.last_post.is_none_or(|p| c.ts > p + 2.0)
         && !(s.idle() && state != State::Working)
     {
-        let who = if a.id == crate::model::MAIN { String::new() } else { format!("{}: ", a.short_name()) };
         let (g, st) = if c.ok { ("  ↳ ", t.dim()) } else { ("  ✗ ", t.error()) };
-        let line = Line::from(vec![
-            Span::styled(g, st),
-            Span::styled(clean(&format!("{who}{}", c.summary)), st),
-            Span::styled(format!(" · {}", ago(v.now - c.ts)), t.dim()),
-        ]);
+        let line = Line::from(vec![Span::styled(g, st), Span::styled(clean(&c.summary), st), Span::styled(format!(" · {}", ago(v.now - c.ts)), t.dim())]);
         lines.push(fit(line, width));
     }
-    if let Some(why) = m.text("why") {
+    if let Some(why) = m.text("why").filter(|_| !m.outrun("why")) {
         lines.extend(labelled(Span::styled("  why ", t.dim()), why, t.dim(), width, 2));
     }
     if let Some(conf) = m.text("confidence").filter(|_| m.text("hypothesis").is_none()) {
         lines.extend(labelled(Span::styled("  sure? ", t.dim()), conf, t.dim(), width, 1));
     }
     if let Some(next) = m.text("next") {
-        lines.extend(labelled(Span::styled("  next → ", t.accent()), next, t.fg(), width, 2));
+        let (arrow, text) = if m.outrun("next") { (t.dim(), t.dim()) } else { (t.accent(), t.fg()) };
+        lines.extend(labelled(Span::styled("  next → ", arrow), next, text, width, 2));
     }
     if lines.is_empty() {
         let hint = if s.agents.values().all(|a| a.tool_count == 0) { "waiting for the agent's first status…" } else { "the agent hasn't posted a status yet" };
@@ -774,7 +757,7 @@ fn agents_section(s: &Session, now: f64, width: usize, t: &Theme) -> Option<Sect
             _ => detail,
         };
         let age = ago(now - a.started.or(a.first_ts).unwrap_or(now));
-        let fails = if a.failures > 0 { format!(" ✗{}", a.failures) } else { String::new() };
+        let fails = if a.failing() > 0 { format!(" ✗{}", a.failing()) } else { String::new() };
         let (done, n) = {
             let (p, _) = a.plan();
             (p.iter().filter(|i| i.mark == Mark::Done).count(), p.len())
@@ -790,7 +773,7 @@ fn agents_section(s: &Session, now: f64, width: usize, t: &Theme) -> Option<Sect
         let pad = width.saturating_sub(line_width(&left) + w(&right));
         let mut spans = left.spans;
         spans.push(Span::raw(" ".repeat(pad)));
-        spans.push(Span::styled(right, if a.failures > 0 { t.error() } else { t.dim() }));
+        spans.push(Span::styled(right, if a.failing() > 0 { t.error() } else { t.dim() }));
         lines.push(Line::from(spans));
         let indent = if last { "    " } else { "│   " };
         lines.push(fit(Line::from(vec![Span::styled(indent, t.dim()), Span::styled(clean(&detail), t.fg())]), width));
