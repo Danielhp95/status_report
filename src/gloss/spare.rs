@@ -68,7 +68,7 @@ impl<'a> Spare<'a> {
             let item = &set.items[k];
             let Some(pic) = &item.picture else { continue };
             // the most cells it can have beside the rest, above the bars, and alone
-            let beside = size(pic, (width - 2).saturating_sub(BESIDE + APART), room, self.cx).filter(|_| rest);
+            let beside = size(pic, width.saturating_sub(2 + BESIDE + APART), room, self.cx).filter(|_| rest);
             let above = size(pic, width.saturating_sub(2), room.saturating_sub(under), self.cx);
             let alone = || size(pic, width.saturating_sub(2), room, self.cx);
             let area = |s: &Option<(usize, usize)>| s.map_or(0, |(c, r)| c * r);
@@ -480,6 +480,16 @@ mod tests {
         }
         let keys = |f: &Frame| f.hits.iter().filter(|h| !h.again).cloned().collect::<Vec<Hit>>();
         assert_eq!(keys(&f), keys(&bare));
+    }
+
+    #[test]
+    fn a_pane_of_a_cell_or_none_draws() {
+        let d = tempfile::tempdir().unwrap();
+        let mut evs = crew(3);
+        evs.push(picture(990.0, MAIN, &png(d.path(), "icon.png", 1200, 400)));
+        for (w, h) in [(0, 0), (0, 60), (1, 60), (2, 60), (3, 60), (4, 60), (60, 0), (60, 1)] {
+            draw(&at(&evs), w, h);
+        }
     }
 
     /// A set folded by hand stays folded: it doesn't come back, larger, where rows are free.
