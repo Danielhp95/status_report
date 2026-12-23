@@ -684,7 +684,8 @@ mod tests {
     /// session made; what it really made stays, whatever it made it from.
     #[test]
     fn a_look_at_another_projects_pictures_is_not_recorded() {
-        let d = tempfile::tempdir().unwrap();
+        // what is temporary is told by its place, wherever this build keeps its own
+        let d = tempfile::tempdir_in("/tmp").unwrap();
         let at = |p: &str| d.path().join(p);
         for p in ["other/.git", "mine/.git", "scratch"] {
             std::fs::create_dir_all(at(p)).unwrap();
