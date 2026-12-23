@@ -1031,7 +1031,7 @@ mod tests {
         assert_eq!(context(run(&t, "PostToolUse", 2.0, bash("ls"))), None, "not the main agent");
         assert_eq!(context(run(&t, "PostToolUse", 2.0, helper("a2", bash("ls")))), None, "not another helper");
         let got = context(run(&t, "PostToolUse", 3.0, helper("a1", bash("ls")))).expect("its own next step");
-        assert!(got.contains("The user is writing to you") && got.contains("\nSkip YouTube, use the articles\n"), "{got}");
+        assert!(got.contains("typed in the status pane, for you alone") && got.contains("\nSkip YouTube, use the articles\n"), "{got}");
         assert_eq!(context(run(&t, "PostToolUse", 4.0, helper("a1", bash("ls")))), None, "once");
         // a step that failed delivers too; two that waited arrive together, oldest first
         send(&t, "main", "first", 5.0);
@@ -1076,7 +1076,7 @@ mod tests {
         assert!(kinds(&t).contains(&"a1:agent_stop".to_string()), "it has finished");
         // with the notice that it has finished
         let got = context(run(&t, "UserPromptSubmit", 5.0, json!({"prompt": "<task-notification>x</task-notification>"}))).unwrap();
-        assert!(got.contains("agent a1, which has finished") && got.contains("\"Research tricks\"") && got.contains("Add the cork\n---\nAnd the raiz") && got.contains("SendMessage"), "{got}");
+        assert!(got.contains("agent a1 of this session, which has finished") && got.contains(": Research tricks") && got.contains("Add the cork\n---\nAnd the raiz") && got.contains("SendMessage"), "{got}");
         assert_eq!(context(run(&t, "PostToolUse", 6.0, bash("ls"))), None, "once");
         // two messages still, each where it is now
         let s = Session::from_events("s1", &t.store.read_events("s1"));
@@ -1112,16 +1112,16 @@ mod tests {
         assert!(context(run(&t, "UserPromptSubmit", now + 3.0, json!({"prompt": "hi"}))).unwrap().contains("Third"));
     }
 
-    /// A finished helper runs no hooks. The main agent is told whose message it is and how
-    /// to pass it on, and nothing says that the helper has it.
+    /// A finished helper runs no hooks. The main agent is told whom it is for and how to
+    /// pass it on, and nothing says that the helper has it.
     #[test]
     fn a_message_for_a_finished_helper_goes_through_the_main_agent() {
         let t = t();
         let to = crate::inbox::Helper { id: "a1".into(), name: "Research backward tricks".into() };
         crate::inbox::send(&t.store, "s1", "main", Some(to), "Add the cork", 1.0).unwrap();
         let got = context(run(&t, "PostToolUse", 2.0, bash("ls"))).unwrap();
-        assert!(got.contains("\"Research backward tricks\"") && got.contains("finished") && got.contains("SendMessage") && got.contains("a1") && got.contains("\nAdd the cork\n"), "{got}");
-        assert!(!got.contains("writing to you."), "{got}");
+        assert!(got.contains(": Research backward tricks") && got.contains("finished") && got.contains("SendMessage (to: a1)") && got.contains("\nAdd the cork\n"), "{got}");
+        assert!(!got.contains("for you"), "{got}");
     }
 
     /// A turn under way with two helpers at work, and `r` pressed at 100.

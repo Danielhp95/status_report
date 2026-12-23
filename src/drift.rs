@@ -81,14 +81,20 @@ pub fn plan_as_shown(s: &Session, a: &Agent, now: f64) -> Vec<String> {
 }
 
 /// Another agent's words inside a note, a helper's name or result: their first line, cut
-/// short, with quotes that can't close those around it. So they can't pass for what the
-/// note says, or the user.
+/// short, without quotes that could close those around it. So they can't pass for what the
+/// note says.
 pub(crate) fn tame(text: &str, most: usize) -> String {
     let ends = |c: char| matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}');
-    let line = text.split(ends).map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-    let mut one = line.chars().filter(|c| !c.is_control()).map(|c| if "'\"`‘“”„‟′″".contains(c) { '’' } else { c });
-    let mut out: String = one.by_ref().take(most).collect();
-    if one.next().is_some() {
+    let line: Vec<char> = text.split(ends).map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().filter(|c| !c.is_control()).collect();
+    let letter = |i: Option<usize>| i.and_then(|i| line.get(i)).is_some_and(|c| c.is_alphanumeric());
+    let said = line.iter().enumerate().filter_map(|(i, &c)| match c {
+        // an apostrophe inside a word is no quote
+        '\'' | '’' if letter(i.checked_sub(1)) && letter(Some(i + 1)) => Some('’'),
+        '\'' | '’' | '"' | '`' | '‘' | '“' | '”' | '„' | '‟' | '«' | '»' | '′' | '″' => None,
+        c => Some(c),
+    });
+    let mut out: String = said.clone().take(most).collect();
+    if said.count() > most {
         out.pop();
         out.push('…');
     }

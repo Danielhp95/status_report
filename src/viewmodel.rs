@@ -198,7 +198,7 @@ impl ViewModel {
 pub struct MessageRow {
     pub text: String,
     pub age_s: f64,
-    /// waiting | picked_up | with_main | passed_on | unread
+    /// waiting | handed | picked_up | with_main | passed_on | unread
     pub state: String,
     /// The same, in words.
     pub says: String,
@@ -997,20 +997,32 @@ fn last_message(s: &Session, id: &str, now: f64) -> Option<(Option<f64>, Message
 
 /// The same, for the agent's row: until a while after it was picked up.
 fn marked(s: &Session, id: &str, now: f64) -> Option<MessageRow> {
-    last_message(s, id, now).filter(|(read, _)| read.is_none_or(|t| now - t < PICKED_UP_SECS)).map(|(_, m)| m)
+    last_message(s, id, now).filter(|(read, m)| m.state == "handed" || read.is_none_or(|t| now - t < PICKED_UP_SECS)).map(|(_, m)| m)
+}
+
+/// Whether the agent did anything that it began after `t`: a sign that it has read what a
+/// hook gave it then.
+fn went_on(s: &Session, id: &str, t: f64) -> bool {
+    let Some(a) = s.agents.get(id) else { return false };
+    let turn = [s.last_prompt, s.last_wake, s.last_turn_end].into_iter().filter(|_| id == MAIN);
+    let after = |x: &Option<f64>| x.is_some_and(|x| x > t);
+    // calls made side by side end one after the other
+    let step = |c: &crate::model::Command| c.began.map_or(c.ts > t + 0.5, |b| b > t);
+    [a.last_post, a.stopped].into_iter().chain(turn).any(|x| after(&x)) || a.running_cmds.iter().any(|(_, began, _)| *began > t) || a.commands.iter().rev().take(20).any(step)
 }
 
 fn message_row(s: &Session, m: &crate::model::Message, now: f64) -> MessageRow {
     let ago = |t: f64| crate::render::ago((now - t).max(0.0));
     let to = s.agents.get(&m.to);
+    let by = if m.through_main { MAIN } else { m.to.as_str() };
     let (state, says) = match m.read {
+        Some(t) if !went_on(s, by, t) => ("handed", format!("handed over {} ago, no step since", ago(t))),
         Some(t) if m.through_main => match to.and_then(|a| a.started).filter(|again| *again > t) {
             Some(again) => ("passed_on", format!("passed on: it started again {} ago", ago(again))),
             None => ("with_main", "the main agent has it, to pass on".into()),
         },
         Some(t) => ("picked_up", format!("picked up {} ago", ago(t))),
         None => {
-            let by = if m.through_main { MAIN } else { m.to.as_str() };
             let idle = by == MAIN && s.idle();
             if idle && now - m.queued > WAKES_SECS {
                 ("waiting", "it is idle and did not wake: it gets this with your next prompt there".into())
@@ -2137,15 +2149,26 @@ mod tests {
         let sent = |ts: f64, to: &str| ev(ts, to, "message", json!({"id": "m", "text": "Skip it"}));
         let read = |ts: f64, by: &str| ev(ts, by, "message_read", json!({"id": "m"}));
         assert_eq!(says(&[sent(80.0, "h1")], "h1", 90.0), is("waiting", "waiting for its next step"));
-        assert_eq!(says(&[sent(80.0, "h1"), read(85.0, "h1")], "h1", 90.0), is("picked_up", "picked up 5s ago"));
+        // handed over by a hook, and then a sign that it was read: anything begun after that
+        let step = |began: f64, ts: f64, who: &str| [ev(began, who, "command_start", json!({"id": "s", "summary": "x"})), ev(ts, who, "command", json!({"id": "s", "summary": "x", "ok": true}))];
+        let handed = [sent(80.0, "h1"), read(85.0, "h1")];
+        assert_eq!(says(&handed, "h1", 90.0), is("handed", "handed over 5s ago, no step since"));
+        assert_eq!(says(&[&handed[..], &step(84.0, 87.0, "h1")].concat(), "h1", 90.0).0, "handed", "a step made beside the one that brought it");
+        assert_eq!(says(&[&handed[..], &step(86.0, 87.0, "h1")].concat(), "h1", 90.0), is("picked_up", "picked up 5s ago"));
+        // a wake that did not come through leaves no turn behind
+        let woken = [ev(75.0, MAIN, "turn_end", json!({})), sent(80.0, MAIN), read(80.5, MAIN)];
+        assert_eq!(says(&woken, MAIN, 90.0).0, "handed");
+        assert_eq!(says(&[&woken[..], &[ev(80.6, MAIN, "prompt", json!({"auto": true}))]].concat(), MAIN, 90.0).0, "picked_up");
         assert_eq!(says(&[sent(80.0, "h1"), ev(81.0, "h1", "agent_stop", json!({}))], "h1", 90.0), is("unread", "not read: it finished first"));
         // to the main agent, idle
         assert_eq!(says(&[ev(75.0, MAIN, "turn_end", json!({})), sent(80.0, MAIN)], MAIN, 90.0), is("waiting", "waiting: it is idle, and this wakes it"));
         // through the main agent, to a helper that finished
         let pass = ev(80.0, MAIN, "message", json!({"id": "m", "text": "Skip it", "pass_to": {"id": "h2", "name": "index the corpus"}}));
         assert_eq!(says(std::slice::from_ref(&pass), "h2", 90.0), is("waiting", "waiting for the main agent, which passes it on"));
-        assert_eq!(says(&[pass.clone(), read(82.0, MAIN)], "h2", 90.0), is("with_main", "the main agent has it, to pass on"));
-        assert_eq!(says(&[pass, read(82.0, MAIN), ev(84.0, "h2", "agent_start", json!({}))], "h2", 90.0), is("passed_on", "passed on: it started again 6s ago"));
+        assert_eq!(says(&[pass.clone(), read(82.0, MAIN)], "h2", 90.0).0, "handed");
+        let steps = step(83.0, 83.5, MAIN);
+        assert_eq!(says(&[&[pass.clone(), read(82.0, MAIN)], &steps[..]].concat(), "h2", 90.0), is("with_main", "the main agent has it, to pass on"));
+        assert_eq!(says(&[&[pass, read(82.0, MAIN)], &steps[..], &[ev(84.0, "h2", "agent_start", json!({}))]].concat(), "h2", 90.0), is("passed_on", "passed on: it started again 6s ago"));
         // one that its helper did not read in time, typed long before the main agent has it
         let late = [sent(65.0, "h1"), ev(85.0, "h1", "agent_stop", json!({})), ev(86.0, MAIN, "turn_end", json!({})), ev(85.0, MAIN, "message", json!({"id": "m", "text": "Skip it", "pass_to": {"id": "h1", "name": "search lane"}}))];
         assert_eq!(says(&late, "h1", 90.0), is("waiting", "waiting for the main agent, which passes it on"));
@@ -2221,6 +2244,8 @@ mod tests {
         let m = |ts: f64, to: &str, id: &str| ev(ts, to, "message", json!({"id": id, "text": "x"}));
         assert_eq!(marks(&[], 90.0), (None, None));
         let both = [m(80.0, "h1", "a"), m(80.0, MAIN, "b"), ev(82.0, "h1", "message_read", json!({"id": "a"}))];
+        assert_eq!(marks(&both, 500.0), (Some("waiting".into()), Some("handed".into())), "for as long as there is no sign of it");
+        let both = [&both[..], &[ev(83.0, "h1", "command_start", json!({"id": "s", "summary": "x"}))]].concat();
         assert_eq!(marks(&both, 90.0), (Some("waiting".into()), Some("picked_up".into())));
         assert_eq!(marks(&both, 500.0), (Some("waiting".into()), None), "read and done with; the other still waits");
     }
