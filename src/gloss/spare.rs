@@ -37,7 +37,7 @@ impl<'a> Spare<'a> {
         let drawable = |p: &Picture| cx.gfx.draw(p, "spare", 1, 1).is_some();
         let one = |&(g, k): &(usize, Option<usize>)| vm.artifacts[g].items[k.unwrap_or(0)].picture.as_ref();
         let pictures = pictures(vm, cx.ui).filter(|p| shows("picture") && !drawn_open(&vm.artifacts[p.0], p.0, cx) && one(p).is_some_and(drawable)).collect();
-        Spare { vm, cx, pictures, bars: shows("bars"), steps: shows("steps"), drew: None }
+        Spare { vm, cx, pictures, bars: shows("bars"), steps: shows("spare"), drew: None }
     }
 
     /// As much of it as `rows` rows of `width` cells hold: a picture, the largest that leaves

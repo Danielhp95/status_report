@@ -98,8 +98,9 @@ it. `show: agents` draws them in a section apart.
 **Artifacts** are what the session made for the user to open. The hooks
 record files you send, pages you publish and pictures you upload to them,
 documents (`.md`, `.html`, `.pdf`) and pictures you write with the Write tool,
-pictures a Bash command names and has just made, and commits and merges on
-main. A picture whose name only a script knows is not seen. Post the rest:
+pictures a Bash command names as what it makes, and commits and merges on
+main. A picture that a command only reads, or that belongs to another project, is not
+listed, and one whose name only a script knows is not seen. Post the rest:
 
 ```bash
 agent-status <<'STATUS'
@@ -124,6 +125,10 @@ it), so name a file the user can open (not a folder or a script) or an
   happened ("'search lane' finished 2m ago … the plan still shows '▶ Search'").
   Fix that line: post the key it names (`done: Search`, `plan:`, `ask: -`).
   A `note:` doesn't answer it.
+- **A request that says the user pressed `r`** wants to know where you are now: post
+  your own status once, in a few short lines (`doing:`, and what changed of `plan:`,
+  `next:`, `progress:`), then go on with your work. No answer in the chat. Your
+  helpers are asked too, each for itself.
 - **At turn end the pane may hold you for one more step**, showing your
   status as it is drawn. Post what is out of date (and `state: done` or
   `waiting` when you stop). If all of it is current, don't repeat your answer
@@ -179,6 +184,9 @@ pictures after 30 minutes of work unchanged, or a new goal (they move to
 Artifacts); a watched log quiet for 10 minutes. `pin` keeps a panel up until
 you remove it.
 
+A wide pane needs no layout: from 130 columns on, the work stands beside the rest, and
+free rows show the picture being worked on, a bar per helper and the last steps.
+
 ## When the user wants the pane different
 
 The user may describe what they want the pane to show: "keep the test count
@@ -190,7 +198,7 @@ current:
 |---|---|
 | `layout: now + plan \| look; loss` | rows and columns, as above; what it names is drawn first and shrinks last |
 | `show: tests, plan` | these come first, right under the now card, in this order. A name that isn't a section is one of your own keys: it gets its own panel |
-| `hide: notes, artifacts` | these sections and panels are not drawn |
+| `hide: notes, artifacts` | these sections and panels are not drawn. `hide: spare` keeps free rows empty, `hide: picture` or `bars` leaves out one of what fills them |
 
 Sections: `progress`, `watch`, `plan`, `investigation`, `agents`,
 `artifacts`, `since` (since you looked), `notes`. The header, the NEEDS YOU

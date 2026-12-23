@@ -57,8 +57,14 @@ tmux pane opens beside the session and keeps itself current from then on:
   you, and one of them (a failure not yet fixed, else the last). `j`/`k` or the wheel
   over it opens them all, the older ones after the new, in half the pane; leaving
   the pane folds it. You have looked once you leave the pane, or send a prompt.
-- **Steps fill free rows only.** Too short a pane for everything drops them
-  first, then shortens Artifacts from its end; the plan and the now card last.
+- **Free rows are put to use**, with no layout asked for. A pane 130 columns wide or
+  more has the work beside the rest; under a column that ends early, and at the foot,
+  come the picture being worked on (what was made for you or by the main session in
+  the last 15 minutes, else the newest), a bar for each helper at work, and the last
+  steps. They only take rows nothing else needs. `hide: spare` leaves them empty,
+  `hide: picture` or `hide: bars` leaves out one.
+- **Too short a pane** for everything drops the steps under what it is doing first,
+  then shortens Artifacts from its end; the plan and the now card last.
 - **Nothing stays up on its own word.** Old panels, bars and phase lines
   retire by themselves (pictures move to Artifacts); `pin` keeps one.
 
@@ -83,12 +89,20 @@ from, so you keep typing:
 - **The footer under ARTIFACTS** says what opened, or why not: the file is gone,
   it is executable, there is no display here (SSH: `p` previews, `y` copies, and
   shift+click opens a page on your machine).
-- **Keys**, once the pane is focused: `Tab` puts a cursor on the artifacts,
-  `j`/`k` (or arrows) move it, `Esc` takes it away; `1`–`9` (drawn in the gutter)
-  pick a row, and in a set `a`/`b`/`c` its picture; `o` on a set's row shows all its
-  pictures, `za` folds or unfolds it; `?` lists the keys. Without a
-  cursor `o` (or `Enter`) opens the newest, `j`/`k` and the wheel scroll "since you looked", `g` goes to its top, `r`
-  reloads, `q` (or `Esc`) quits.
+- **`?` lists every key** and click, in a window over the pane, once the pane is
+  focused; `agent-status-view --help` prints the same list. `Tab` highlights an
+  artifact and `j`/`k` move on from there, up to the agents; `1`–`9` (drawn in the
+  gutter) pick a row, and in a set `a`/`b`/`c` its picture; `Enter` opens.
+- **Every agent has a page**: `→` and `←`, or a click on its row, open it, the main
+  session's too. It has all the agent did, step by step with the times, its plan and
+  artifacts unfolded, what it was asked to do, and its report. `j`/`k`, `Space`
+  and the wheel scroll it, `Esc` goes back.
+- **`r` asks for a fresh status**: the session and each of its helpers still at work
+  are asked at their next step (an idle session at once) to post where they are and
+  go on. The line under the header counts the answers and names who is still open, and
+  why: `asked 3 agents, 1 answered · not yet: search lane (busy: Run the tests, 40s)`.
+  On an agent's page it asks that one. An agent is asked once until it posts. A session
+  that runs an older agent-status can't be asked, and the pane says so.
 - **From any pane**, `agent-status menu PANE [CLIENT]` is a tmux menu of the same
   artifacts under the same numbers, for a key of yours:
   `bind a run-shell -b "agent-status menu '#{pane_id}' '#{client_name}'"`, then
@@ -181,7 +195,7 @@ An agent's status is the fold of its `status` patches.
 | `agent-status open [--ask\|--no-ask]` | open the pane beside this session (tmux; exits 3 outside it). Run from outside Claude Code (a tmux key) or with `--ask`, it also asks the session for a full status |
 | `agent-status show [SESSION] [-w N] [-H N] [--classic]` | print it once as plain text |
 | `agent-status snapshot [SESSION]` | the view model as JSON (for other views) |
-| `agent-status-view [SESSION]` | the live view: click an artifact to open it, right-click to preview it; `j`/`k` scroll, `g` top, `r` reload, `q` quit, `Tab` the artifacts, `?` the keys |
+| `agent-status-view [SESSION]` | the live view: click an artifact to open it, right-click to preview it; `?` lists the keys, `r` asks the agents for a fresh status |
 | `agent-status menu PANE [CLIENT]` | a tmux menu of what that window's session made; a number opens it |
 | `agent-status preview PATH…` / `--link URL` | what a right-click shows, in a tmux popup: a picture large, a text file paged read-only, any other file's details |
 | `agent-status hook <Event>` | the Claude Code hook handler; never fails |
