@@ -151,7 +151,7 @@ pub const TABLE: &[Group] = &[
             Row { binds: &[(ANY, &[c('r')], Act::Refresh)], says: "ask the agents for a fresh status; on a page, only its own" },
             Row { binds: &[(ANY, &[c('?')], Act::Help)], says: "show these keys" },
             Row { binds: &[(POPUP, &[c('?'), Press::Key(Esc), c('q'), Press::Click], Act::Help)], says: "close this list" },
-            Row { binds: &[(PANE, &[c('q')], Act::Quit), (PANE & FREE, &[Press::Key(Esc)], Act::Quit), (ANY | POPUP, &[Press::Ctrl('c')], Act::Quit)], says: "close the pane" },
+            Row { binds: &[(PANE, &[c('q')], Act::Quit), (ANY | POPUP, &[Press::Ctrl('c')], Act::Quit)], says: "close the pane" },
             Row { binds: &[(0, &[Press::Terminal("shift+drag")], Act::Copy)], says: "select text, as the pane takes the clicks" },
         ],
     },

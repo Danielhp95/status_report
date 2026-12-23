@@ -786,10 +786,11 @@ mod tests {
         assert!(fx.log[1].starts_with("preview") && fx.log[1].ends_with("back=false"), "{:?}", fx.log);
         assert!(fx.log[2].starts_with("copy /") && fx.log[2].ends_with("a.png"), "{:?}", fx.log);
         assert!(!fx.log.iter().any(|l| l == "back"), "keys never move focus");
-        // esc takes the cursor away first, then quits
+        // esc takes the cursor away, and one too many does no harm: q closes the pane
         assert_eq!(c.handle(&key(KeyCode::Esc), &vm, &hits, t0, &mut fx), Outcome::Redraw);
         assert_eq!(c.ui(t0).cursor, None);
-        assert_eq!(c.handle(&key(KeyCode::Esc), &vm, &hits, t0, &mut fx), Outcome::Quit);
+        assert_eq!(c.handle(&key(KeyCode::Esc), &vm, &hits, t0, &mut fx), Outcome::Nothing);
+        assert_eq!(c.handle(&key(KeyCode::Char('q')), &vm, &hits, t0, &mut fx), Outcome::Quit);
         // focus lost: no cursor drawn
         c.handle(&key(KeyCode::Tab), &vm, &hits, t0, &mut fx);
         c.handle(&Event::FocusLost, &vm, &hits, t0, &mut fx);
