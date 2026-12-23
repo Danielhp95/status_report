@@ -160,9 +160,17 @@ pub struct Counted {
     pub pace: Option<f64>,
 }
 
-/// The live count for the main agent's `progress: … | count: <glob>`.
-pub fn progress_count(s: &Session, meta: &Map<String, Value>, now: f64) -> Option<Counted> {
-    let pattern = crate::format::progress(s.main().text("progress")?).count?;
+pub type Counts = std::collections::HashMap<String, Counted>;
+
+/// The live counts of those at work, by agent.
+pub fn counts(s: &Session, meta: &Map<String, Value>, now: f64) -> Counts {
+    let at_work = |a: &&crate::model::Agent| a.id == crate::model::MAIN || a.running();
+    s.agents.values().filter(at_work).filter_map(|a| Some((a.id.clone(), counted(a, meta, now)?))).collect()
+}
+
+/// What an agent's `progress: … | count: <glob>` counts now.
+fn counted(a: &crate::model::Agent, meta: &Map<String, Value>, now: f64) -> Option<Counted> {
+    let pattern = crate::format::progress(a.text("progress")?).count?;
     let cwd = std::path::PathBuf::from(meta.get("cwd").and_then(Value::as_str).unwrap_or("."));
     let pattern = match pattern.strip_prefix("~/") {
         Some(rest) => format!("{}/{rest}", std::env::var("HOME").unwrap_or_default()),
@@ -265,8 +273,7 @@ pub fn view_state(store: &Store, session: &str, s: &Session, now: f64) -> ViewSt
         .and_then(|p| Some(std::sync::Arc::new(Session::from_log(p, store.events_path(p)?).0)));
     let seen_at = meta.get("seen_at").and_then(Value::as_f64);
     let watch = watch_for(s, &meta, now);
-    let counted = progress_count(s, &meta, now);
-    ViewState { now, title, seen_at, previous, watch, prefs: read_prefs(), ..Default::default() }.with_count(counted)
+    ViewState { now, title, seen_at, previous, watch, prefs: read_prefs(), ..Default::default() }.with_counts(counts(s, &meta, now))
 }
 
 /// `agent-status snapshot [SESSION]`: the view model as one line of JSON.
@@ -364,13 +371,20 @@ mod tests {
             let post = crate::format::parse(&format!("progress: 0/9 x | count: {glob}"));
             let s = Session::from_events("s", &[crate::store::Event { v: 2, ts: 1.0, session: "s".into(), agent: crate::model::MAIN.into(), kind: "status".into(), data: serde_json::to_value(post).unwrap() }]);
             let meta = Map::from_iter([("cwd".to_string(), Value::from(d.path().to_str().unwrap()))]);
-            progress_count(&s, &meta, 0.0).map(|c| (c.n, c.newest))
+            counts(&s, &meta, 0.0).remove(crate::model::MAIN).map(|c| (c.n, c.newest))
         };
         let names = |v: &[&str]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         assert_eq!(counted("clips/*.mp4"), Some((4.0, names(&["snapu", "webster", "raiz"]))));
         assert_eq!(counted("runs/*/done"), Some((2.0, names(&["lane-2", "lane-1"]))));
         assert_eq!(counted("clips/raiz.mp4"), Some((1.0, names(&["raiz.mp4"]))));
         assert_eq!(counted("none/*.mp4"), None, "the posted number stands");
+        // a helper's too, while it runs
+        let of = |agent: &str, kind: &str, data: Value| crate::store::Event { v: 2, ts: 1.0, session: "s".into(), agent: agent.into(), kind: kind.into(), data };
+        let post = serde_json::to_value(crate::format::parse("progress: 0/9 x | count: runs/*/done")).unwrap();
+        let mut evs: Vec<_> = ["h1", "h2"].into_iter().flat_map(|h| [of(h, "agent_start", serde_json::json!({})), of(h, "status", post.clone())]).collect();
+        evs.push(of("h2", "agent_stop", serde_json::json!({})));
+        let meta = Map::from_iter([("cwd".to_string(), Value::from(d.path().to_str().unwrap()))]);
+        assert_eq!(counts(&Session::from_events("s", &evs), &meta, 0.0).into_iter().map(|(id, c)| (id, c.n)).collect::<Vec<_>>(), [("h1".to_string(), 2.0)]);
     }
 
     /// Several files written at once trade places as the last one written, every second:

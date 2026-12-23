@@ -952,8 +952,8 @@ fn steps_of(a: &Agent, most: usize, now: f64) -> Vec<StepRow> {
 pub fn build(s: &Session, v: &ViewState) -> ViewModel {
     let own = v.agent.as_deref().and_then(|id| Some((id, s.of(id)?)));
     let mut vm = match &own {
-        // the counted files, the watched log and the conversation before are the main agent's
-        Some((id, of)) if *id != MAIN => pane(of, &ViewState { count: None, newest: Vec::new(), watch: None, previous: None, ..v.clone() }),
+        // the watched log and the conversation before are the main agent's
+        Some((id, of)) if *id != MAIN => pane(of, &ViewState { watch: None, previous: None, ..v.clone() }.of(id)),
         _ => pane(s, v),
     };
     vm.everyone = everyone(s, v.now);
@@ -1398,7 +1398,7 @@ fn pane(s: &Session, v: &ViewState) -> ViewModel {
                 took_s: a.stopped.map(|e| e - start),
                 steps_done: p.iter().filter(|i| i.mark == Mark::Done).count(),
                 steps_total: p.len(),
-                progress: a.text("progress").map(format::progress).and_then(counted_out_of),
+                progress: a.text("progress").map(format::progress).map(|p| format::Progress { done: v.counts.get(&a.id).map(|c| c.n).or(p.done), ..p }).and_then(counted_out_of),
                 failures: a.failing(),
                 timeline: (0..cells).map(|i| i >= c0 && i < c1).collect(),
                 result: a.stopped.and_then(|_| crate::fresh::result_of(a)),
@@ -1883,6 +1883,18 @@ mod tests {
         evs.push(st(9.0, MAIN, "artifact pick: a=/x/a.png b=/x/b.png \"which?\"\nask: A or B?"));
         evs.push(ev(10.0, MAIN, "artifact", json!({"kind": "commit", "name": "Later", "target": "beef"})));
         assert_eq!(names(&rows(&evs, None))[..3], ["pick", "Later", "Icon"]);
+    }
+
+    /// The files a helper asked to have counted (`count:`), as the main agent's.
+    #[test]
+    fn a_helpers_files_are_counted_live_too() {
+        let s = Session::from_events("s", &[st(0.0, MAIN, "doing: x"), ev(1.0, "h1", "agent_start", json!({"label": "Downloads"})), st(2.0, "h1", "doing: Downloading\nprogress: 3/29 clips | count: c/*.mp4")]);
+        let counted = crate::show::Counted { n: 12.0, newest: vec!["snapu".into()], pace: Some(4.0) };
+        let v = ViewState { now: 60.0, ..Default::default() }.with_counts([("h1".to_string(), counted)].into());
+        assert_eq!(build(&s, &v).agents[0].progress.as_ref().map(|p| (p.done, p.total, p.frac)), Some((12.0, Some(29.0), Some(12.0 / 29.0))));
+        assert_eq!(build(&s, &v).progress, None, "it isn't the main agent's");
+        let page = build(&s, &ViewState { agent: Some("h1".into()), ..v }).progress.unwrap();
+        assert_eq!((page.done, page.live, page.newest, page.eta.as_deref()), (12.0, true, vec!["snapu".to_string()], Some("~4m")));
     }
 
     #[test]

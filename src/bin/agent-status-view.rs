@@ -188,7 +188,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     let mut dirty = true;
     let mut last_draw = Instant::now();
     let mut last_fs = Instant::now() - Duration::from_secs(10);
-    let mut fs_cache: (Option<agent_status::render::WatchTail>, Option<agent_status::show::Counted>) = (None, None);
+    let mut fs_cache: (Option<agent_status::render::WatchTail>, agent_status::show::Counts) = Default::default();
     let mut prefs: Option<String> = None;
     // rows "since you looked" can scroll through, as last drawn
     let mut scroll_len = 0usize;
@@ -225,7 +225,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
             frame = frame.wrapping_add(1);
             // the file-system reads (a watched log, a counted glob) at most once a second
             if last_fs.elapsed() >= Duration::from_secs(1) || dirty {
-                fs_cache = (agent_status::show::watch_for(&w.session, &w.meta, t), agent_status::show::progress_count(&w.session, &w.meta, t));
+                fs_cache = (agent_status::show::watch_for(&w.session, &w.meta, t), agent_status::show::counts(&w.session, &w.meta, t));
                 prefs = agent_status::show::read_prefs();
                 last_fs = Instant::now();
             }
@@ -241,12 +241,13 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                 agent: ctl.page().map(str::to_string),
                 ..Default::default()
             }
-            .with_count(fs_cache.1.clone());
+            .with_counts(fs_cache.1.clone());
             if let Err(e) = terminal.draw(|f| {
                 let area = f.area();
                 if classic {
                     scroll_len = agent_status::gloss::since_len(&agent_status::viewmodel::build(&w.session, &v));
-                    render::draw(f.buffer_mut(), area, &w.session, &v, &theme)
+                    render::draw(f.buffer_mut(), area, &w.session, &v, &theme);
+                    ctl.popped(None);
                 } else {
                     let vm = agent_status::viewmodel::build(&w.session, &v);
                     scroll_len = agent_status::gloss::since_len(&vm);

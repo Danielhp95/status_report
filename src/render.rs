@@ -125,6 +125,8 @@ pub struct ViewState {
     pub newest: Vec<String>,
     /// How many of them are made a minute, by their own times.
     pub pace: Option<f64>,
+    /// The live counts of all that have one, by agent.
+    pub counts: crate::show::Counts,
     /// The agent whose page is open, by id.
     pub agent: Option<String>,
     /// The user's lasting layout (`show:` / `hide:` lines from ~/.config/agent-status/layout).
@@ -132,12 +134,15 @@ pub struct ViewState {
 }
 
 impl ViewState {
-    /// The same, with what a live count found.
-    pub fn with_count(self, c: Option<crate::show::Counted>) -> ViewState {
-        match c {
-            Some(c) => ViewState { count: Some(c.n), newest: c.newest, pace: c.pace, ..self },
-            None => self,
-        }
+    /// The same, with what the live counts found.
+    pub fn with_counts(self, counts: crate::show::Counts) -> ViewState {
+        ViewState { counts, ..self }.of(crate::model::MAIN)
+    }
+
+    /// The same as `agent` has it: its own count, if it has one.
+    pub fn of(self, agent: &str) -> ViewState {
+        let c = self.counts.get(agent).cloned();
+        ViewState { count: c.as_ref().map(|c| c.n), pace: c.as_ref().and_then(|c| c.pace), newest: c.map(|c| c.newest).unwrap_or_default(), ..self }
     }
 }
 
