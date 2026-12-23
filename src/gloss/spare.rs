@@ -241,7 +241,7 @@ mod tests {
         dir.join(name).to_string_lossy().into()
     }
     fn picture(ts: f64, agent: &str, path: &str) -> Event {
-        ev(ts, agent, "artifact", json!({"kind": "picture", "target": path, "temporary": true}))
+        ev(ts, agent, "artifact", json!({"kind": "picture", "target": path, "temporary": true, "own": true}))
     }
     const NAMES: [&str; 11] = ["Tutorials", "Follow-ups", "Player", "Status pane", "Inside tricks", "Flips", "Fulls", "Vertical kicks", "Outside", "Research", "Layouts"];
     /// `n` helpers at work, each with a plan of six, one step into it more than the last.
@@ -480,6 +480,25 @@ mod tests {
         }
         let keys = |f: &Frame| f.hits.iter().filter(|h| !h.again).cloned().collect::<Vec<Hit>>();
         assert_eq!(keys(&f), keys(&bare));
+    }
+
+    /// One that may be another project's is listed, and not drawn: neither here nor by a set
+    /// that opens because it is new.
+    #[test]
+    fn a_picture_in_doubt_is_only_listed() {
+        let d = tempfile::tempdir().unwrap();
+        let doubt = |name: &str, group: Option<&str>| ev(999.5, MAIN, "artifact", json!({"kind": "picture", "target": png(d.path(), name, 1200, 400), "temporary": true, "group": group}));
+        let shows = |more: &[Event]| {
+            let (text, frame) = draw(&at(&[&crew(3)[..], more].concat()), 110, 60);
+            (text.join("\n"), frame.placements.len())
+        };
+        let (text, drawn) = shows(&[doubt("look.png", None)]);
+        assert!(drawn == 0 && text.contains("look.png") && !text.contains("LATEST PICTURE"), "{text}");
+        let (text, drawn) = shows(&[doubt("car1.png", Some("pictures in sp")), doubt("car2.png", Some("pictures in sp"))]);
+        assert!(drawn == 0 && text.contains("pictures in sp"), "{text}");
+        // beside one that is its own, that one is drawn
+        let (text, drawn) = shows(&[picture(900.0, MAIN, &png(d.path(), "icon.png", 1200, 400)), doubt("look.png", None)]);
+        assert!(drawn == 1 && text.contains("LATEST PICTURE  icon.png"), "{text}");
     }
 
     #[test]

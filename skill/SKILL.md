@@ -114,6 +114,12 @@ question, its pictures drawn until the user replies
 (`panel NAME: options …` works too, and lands in Artifacts);
 `artifact NAME: -` removes it.
 
+A picture is drawn large, where the pane has free rows, only when it is surely
+this session's: posted, sent, uploaded to a page, written by you, or made by a
+command that names the project's own files. Any other is listed, no more, as it
+may show something else. So post the picture you are working on for the user,
+and again when it changed: `artifact icon: now=/tmp/x/icon.png "the icon so far"`.
+
 The user opens an artifact by clicking it in the pane (a right-click previews
 it), so name a file the user can open (not a folder or a script) or an
 `https://` link.
@@ -185,7 +191,8 @@ Artifacts); a watched log quiet for 10 minutes. `pin` keeps a panel up until
 you remove it.
 
 A wide pane needs no layout: from 130 columns on, the work stands beside the rest, and
-free rows show the picture being worked on, a bar per helper and the last steps.
+free rows show the picture being worked on (one you posted or sent, or made from the
+project's files), a bar per helper and the last steps.
 
 ## When the user wants the pane different
 

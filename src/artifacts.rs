@@ -32,6 +32,8 @@ pub struct Artifact {
     pub temporary: bool,
     /// Handed to the user, or named for them by an agent: not only seen by a hook.
     pub given: bool,
+    /// Surely the session's own work, not a look at something else.
+    pub own: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -218,10 +220,18 @@ fn is_picture(path: &str) -> bool {
     PICTURES.contains(&ext(path).as_str())
 }
 
-/// Picture events: one alone, several as a set.
-fn pictures(paths: Vec<String>, set: String) -> Vec<Value> {
+/// Picture events, each with whether it is surely the session's own: one alone, several as a
+/// set.
+fn pictures(paths: Vec<(String, bool)>, set: String) -> Vec<Value> {
     let group = (paths.len() > 1).then_some(set);
-    paths.into_iter().map(|p| event(ArtKind::Picture, basename(&p), p, None, group.clone())).collect()
+    paths.into_iter().map(|(p, own)| marked(event(ArtKind::Picture, basename(&p), p, None, group.clone()), own)).collect()
+}
+
+fn marked(mut event: Value, own: bool) -> Value {
+    if own {
+        event["own"] = Value::Bool(true);
+    }
+    event
 }
 
 /// What a picture can be a picture of: other pictures, videos, pages.
@@ -273,36 +283,93 @@ fn written(file: &Path, took: Option<f64>) -> bool {
     std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|e| e < since)))
 }
 
+/// A path without `.` and `..`.
+fn plain(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::ParentDir => drop(out.pop()),
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `NAME=value`, a command by itself: a folder's name for those after it.
+fn assigned(command: &str) -> Option<(&str, &str)> {
+    let line = command.trim();
+    let (name, value) = line.strip_prefix("export ").unwrap_or(line).trim_start().split_once('=')?;
+    let value = value.trim_matches(['"', '\'']);
+    let is_name = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    (is_name && !value.is_empty() && !value.contains([' ', '\t', '(', '`'])).then_some((name, value))
+}
+
+/// One command of a line: whether it can make a file, the pictures, videos and pages it
+/// shows or makes, every other path it names, and whether it names an address.
+struct Part {
+    makes: bool,
+    files: Vec<PathBuf>,
+    paths: Vec<PathBuf>,
+    address: bool,
+}
+
 /// The pictures a shell command names and has `written` (`magick a.svg out.png`), but for
 /// looks at another project. One whose name only its script knows is not seen.
 fn pictures_made(cmd: &str, cwd: Option<&str>, written: &dyn Fn(&Path) -> bool) -> Vec<Value> {
     let own = PathBuf::from(cwd.unwrap_or("/"));
     let mut dir = own.clone();
-    // for each command of the line: whether it can make a file, and the files it shows or makes
-    let mut parts: Vec<(bool, Vec<PathBuf>)> = Vec::new();
+    let mut names: Vec<(&str, &str)> = Vec::new();
+    let mut parts: Vec<Part> = Vec::new();
     for seg in commands(cmd) {
-        let words: Vec<&str> = seg.split([' ', '\t', '=', '>', '"', '\'', '(', ')', ',']).filter(|w| !w.is_empty()).collect();
-        if let ["cd", d, ..] = words.as_slice() {
-            dir = dir.join(crate::panel::expand_home(d));
-            continue;
+        let whole = |w: &str| names.iter().rev().fold(w.to_string(), |w, (n, v)| w.replace(&format!("${{{n}}}"), v).replace(&format!("${n}/"), &format!("{v}/")));
+        let words: Vec<String> = seg.split([' ', '\t', '=', '>', '"', '\'', '(', ')', ',']).filter(|w| !w.is_empty()).map(whole).collect();
+        let at = |w: &str| plain(&dir.join(crate::panel::expand_home(w)));
+        let mut part = Part { makes: !words.first().is_some_and(|w| ONLY_NAMES.contains(&w.as_str())), files: Vec::new(), paths: Vec::new(), address: false };
+        for w in words.iter().map(|w| w.strip_prefix("file://").unwrap_or(w)) {
+            if w.contains("://") {
+                part.address = true;
+            } else if SHOWN.contains(&ext(w).as_str()) {
+                part.files.push(at(w));
+            } else if w.contains(['/', '.']) && !w.starts_with('-') {
+                part.paths.push(at(w));
+            }
         }
-        let files = words.iter().map(|w| w.strip_prefix("file://").unwrap_or(w)).filter(|w| SHOWN.contains(&ext(w).as_str()) && !w.contains("://"));
-        parts.push((!words.first().is_some_and(|w| ONLY_NAMES.contains(w)), files.map(|w| dir.join(crate::panel::expand_home(w))).collect()));
+        if let [cd, d, ..] = words.as_slice()
+            && cd == "cd"
+        {
+            dir = at(d);
+            part.makes = false;
+        }
+        parts.push(part);
+        names.extend(assigned(seg));
     }
-    let (mut made, mut looks): (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
-    for p in parts.iter().flat_map(|(_, files)| files) {
-        if made.contains(p) || looks.contains(p) || !is_picture(&p.to_string_lossy()) || !written(p) {
+    let mut made: Vec<(PathBuf, bool)> = Vec::new();
+    let mut looks: Vec<PathBuf> = Vec::new();
+    // whether the line names anything of another project
+    let mut theirs: Option<bool> = None;
+    for p in parts.iter().flat_map(|p| &p.files) {
+        if made.iter().any(|m| m.0 == *p) || looks.contains(p) || !is_picture(&p.to_string_lossy()) || !written(p) {
             continue;
         }
         // the first command that names it and can have made it, and what else that one names
-        let from = parts.iter().find(|(makes, files)| *makes && files.contains(p)).map_or(&[][..], |(_, files)| files);
+        let by = parts.iter().find(|x| x.makes && x.files.contains(p));
+        let from = by.map_or(&[][..], |x| &x.files);
         let (seen, from): (Vec<_>, Vec<_>) = from.iter().filter(|f| *f != p).cloned().partition(|f| looks.contains(f));
         let look = if from.is_empty() { !seen.is_empty() } else { is_look(p, &from, &own) };
-        if look { &mut looks } else { &mut made }.push(p.clone());
+        if look && !ours(p, &own) {
+            looks.push(p.clone());
+            continue;
+        }
+        let mine = |f: &PathBuf| made.iter().find(|m| m.0 == *f).map_or_else(|| ours(f, &own), |m| m.1);
+        let shown = seen.is_empty() && from.iter().all(mine) && by.is_none_or(|x| !x.address);
+        let sign = || ours(p, &own) || !from.is_empty() || by.is_some_and(|x| x.paths.iter().any(|f| f.is_file() && ours(f, &own)));
+        let foreign = || parts.iter().any(|x| x.files.iter().chain(&x.paths).any(|f| elsewhere(f, &own)));
+        let sure = shown && sign() && !*theirs.get_or_insert_with(foreign);
+        made.push((p.clone(), sure));
     }
-    let found: Vec<String> = made.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-    let folder = made.first().and_then(|p| p.parent()).map(|d| basename(&d.to_string_lossy())).unwrap_or_default();
-    pictures(found, format!("pictures in {folder}"))
+    let folder = made.first().and_then(|p| p.0.parent()).map(|d| basename(&d.to_string_lossy())).unwrap_or_default();
+    pictures(made.into_iter().map(|(p, own)| (p.to_string_lossy().into_owned(), own)).collect(), format!("pictures in {folder}"))
 }
 
 /// A temporary picture made only from what another project has to show is a look at that
@@ -311,9 +378,17 @@ fn is_look(made: &Path, from: &[PathBuf], own: &Path) -> bool {
     temporary(&made.to_string_lossy()) && !from.is_empty() && from.iter().all(|f| elsewhere(f, own))
 }
 
+/// Whether a file or folder is part of another project than the one at `own`.
 fn elsewhere(file: &Path, own: &Path) -> bool {
-    let theirs = file.parent().and_then(project_of);
-    theirs.is_some_and(|t| !file.starts_with(own) && !own.starts_with(&t) && project_of(own) != Some(t))
+    project_of(file).is_some_and(|t| !file.starts_with(own) && !own.starts_with(&t) && project_of(own) != Some(t))
+}
+
+/// Whether a file is in the session's own project: the one `own` is in, or that folder with
+/// all it holds, but for the user's whole home.
+fn ours(file: &Path, own: &Path) -> bool {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let folder = file.starts_with(own) && !temporary(&own.to_string_lossy()) && !Path::new(&home).starts_with(own);
+    file.parent().is_some_and(Path::exists) && (folder || project_of(own).is_some_and(|p| project_of(file) == Some(p)))
 }
 
 /// The folder of the git project `dir` is in: the main one, for a linked working copy.
@@ -344,7 +419,9 @@ pub fn from_tool(tool: &str, input: &Value, response: &Value, took: Option<f64>,
         "Write" => {
             let Some(p) = s(input, "file_path") else { return Vec::new() };
             if is_picture(p) {
-                vec![event(ArtKind::Picture, basename(p), p.to_string(), None, None)]
+                // its own drawing
+                let own = !elsewhere(Path::new(p), Path::new(cwd.unwrap_or("/")));
+                vec![marked(event(ArtKind::Picture, basename(p), p.to_string(), None, None), own)]
             } else if is_document(p) {
                 vec![event(ArtKind::Doc, basename(p), p.to_string(), None, None)]
             } else {
@@ -358,7 +435,7 @@ pub fn from_tool(tool: &str, input: &Value, response: &Value, took: Option<f64>,
         // pictures sent to a page: the local files
         t if t.ends_with("__upload_asset") => {
             let files = input.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-            let pics = files.iter().filter_map(|f| s(f, "path")).filter(|p| p.starts_with('/') && is_picture(p)).map(str::to_string).collect();
+            let pics = files.iter().filter_map(|f| s(f, "path")).filter(|p| p.starts_with('/') && is_picture(p)).map(|p| (p.to_string(), true)).collect();
             let page = s(input, "slug").map(|sl| sl.split('-').next().unwrap_or(sl));
             pictures(pics, page.map_or("uploaded".into(), |p| format!("uploaded to page {p}")))
         }
@@ -404,6 +481,7 @@ pub fn from_event(ts: f64, agent: &str, d: &Value) -> Option<Artifact> {
         what: s(d, "what").map(str::to_string),
         group: s(d, "group").map(str::to_string),
         given: kind == ArtKind::Sent,
+        own: kind == ArtKind::Sent || d.get("own").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
@@ -431,6 +509,7 @@ pub fn from_post(ts: f64, agent: &str, p: &crate::format::PostedArtifact) -> (Ve
         group: p.group.clone(),
         temporary: temporary(target),
         given: true,
+        own: true,
     };
     let set = p.group.is_some() && (text.contains('"') || text.split_whitespace().filter(|w| w.contains('=')).count() >= 1);
     if set {
@@ -471,6 +550,8 @@ pub fn add(list: &mut Vec<Artifact>, mut a: Artifact) {
         if a.group.is_none() && (old.given || !a.given) {
             a.group = old.group;
         }
+        // written again it is what the last command made of it, but one they were given stays
+        a.own |= old.given;
         a.given |= old.given;
     }
     list.push(a);
@@ -509,6 +590,7 @@ pub fn groups(s: &Session) -> Vec<Group> {
                     what: None,
                     group: Some(id.clone()),
                     given: true,
+                    own: true,
                 })
                 .collect();
             out.push(Group { name: id, title: spec.title.clone(), items, pinned: spec.pin });
@@ -680,30 +762,86 @@ mod tests {
         assert!(bash("python3 draw.py").is_empty());
     }
 
-    /// A sheet of another project's screenshots, made to look at them, is nothing the
-    /// session made; what it really made stays, whatever it made it from.
-    #[test]
-    fn a_look_at_another_projects_pictures_is_not_recorded() {
+    /// The session's project `mine`, another one, `other`, and a scratch folder.
+    fn two_projects() -> tempfile::TempDir {
         // what is temporary is told by its place, wherever this build keeps its own
         let d = tempfile::tempdir_in("/tmp").unwrap();
         let at = |p: &str| d.path().join(p);
         for p in ["other/.git", "mine/.git", "scratch"] {
             std::fs::create_dir_all(at(p)).unwrap();
         }
-        for p in ["other/shots/phone.png", "other/shots/card.png", "other/demo.mp4", "mine/docs/own.png", "loose/photo.png"] {
+        for p in ["other/shots/phone.png", "other/shots/card.png", "other/demo.mp4", "other/tools/draw.py", "mine/docs/own.png", "mine/tools/draw.py", "loose/photo.png", "scratch/sheet.py"] {
             written(&at(p), 9000);
         }
         // a second working copy of this project, beside it
         written(&at("copy/shot.png"), 9000);
         std::fs::write(at("copy/.git"), format!("gitdir: {}\n", at("mine/.git/worktrees/copy").display())).unwrap();
-        let run = |c: &str, out: &[&str]| {
-            for o in out {
-                written(&at("scratch").join(o), 0);
-            }
-            let c = c.replace("@", &format!("{}/", d.path().display()));
-            let made = from_tool("Bash", &json!({"command": format!("cd {}; {c}", at("scratch").display())}), &Value::Null, Some(1.0), at("mine").to_str(), &no_git);
-            names(&made)
-        };
+        d
+    }
+
+    /// The pictures listed after `c`, run in the scratch folder, wrote `out`; `@` is the
+    /// folder that holds them all. With each, whether it is surely the session's own.
+    fn listed(d: &tempfile::TempDir, c: &str, out: &[&str]) -> Vec<(String, bool)> {
+        let scratch = d.path().join("scratch");
+        for o in out {
+            written(&scratch.join(o), 0);
+        }
+        let c = c.replace("@", &format!("{}/", d.path().display()));
+        let made = from_tool("Bash", &json!({"command": format!("cd {}; {c}", scratch.display())}), &Value::Null, Some(1.0), d.path().join("mine").to_str(), &no_git);
+        made.iter().map(|x| (x["name"].as_str().unwrap().to_string(), x["own"] == json!(true))).collect()
+    }
+
+    /// The pane draws large what is surely the session's own: made by a command that names a
+    /// file of its project, and nothing from elsewhere. In doubt it is only listed.
+    #[test]
+    fn a_picture_is_the_sessions_own_only_when_its_command_shows_it() {
+        let d = two_projects();
+        for (c, out) in [
+            ("magick @mine/docs/own.png a.png", vec!["a.png"]),
+            ("magick @copy/shot.png a.png", vec!["a.png"]),
+            ("D=@mine/docs; magick $D/own.png ${D}/own.png +append a.png", vec!["a.png"]),
+            ("cd @mine && python3 tools/draw.py --out @scratch/a.png", vec!["a.png"]),
+            ("magick @mine/docs/own.png a.png && magick a.png -resize 50% b.png", vec!["a.png", "b.png"]),
+            ("magick @mine/docs/own.png -resize 50% ../mine/docs/new.png", vec!["../mine/docs/new.png"]),
+            ("shot > ../mine/docs/new.png", vec!["../mine/docs/new.png"]),
+        ] {
+            assert_eq!(listed(&d, c, &out), out.iter().map(|o| (basename(o), true)).collect::<Vec<_>>(), "{c}");
+        }
+        for (c, out) in [
+            ("shot > a.png", "a.png"),
+            ("python3 sheet.py a.png", "a.png"),
+            ("python3 - <<'E'\nfrom PIL import Image\nim = Image.open('@other/shots/card.png')\nim.save('a.png')\nE", "a.png"),
+            ("git -C @other show HEAD:shots/card.png > a.png", "a.png"),
+            ("chromium --headless --screenshot=a.png http://localhost:8080", "a.png"),
+            ("node @mine/tools/draw.py http://localhost:8080 a.png", "a.png"),
+            ("adb exec-out screencap -p > a.png", "a.png"),
+            ("adb install @mine/docs/own.png; adb exec-out screencap -p > a.png", "a.png"),
+            ("magick @mine/docs/own.png @other/shots/card.png +append a.png", "a.png"),
+            ("O=@other; magick @mine/docs/own.png $O/shots/card.png +append a.png", "a.png"),
+            ("magick @mine/docs/own.png $SHOTS/card.png +append a.png", "a.png"),
+            ("magick @loose/photo.png a.png", "a.png"),
+            ("python3 @other/tools/draw.py --out a.png", "a.png"),
+            ("cp @other/shots/card.png ../mine/docs/new.png", "../mine/docs/new.png"),
+        ] {
+            assert_eq!(listed(&d, c, &[out]), [(basename(out), false)], "{c}");
+        }
+        // a script that opens another project's is one command with all its lines
+        let mixed = "python3 - <<'E'\nImage.open('@other/shots/card.png').paste(Image.open('@mine/docs/own.png')).save('a.png')\nE";
+        assert_eq!(listed(&d, mixed, &["a.png"]), [("a.png".to_string(), false)]);
+        // what the agent draws itself, and what it puts on a page
+        let write = |p: String| made("Write", &json!({"file_path": p}), &Value::Null, d.path().join("mine").to_str(), &no_git)[0]["own"] == json!(true);
+        let at = |p: &str| d.path().join(p).to_string_lossy().into_owned();
+        assert!(write(at("scratch/icon.svg")) && write(at("mine/icon.svg")) && !write(at("other/icon.svg")));
+        assert_eq!(made("mcp__x__upload_asset", &json!({"files": [{"path": "/tmp/a.png"}]}), &Value::Null, None, &no_git)[0]["own"], json!(true));
+    }
+
+    /// A sheet of another project's screenshots, made to look at them, is nothing the
+    /// session made; what it really made stays, whatever it made it from.
+    #[test]
+    fn a_look_at_another_projects_pictures_is_not_recorded() {
+        let d = two_projects();
+        let at = |p: &str| d.path().join(p);
+        let run = |c: &str, out: &[&str]| listed(&d, c, out).into_iter().map(|x| x.0).collect::<Vec<_>>();
         // as it happened: two of its screenshots side by side, one made smaller, and then listed
         let sheets = "ffmpeg -v error -y -i @other/shots/phone.png -i @other/shots/card.png -filter_complex \"[0]scale=-1:1100[a];[1]scale=-1:1100[b];[a][b]hstack\" car1.png; ffmpeg -i @other/shots/card.png -vf scale=1200:-1 car2.png; ls -la car1.png car2.png";
         assert!(run(sheets, &["car1.png", "car2.png"]).is_empty());
@@ -714,6 +852,9 @@ mod tests {
             ("ffmpeg -i @other/demo.mp4 -frames 1 frame.png", "frame.png"),
             ("chrome --headless --screenshot=page.png file://@other/index.html", "page.png"),
             ("rm -f a.png; cp @other/shots/card.png a.png", "a.png"),
+            ("S=@other/shots; magick $S/card.png a.png", "a.png"),
+            ("export S=\"@other/shots\"\nmagick ${S}/card.png a.png", "a.png"),
+            ("magick ../other/shots/card.png a.png", "a.png"),
         ] {
             assert!(run(c, &[out]).is_empty(), "{c}");
         }

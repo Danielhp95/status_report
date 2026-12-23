@@ -640,10 +640,12 @@ fn short_target(s: &str) -> String {
 }
 
 /// An older set is its one line, unless a question about it is still up: its pictures were
-/// seen; a click on it turns that round. One whose pictures are drawn elsewhere is too.
+/// seen; a click on it turns that round. One whose pictures are drawn elsewhere is too, and
+/// one with pictures that may be another project's.
 fn set_open(g: &crate::viewmodel::ArtifactGroupRow, gi: usize, cx: &Cx) -> bool {
     let by_hand = cx.ui.open.contains(&g.name);
-    !cx.ui.closed.contains(&g.name) && (by_hand || (g.new || g.asked || g.pinned) && cx.elsewhere != Some(gi))
+    let sure = || g.items.iter().all(|i| i.own || i.picture.is_none());
+    !cx.ui.closed.contains(&g.name) && (by_hand || (g.new || g.asked || g.pinned) && cx.elsewhere != Some(gi) && sure())
 }
 
 /// Whether the artifacts draw this set's pictures under its row.

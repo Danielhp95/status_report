@@ -174,7 +174,8 @@ impl ViewModel {
     /// main agent has one to show.
     pub fn pictures(&self) -> Vec<(usize, Option<usize>)> {
         let shown = |path: &str| self.panels.iter().filter(|p| !self.layout.hide.contains(&p.id)).flat_map(|p| &p.images).any(|i| i.path == path);
-        let drawable = |i: &ArtifactRow| i.picture.is_some() && !shown(&i.target);
+        // one that may be another project's is listed, no more
+        let drawable = |i: &ArtifactRow| i.own && i.picture.is_some() && !shown(&i.target);
         let mut all: Vec<(u8, f64, usize, Option<usize>)> = Vec::new();
         for (gi, g) in self.artifacts.iter().enumerate() {
             let rank = |own: bool, age: f64| if own && age < AT_IT_SECS { 1 } else { 2 };
@@ -236,6 +237,8 @@ pub struct ArtifactRow {
     pub who: String,
     /// Handed to the user, or named for them by an agent.
     pub given: bool,
+    /// Surely the session's own work: the only pictures the pane draws unasked.
+    pub own: bool,
     pub age_s: f64,
     pub new: bool,
     pub temporary: bool,
@@ -791,6 +794,7 @@ fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f6
                 what: None,
                 group: None,
                 given: true,
+                own: true,
             })
             .collect();
         if !items.is_empty() {
@@ -847,6 +851,7 @@ fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f6
                         what: a.what.clone(),
                         who: maker(a),
                         given: a.given,
+                        own: a.own,
                         age_s: (now - a.ts).max(0.0),
                         new: is_new(a.ts),
                         temporary: a.temporary,
@@ -1909,7 +1914,7 @@ mod tests {
             png(d.path(), &format!("{n}.png"));
         }
         let path = |n: &str| d.path().join(n).to_string_lossy().into_owned();
-        let made = |ts: f64, agent: &str, kind: &str, n: &str| ev(ts, agent, "artifact", json!({"kind": kind, "target": path(n), "temporary": true}));
+        let made = |ts: f64, agent: &str, kind: &str, n: &str| ev(ts, agent, "artifact", json!({"kind": kind, "target": path(n), "temporary": true, "own": true}));
         let base = [ev(0.0, MAIN, "prompt", json!({})), ev(0.1, "h1", "agent_start", json!({"label": "Check"})), ev(0.2, "h2", "agent_start", json!({"label": "Graph"}))];
         // what is drawn of a set to choose from is all of it
         let at = |more: &[Event]| {
@@ -1918,6 +1923,8 @@ mod tests {
             vm.pictures().into_iter().map(name).collect::<Vec<_>>()
         };
         assert!(at(&[]).is_empty());
+        // maybe another project's
+        assert!(at(&[ev(1990.0, MAIN, "artifact", json!({"kind": "picture", "target": path("icon.png"), "temporary": true}))]).is_empty());
         // the main agent's from a while ago, before what a helper has just checked
         assert_eq!(at(&[made(1600.0, MAIN, "picture", "icon.png"), made(1990.0, "h1", "picture", "frame.png")]), ["icon.png", "frame.png"]);
         // long ago is not now: then whoever's is newest
@@ -1930,7 +1937,7 @@ mod tests {
         assert_eq!(at(&[st(100.0, MAIN, &format!("{pick}\nask: A or B?")), made(1990.0, MAIN, "picture", "icon.png")]), ["pick", "icon.png"]);
         assert_eq!(at(&[st(1500.0, MAIN, &pick), made(1990.0, MAIN, "picture", "icon.png")]), ["icon.png", "pick"]);
         // of a folder's set, one picture at a time; what can't be drawn is left out
-        let folder = |n: &str, ts: f64| ev(ts, MAIN, "artifact", json!({"kind": "picture", "target": path(n), "temporary": true, "group": "pictures in x"}));
+        let folder = |n: &str, ts: f64| ev(ts, MAIN, "artifact", json!({"kind": "picture", "target": path(n), "temporary": true, "own": true, "group": "pictures in x"}));
         assert_eq!(at(&[folder("a.png", 1990.0), folder("b.png", 1990.0), folder("gone.png", 1991.0), folder("b.jpg", 1991.0)]), ["b.png", "a.png"]);
         // drawn in a panel already
         let vm = build(&Session::from_events("s", &[&base[..], &[st(1700.0, MAIN, &format!("panel look: image {}", path("icon.png"))), made(1990.0, MAIN, "picture", "icon.png"), made(1980.0, MAIN, "picture", "old.png")]].concat()), &ViewState { now: 2000.0, ..Default::default() });
