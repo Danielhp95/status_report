@@ -233,7 +233,9 @@ fn split_key(line: &str) -> Option<(String, String)> {
         return None;
     }
     let (k, v) = line.split_once(':')?;
-    if !is_key(k) {
+    // `artifact NAME: -` takes back what is listed, whatever a hook or a file named it
+    let taken_back = v.trim() == "-" && k.get(..9).is_some_and(|a| a.eq_ignore_ascii_case("artifact "));
+    if !is_key(k) && !taken_back {
         return None;
     }
     // "https://..." is not a key line

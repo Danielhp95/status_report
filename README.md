@@ -4,38 +4,44 @@ A live status pane for Claude Code sessions. Say "report status" once, and a
 tmux pane opens beside the session and keeps itself current from then on:
 
 ```
- ⠼ WORKING  caracole  4m        1 helper · last step 3s         posted 12s ago
+ ⠼ WORKING   songbook  21m           1 helper · last step 30s            posted 2m ago
 
-╭─ now ──────────────────────────────────────────────────────────────────────────────╮
+╭─ now ─────────────────────────────────────────────────────────── for 2m · 3 steps ─╮
 │ ◎ Add search and a keys histogram to songbook                                      │
 │ ▶ Reviewing the keys helper's work                                                 │
+│   ⧗ Compare the counts with the old report                                     11s │
+│   ✓ Try the histogram on three songbooks                                        6s │
+│   ✓ Run the keys tests                                                         14s │
+│   ✓ Read keys.py, README.md                                                        │
 │   next → run all tests and try the commands                                        │
 ╰────────────────────────────────────────────────────────────────────────────────────╯
 
-▌ WORK  ▰▰▱▱ 2/4   touched 6m ago · 1 helper finished since             ● 1   ✓ 1 new
-  ✓ 2 done · last: Map the songbook commands
-  ◐ Keys histogram                              finished 1m ago, not yet confirmed
-  ╰─ ✓ keys + README                                                 new · took 3m
+▌ WORK  ▰▰▱▱▱ 2/5   touched 21m ago · 1 helper finished since            ● 1   ✓ 1 new
+  ✓ 2 done · last: Map the songbook commands                                   21m ago
+  ◐ Keys histogram                                  finished 1m ago, not yet confirmed
+  ╰─ ✓ keys + README                                                     new · took 5m
        5 tests pass; README updated
   ▶ Search command
-  ╰─ ● search lane                                                       2/3    4m
+  ╰─ ● search lane                                                           2/3    4m
        Checking real queries for false positives
+       ⧗ Search all 212 songs for each query                                       22s
+       ✓ Collect 40 real queries from the notes                                     9s
   ○ Review and run all tests
 
 ▌ ARTIFACTS  2 · 1 new
- 1• commit  4f2a91c  feat: keys histogram                             keys + README     1m
- 2  doc     ~/songbook/docs/search.md  the search design              main             12m
+ 1• commit  4f2a91c  feat: keys histogram                      keys + README      1m
+ 2  doc     search.md  ~/songbook/docs                         main              12m
 
-▌ SINCE YOU LOOKED  3
-      1m  ✓ keys + README: 5 tests pass; README updated
-      4m  ◆ fuzzy matching over exact titles
-      6m  ✓ Map the songbook commands
+▌ SINCE YOU LOOKED  1 new · 2 earlier  j/k
+    1m  ✓ keys + README: 5 tests pass; README updated
 ```
 
 - **The frame is fixed.** At the top is the state and the pulse (how many
   agents are at work, how long since the last step, a failure until it is
   fixed), then the situation: goal, what the agent is doing now, what's next,
-  and the one loud state, NEEDS YOU.
+  and the one loud state, NEEDS YOU. Under what it says it is doing are its last
+  steps, each with its time, and in the border for how long it has said so and
+  how many steps it took since: they go on when the words fall behind.
 - **In the middle** is the plan, each item with what backs it: a helper's
   progress while it works on it, and "finished, not yet confirmed" (◐) once
   it ends and before the agent ticks it. Each helper hangs under its item, or
@@ -43,11 +49,16 @@ tmux pane opens beside the session and keeps itself current from then on:
   a build with): `●` running, `○` waiting, `?` asks you, `✗` failed, `✓`
   finished and new to you; failures first, totals in the title. A short pane
   folds the least pressing rows into a count. `show: agents` gives the helpers
-  a section of their own. Then panels the agent declared, and **Artifacts**:
-  what the session made for you to open.
-- **At the bottom** is **since you looked**: notes, decisions, items done,
-  helpers' results, failures, merges. It empties when you focus the pane or
-  send a prompt; `j`/`k` scroll the older ones.
+  a section of their own. An item in progress says for how long, and a running
+  helper what it says it is doing and its last two steps. Then panels the agent
+  declared, and **Artifacts**: what the session made for you to open.
+- **At the bottom**, in two rows at most, is **since you looked**: how many
+  notes, decisions, items done, helpers' results, failures and merges are new to
+  you, and one of them (a failure not yet fixed, else the last). `j`/`k` or the wheel
+  over it opens them all, the older ones after the new, in half the pane; leaving
+  the pane folds it. You have looked once you leave the pane, or send a prompt.
+- **Steps fill free rows only.** Too short a pane for everything drops them
+  first, then shortens Artifacts from its end; the plan and the now card last.
 - **Nothing stays up on its own word.** Old panels, bars and phase lines
   retire by themselves (pictures move to Artifacts); `pin` keeps one.
 

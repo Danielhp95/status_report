@@ -3,10 +3,13 @@
 //! progress bar, accent-ruled section titles, generous padding.
 
 use crate::render::{Theme, ago, clean, fit, line_width, sparkline, w, wrap};
+mod page;
 mod panels;
+mod spare;
 mod tree;
 
 use crate::graphics::{Graphics, Placement, TextOnly};
+pub use page::Place;
 use panels::panel;
 use crate::viewmodel::{Cmd, ViewModel};
 use ratatui::buffer::Buffer;
@@ -17,6 +20,7 @@ use std::ops::Range;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+#[derive(Clone, Default)]
 struct Block {
     lines: Vec<Line<'static>>,
     /// Lines that must stay (a card's borders count).
@@ -24,14 +28,67 @@ struct Block {
     /// Lower is dropped first when space is short.
     keep: u8,
     fill: bool,
-    /// What it shrinks to in one step when space is short (Artifacts to its count line,
-    /// for one), before lines are cut.
-    shed: Option<Vec<Line<'static>>>,
+    /// A list (Artifacts) draws itself again in fewer rows, whole entries from its top.
+    list: Option<List>,
     /// A tree draws itself again in fewer rows, folding what matters least into counts.
     tree: Option<tree::Tree>,
+    /// Columns draw themselves again in fewer rows, each shrinking as a pane of its own would.
+    cols: Vec<Column>,
     /// What a click on its cells opens: (line, columns, artifact), kept in step with
     /// `lines` through every shrink step.
-    hits: Vec<(usize, Range<usize>, HitTarget)>,
+    hits: Vec<BlockHit>,
+    /// The same for what was drawn in rows nothing else needed.
+    spare: Vec<BlockHit>,
+}
+
+type BlockHit = (usize, Range<usize>, HitTarget);
+
+/// Rows, and what a click on them opens.
+type Rows = (Vec<Line<'static>>, Vec<BlockHit>);
+
+/// Sections one under another, beside other columns.
+#[derive(Clone)]
+struct Column {
+    width: usize,
+    blocks: Vec<Block>,
+}
+
+/// Cells between two columns.
+const GAP: usize = 1;
+
+impl Column {
+    /// In at most `rows` rows, with no blank one at its end.
+    fn drawn(&self, rows: usize, t: &Theme) -> Rows {
+        let mut blocks = self.blocks.clone();
+        shrink(&mut blocks, rows, t);
+        let (mut lines, mut hits) = (Vec::new(), Vec::new());
+        for b in blocks {
+            hits.extend(b.hits.into_iter().map(|(r, c, h)| (r + lines.len(), c, h)));
+            lines.extend(b.lines);
+        }
+        lines.truncate(rows);
+        while lines.last().is_some_and(|l| line_width(l) == 0) {
+            lines.pop();
+        }
+        hits.retain(|h: &BlockHit| h.0 < lines.len());
+        (lines, hits)
+    }
+}
+
+/// Columns side by side, each in at most `rows` rows.
+fn side_by_side(cols: &[Column], rows: usize, t: &Theme) -> Rows {
+    beside(cols, cols.iter().map(|c| c.drawn(rows, t)).collect())
+}
+
+/// What each column has, put side by side.
+fn beside(cols: &[Column], drawn: Vec<Rows>) -> Rows {
+    let (mut x, mut hits, mut lines) = (0, Vec::new(), Vec::new());
+    for (c, (ls, hs)) in cols.iter().zip(drawn) {
+        hits.extend(hs.into_iter().map(|(r, k, h)| (r, x + k.start.min(c.width)..x + k.end.min(c.width), h)));
+        lines.push((ls, c.width));
+        x += c.width + GAP;
+    }
+    (join(lines, GAP), hits)
 }
 
 impl Block {
@@ -42,20 +99,82 @@ impl Block {
     }
 }
 
-/// An artifact on screen: its set in `vm.artifacts`, and the item, or None for a set's
-/// own row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct HitTarget {
-    pub group: usize,
-    pub item: Option<usize>,
+/// Entries one under another, below a title.
+#[derive(Clone)]
+struct List {
+    lines: Vec<Line<'static>>,
+    hits: Vec<BlockHit>,
+    /// The line each entry starts at, and the one after the last.
+    at: Vec<usize>,
+    /// How many entries there are, drawn or not.
+    all: usize,
 }
 
-/// The cells of one row that stand for an artifact.
+impl List {
+    /// In at most `rows` lines, or its title's: as many entries as fit, then how many more
+    /// there are. What an open entry shows below its own row goes before that row does.
+    fn fitted(mut self, rows: usize, dim: Style) -> (Vec<Line<'static>>, Vec<BlockHit>) {
+        let n = self.at.len() - 1;
+        let shown = loop {
+            let open = (0..n).rev().find(|i| self.at[i + 1] - self.at[*i] > 1);
+            let fits = |k: &usize| self.at[*k] + usize::from(*k > 0 && *k < self.all) <= rows;
+            match ((open.map_or(0, |o| o + 1)..=n).rev().find(fits), open) {
+                (Some(k), _) => break k,
+                (None, None) => break 0,
+                (None, Some(o)) => {
+                    let (from, to) = (self.at[o] + 1, self.at[o + 1]);
+                    self.lines.drain(from..to);
+                    self.hits.retain(|h| !(from..to).contains(&h.0));
+                    self.hits.iter_mut().filter(|h| h.0 >= to).for_each(|h| h.0 -= to - from);
+                    self.at[o + 1..].iter_mut().for_each(|x| *x -= to - from);
+                }
+            }
+        };
+        let end = self.at[shown];
+        self.lines.truncate(end);
+        self.hits.retain(|h| h.0 < end);
+        if shown > 0 && shown < self.all {
+            self.lines.push(Line::from(Span::styled(format!("  … {} more", self.all - shown), dim)));
+        }
+        (self.lines, self.hits)
+    }
+}
+
+/// What cells on screen stand for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HitTarget {
+    /// An artifact: its set in `vm.artifacts`, and the item, or None for a set's own row.
+    Artifact { group: usize, item: Option<usize> },
+    /// An agent, by its place in `vm.everyone`: its page.
+    Agent(usize),
+    /// Back from a page to the whole pane.
+    Overview,
+}
+
+impl HitTarget {
+    pub fn group(self) -> Option<usize> {
+        match self {
+            HitTarget::Artifact { group, .. } => Some(group),
+            _ => None,
+        }
+    }
+    pub fn item(self) -> Option<usize> {
+        match self {
+            HitTarget::Artifact { item, .. } => item,
+            _ => None,
+        }
+    }
+}
+
+/// The cells of one row that stand for something to open.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
     pub row: u16,
     pub cols: Range<u16>,
     pub target: HitTarget,
+    /// In the rows nothing else needed, where the mouse alone goes: what it stands for has
+    /// its own row in a section.
+    pub again: bool,
 }
 
 /// The artifact drawn at a cell, if any.
@@ -74,6 +193,10 @@ pub struct Ui {
     pub open: Vec<String>,
     /// Sets the owner closed.
     pub closed: Vec<String>,
+    /// Where an agent's page is scrolled to, in rows from its end; None at its top.
+    pub from_end: Option<usize>,
+    /// Why `r` asked nobody, for a moment.
+    pub notice: Option<String>,
 }
 
 /// A drawn pane: its lines, the pictures to place, and what each artifact's cells are.
@@ -81,6 +204,8 @@ pub struct Frame {
     pub lines: Vec<Line<'static>>,
     pub placements: Vec<Placement>,
     pub hits: Vec<Hit>,
+    /// Where the page stands, when it is an agent's.
+    pub page: Option<Place>,
 }
 
 fn st(c: Color) -> Style {
@@ -162,6 +287,26 @@ fn cmd_line(glyph: &str, c: &Cmd, verb: &str, t: &Theme) -> Line<'static> {
     ])
 }
 
+/// One of an agent's last steps, in at most `rows` lines: what it was, and how long it took
+/// or has been running.
+fn step_lines(lead: Span<'static>, r: &crate::viewmodel::StepRow, width: usize, rows: usize, t: &Theme) -> Vec<Line<'static>> {
+    let (glyph, gs, text, took) = match r.state.as_str() {
+        "running" => ("⧗ ", st(t.accent), st(t.fg), st(t.fg)),
+        "failed" => ("✗ ", st(t.error), st(t.dim), st(t.dim)),
+        _ => ("✓ ", st(mix(t.sage, t.bg, 0.4)), st(t.dim), st(t.dim)),
+    };
+    // from before it said what it is doing now
+    let old = st(mix(t.dim, t.bg, 0.4));
+    let (text, took) = if r.before { (old, old) } else { (text, took) };
+    let mut right: Vec<Span<'static>> = r.took_s.map(|s| Span::styled(format!("{:>4}", ago(s)), took)).into_iter().collect();
+    let used = w(&lead.content) + 2 + if right.is_empty() { 0 } else { 2 + w(&right[0].content) };
+    wrap(&r.text, width.saturating_sub(used).max(8), rows)
+        .into_iter()
+        .enumerate()
+        .map(|(k, l)| flush(vec![lead.clone(), if k == 0 { Span::styled(glyph, gs) } else { Span::raw("  ") }, Span::styled(l, text)], std::mem::take(&mut right), width))
+        .collect()
+}
+
 fn header(vm: &ViewModel, frame: usize, width: usize, t: &Theme) -> Block {
     let h = &vm.header;
     let (icon, word, bg) = match h.state.as_str() {
@@ -176,21 +321,30 @@ fn header(vm: &ViewModel, frame: usize, width: usize, t: &Theme) -> Block {
         _ => ("·", "IDLE", t.dim),
     };
     let pill = Style::default().fg(t.bg).bg(bg).add_modifier(Modifier::BOLD);
-    let mut left = vec![
-        Span::styled(format!(" {icon} {word} "), pill),
-        Span::raw("  "),
-        Span::styled(clean(&vm.title), st(t.fg).add_modifier(Modifier::BOLD)),
-    ];
-    if let Some(e) = h.elapsed_s {
+    let page = vm.looking.as_ref();
+    let mut left = vec![Span::styled(format!(" {icon} {word} "), pill), Span::raw("  ")];
+    if let Some(l) = page.filter(|l| !l.by.is_empty()) {
+        left.push(Span::styled(format!("{} › ", clean(&l.by)), st(t.dim)));
+    }
+    left.push(Span::styled(clean(page.map_or(&vm.title, |l| &l.name)), st(t.fg).add_modifier(Modifier::BOLD)));
+    let ended = page.and_then(|l| l.ended_s);
+    if let Some(e) = h.elapsed_s.filter(|_| ended.is_none()) {
         left.push(Span::styled(format!("  {}", ago(e)), st(t.dim)));
     }
-    let wide = width >= 80;
+    let wide = width >= 80 && ended.is_none();
     // the pulse: who is at work and how recently anything ran; quiet when nothing has
     let mut pulse: Vec<Span<'static>> = Vec::new();
-    if let Some(f) = &h.failure {
+    if let Some(f) = h.failure.as_ref().filter(|_| ended.is_none()) {
         pulse.push(Span::styled(format!("✗ {} ", clean(f)), st(t.error)));
     }
     match (h.quiet_s, h.last_step_s) {
+        // a finished helper's page: when that was, and how long it took
+        _ if ended.is_some() => {
+            let x = ended.unwrap_or_default();
+            let (when, took) = (format!("finished {} ago", ago(x)), h.elapsed_s.map(|e| format!("took {} · ", ago(e - x))).unwrap_or_default());
+            let used: usize = left.iter().map(|s| w(&s.content)).sum();
+            pulse.push(Span::styled(if used + 2 + w(&took) + w(&when) <= width { took + &when } else { when }, st(t.dim)));
+        }
         (Some(q), _) => pulse.push(Span::styled(format!("quiet {}", ago(q)), st(t.gold))),
         (None, Some(l)) => {
             let n = h.active_agents;
@@ -229,7 +383,7 @@ fn header(vm: &ViewModel, frame: usize, width: usize, t: &Theme) -> Block {
             spans.push(Span::styled(right, st(t.dim)));
         }
     }
-    Block { lines: vec![fit(Line::from(spans), width), Line::default()], min: 1, keep: 255, fill: false, shed: None, tree: None, hits: Vec::new() }
+    Block { lines: vec![fit(Line::from(spans), width), Line::default()], min: 1, keep: 255, ..Default::default() }
 }
 
 fn ask(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
@@ -252,10 +406,11 @@ fn ask(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     let title = if a.who.is_empty() { "? needs you".to_string() } else { format!("? {} needs you", clean(&a.who)) };
     let lines = card(&title, right, body, width, t.gold, Style::default().fg(t.bg).bg(t.gold).add_modifier(Modifier::BOLD));
     let n = lines.len();
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 250, fill: false, shed: None, tree: None, hits: Vec::new() })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 250, ..Default::default() })
 }
 
-fn now_card(vm: &ViewModel, width: usize, t: &Theme) -> Block {
+fn now_card(vm: &ViewModel, width: usize, cx: &Cx) -> Block {
+    let t = cx.t;
     let inner = width.saturating_sub(4);
     let mut body: Vec<Line<'static>> = Vec::new();
     if let Some(g) = &vm.goal {
@@ -271,7 +426,9 @@ fn now_card(vm: &ViewModel, width: usize, t: &Theme) -> Block {
         let style = if d.posted { st(t.fg).add_modifier(Modifier::BOLD) } else { st(t.fg) };
         body.extend(wrapped(Span::styled(g, gs.add_modifier(Modifier::BOLD)), &d.text, style, inner, 3));
     }
-    if let Some(c) = &vm.running {
+    let steps = || vm.steps.iter().take(cx.steps.main);
+    // with no rows for its steps, what runs now is the one said, before why
+    if let Some(c) = vm.running.as_ref().filter(|_| steps().len() == 0) {
         body.push(cmd_line("  ⧗", c, "running ", t));
     }
     if let Some(why) = vm.why.as_ref().filter(|_| width >= 80) {
@@ -280,10 +437,11 @@ fn now_card(vm: &ViewModel, width: usize, t: &Theme) -> Block {
     if let Some(c) = &vm.confidence {
         body.extend(wrapped(Span::styled("  sure? ", st(t.dim)), c, st(t.dim), inner, 1));
     }
+    body.extend(steps().flat_map(|r| step_lines(Span::raw("  "), r, inner, cx.steps.rows, t)));
     if let Some(n) = &vm.next {
         // said before the plan moved on: it may have come already
         let (arrow, text) = if vm.next_old { (t.dim, t.dim) } else { (t.accent, t.fg) };
-        body.extend(wrapped(Span::styled("  next → ", st(arrow)), n, st(text), inner, 2));
+        body.extend(wrapped(Span::styled("  next → ", st(arrow)), n, st(text), inner, 1 + cx.steps.rows));
     }
     if let Some(p) = &vm.phase {
         let mut spans = vec![Span::raw("  ")];
@@ -317,14 +475,27 @@ fn now_card(vm: &ViewModel, width: usize, t: &Theme) -> Block {
     if body.is_empty() {
         body.push(Line::from(Span::styled(vm.hint.clone().unwrap_or_default(), st(t.dim))));
     }
-    let lines = card("now", "", body, width, t.dim, st(t.dim));
-    Block { min: lines.len().min(5), lines, keep: 240, fill: false, shed: None, tree: None, hits: Vec::new() }
+    // how long it has said so, and how much it did meanwhile: the words may be behind
+    let at_it = vm.doing_s.filter(|_| width >= 36).map(|s| match vm.doing_steps {
+        0 => format!("for {}", ago(s)),
+        1 => format!("for {} · 1 step", ago(s)),
+        n => format!("for {} · {n} steps", ago(s)),
+    });
+    // or why it has not answered `r` yet
+    let owes = vm.asked.as_ref().filter(|_| width >= 36).map(|q| format!("↻ {}", says_in(q, width - 14)));
+    let lines = card("now", &owes.or(at_it).unwrap_or_default(), body, width, t.dim, st(t.dim));
+    // the main agent's own page; on a page there is nowhere further to go
+    let opens = vm.looking.is_none() && !vm.everyone.is_empty();
+    let hits = (0..lines.len()).filter(|_| opens).map(|r| (r, 0..width, HitTarget::Agent(0))).collect();
+    Block { min: lines.len().min(5), lines, keep: 240, hits, ..Default::default() }
 }
 
 fn progress(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     let p = vm.progress.as_ref()?;
     let mut body = Vec::new();
     let num = |x: f64| if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x:.1}") };
+    // last on its line, so a narrow pane cuts the names and nothing else
+    let named = (!p.newest.is_empty()).then(|| Span::styled(format!("  last: {}", clean(&p.newest.join(", "))), st(t.dim)));
     match (p.frac, p.total) {
         (Some(frac), Some(total)) => {
             let label = format!(" {:>3.0}%", frac * 100.0);
@@ -360,13 +531,18 @@ fn progress(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
             if !p.spark.is_empty() {
                 info.push(Span::styled(format!("  {}", sparkline(&p.spark)), st(t.accent)));
             }
+            info.extend(named);
             body.push(Line::from(info));
         }
-        _ => body.push(Line::from(vec![Span::styled("▸ ", st(t.accent)), Span::styled(format!("{} {}", num(p.done), clean(&p.unit)), st(t.fg))])),
+        _ => {
+            let mut line = vec![Span::styled("▸ ", st(t.accent)), Span::styled(format!("{} {}", num(p.done), clean(&p.unit)), st(t.fg))];
+            line.extend(named);
+            body.push(Line::from(line));
+        }
     }
     let lines = section("PROGRESS", "", body, width, t);
     let n = lines.len();
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 220, fill: false, shed: None, tree: None, hits: Vec::new() })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 220, ..Default::default() })
 }
 
 fn watch(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
@@ -381,7 +557,7 @@ fn watch(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     let border = if wt.stalled { t.gold } else { mix(t.dim, t.bg, 0.4) };
     let lines = card(&format!("tail {}", clean(&name)), &right, body, width, border, st(if wt.stalled { t.gold } else { t.dim }));
     let n = lines.len().min(3);
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 210, fill: false, shed: None, tree: None, hits: Vec::new() })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 210, ..Default::default() })
 }
 
 /// A line with `right` set flush right, the left side cut to make room.
@@ -399,8 +575,9 @@ fn flush(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> L
 }
 
 /// The plan (with the helpers under its items), or the helpers alone, as a tree.
-fn tree_block(tree: tree::Tree, keep: u8) -> Block {
-    Block { lines: [tree.full(), vec![Line::default()]].concat(), min: tree.min(), keep, fill: false, shed: None, tree: Some(tree), hits: Vec::new() }
+fn tree_block(tree: tree::Tree, keep: u8, cx: &Cx) -> Block {
+    let (lines, hits) = tree.full(cx.steps.helper, cx.steps.rows);
+    Block { lines: [lines, vec![Line::default()]].concat(), min: tree.min(), keep, tree: Some(tree), hits, ..Default::default() }
 }
 
 fn investigation(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
@@ -427,7 +604,7 @@ fn investigation(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     }
     let lines = section(if inv.finding { "FINDING" } else { "INVESTIGATING" }, "", body, width, t);
     let n = lines.len().min(4);
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 190, fill: false, shed: None, tree: None, hits: Vec::new() })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 190, ..Default::default() })
 }
 
 fn extras(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
@@ -445,7 +622,7 @@ fn extras(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     }
     let lines = section("NOTES", "", body, width, t);
     let n = lines.len().min(3);
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 120, fill: false, shed: None, tree: None, hits: Vec::new() })
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 120, ..Default::default() })
 }
 
 /// A path or link as short as it can be read: `~` for home, a link's host dropped to its path.
@@ -457,6 +634,18 @@ fn short_target(s: &str) -> String {
     s.to_string()
 }
 
+/// An older set is its one line, unless a question about it is still up: its pictures were
+/// seen; a click on it turns that round. One whose pictures are drawn elsewhere is too.
+fn set_open(g: &crate::viewmodel::ArtifactGroupRow, gi: usize, cx: &Cx) -> bool {
+    let by_hand = cx.ui.open.contains(&g.name);
+    !cx.ui.closed.contains(&g.name) && (by_hand || (g.new || g.asked || g.pinned) && cx.elsewhere != Some(gi))
+}
+
+/// Whether the artifacts draw this set's pictures under its row.
+fn drawn_open(g: &crate::viewmodel::ArtifactGroupRow, gi: usize, cx: &Cx) -> bool {
+    set_open(g, gi, cx) && gi < 3 && !g.scratch && (g.items.len() > 1 || g.title.is_some()) && !g.items.is_empty() && g.items.iter().all(|i| i.picture.is_some())
+}
+
 fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) -> Option<Block> {
     if vm.artifacts.is_empty() {
         return None;
@@ -464,10 +653,24 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
     let t = cx.t;
     let wide = width >= 80;
     let iw = width.saturating_sub(2);
+    let page = vm.looking.is_some();
+    // whose each is; on a page they are its agent's, but for its helpers' own
+    let whose = wide && (!page || vm.artifacts.iter().any(|g| !g.who.is_empty()));
     let new = vm.artifacts.iter().filter(|g| g.new).count();
-    let mut right = if new > 0 { format!("{} · {new} new", vm.artifacts.len()) } else { vm.artifacts.len().to_string() };
+    let theirs = vm.artifacts.iter().any(|g| g.scratch);
+    let mut right = match vm.artifacts.len() - usize::from(theirs) {
+        0 => String::new(),
+        n if new > 0 => format!("{n} · {new} new"),
+        n => n.to_string(),
+    };
     if cx.ui.focused {
-        right.push_str(if width >= 70 { "   click · ⏎ open · p preview · y copy · ? keys" } else { "   ⏎ open · p · y · ?" });
+        // enter alone writes to a page's agent
+        right.push_str(match (page, width >= 70) {
+            (false, true) => "   click · ⏎ open · p preview · y copy · ? keys",
+            (false, false) => "   ⏎ open · p · y · ?",
+            (true, true) => "   click · tab ⏎ open · p preview · y copy",
+            (true, false) => "   tab ⏎ open · p · y",
+        });
     }
     let kw = 8;
     let mut body: Vec<Line<'static>> = Vec::new();
@@ -480,26 +683,45 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
         if temporary {
             v.push(Span::styled("tmp  ", st(t.gold)));
         }
-        if wide {
-            let who = if who.is_empty() { "main".to_string() } else { clean(who) };
+        if whose {
+            let who = if who.is_empty() && !page { "main".to_string() } else { clean(who) };
             let who = if who.chars().count() > 14 { who.chars().take(13).collect::<String>() + "…" } else { who };
             v.push(Span::styled(format!("{who:<14}"), st(t.dim)));
         }
         v.push(Span::styled(format!(" {:>5}", ago(age)), st(t.dim)));
         v
     };
-    const ROWS: usize = 8;
+    // a page scrolls: all of them; here the last row is what the helpers made for themselves
+    let most = if page { usize::MAX } else { 8 - usize::from(theirs) };
+    let mut more = 0;
     for (gi, g) in vm.artifacts.iter().enumerate() {
-        if body.len() >= ROWS {
-            body.push(Line::from(Span::styled(format!("… {} more", vm.artifacts.len() - gi), st(t.dim))));
-            break;
+        if g.scratch {
+            let last = g.items.first().map(|i| format!("  last: {}", clean(&i.name))).unwrap_or_default();
+            hits.push((body.len(), None, HitTarget::Artifact { group: gi, item: None }));
+            set_rows.push((body.len(), gi));
+            body.push(flush(vec![Span::styled(format!("  {:<kw$}{} pictures{last}", "scratch", g.items.len()), st(t.dim))], meta(&g.who, g.age_s, true), iw));
+            if cx.ui.open.contains(&g.name) {
+                for (k, i) in g.items.iter().take(8).enumerate() {
+                    let dir = std::path::Path::new(&i.target).parent().map(|d| short_target(&d.to_string_lossy())).filter(|_| wide).unwrap_or_default();
+                    hits.push((body.len(), None, HitTarget::Artifact { group: gi, item: Some(k) }));
+                    body.push(flush(vec![Span::styled(format!("    {}", clean(&i.name)), st(t.fg)), Span::styled(format!("  {}", clean(&dir)), st(t.dim))], meta(&i.who, i.age_s, false), iw));
+                }
+                if g.items.len() > 8 {
+                    body.push(Line::from(Span::styled(format!("    … {} older, on their helpers' pages", g.items.len() - 8), st(t.dim))));
+                }
+            }
+            continue;
+        }
+        if body.len() >= most {
+            more += 1;
+            continue;
         }
         let dot = if g.new { Span::styled("• ", st(t.accent).add_modifier(Modifier::BOLD)) } else { Span::raw("  ") };
         let set = g.items.len() > 1 || g.title.is_some();
         if set {
             let name = g.title.clone().unwrap_or_else(|| g.name.replace('_', " "));
             let what = format!("  {} {}", g.items.len(), if g.items.iter().all(|i| i.kind == "picture") { "pictures" } else { "items" });
-            hits.push((body.len(), None, HitTarget { group: gi, item: None }));
+            hits.push((body.len(), None, HitTarget::Artifact { group: gi, item: None }));
             set_rows.push((body.len(), gi));
             body.push(flush(
                 vec![dot, Span::styled(format!("{:<kw$}", "set"), st(t.dim)), Span::styled(clean(&name), st(t.fg).add_modifier(Modifier::BOLD)), Span::styled(what, st(t.dim))],
@@ -508,14 +730,12 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
             ));
             // a new set of pictures (options to pick from) is drawn; an older one is listed
             let pics: Vec<crate::viewmodel::Picture> = g.items.iter().filter_map(|i| i.picture.clone()).collect();
-            // an older set is its one line, unless a question about it is still up: its
-            // pictures were seen; a click on it turns that round
-            let open = !cx.ui.closed.contains(&g.name) && (g.new || g.asked || g.pinned || cx.ui.open.contains(&g.name));
-            if open && gi < 3 && !pics.is_empty() && pics.len() == g.items.len() {
+            let open = set_open(g, gi, cx);
+            if drawn_open(g, gi, cx) {
                 let p = crate::viewmodel::Panel { id: format!("artifact/{}", g.name), kind: crate::panel::Kind::Image, images: pics, rows: Some(cx.height / 4), ..Default::default() };
                 let (lines, at) = panels::image_cells(&p, iw.saturating_sub(4), cx, out);
                 let base = body.len();
-                hits.extend(at.into_iter().map(|(r, cols, k)| (base + r, Some(cols.start + 4..cols.end + 4), HitTarget { group: gi, item: Some(k) })));
+                hits.extend(at.into_iter().map(|(r, cols, k)| (base + r, Some(cols.start + 4..cols.end + 4), HitTarget::Artifact { group: gi, item: Some(k) })));
                 body.extend(lines.into_iter().map(|l| {
                     let mut s = vec![Span::raw("    ")];
                     s.extend(l.spans);
@@ -524,7 +744,7 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
             } else if open {
                 for (k, i) in g.items.iter().enumerate() {
                     let label = if i.name.is_empty() || i.target.ends_with(&i.name) { String::new() } else { format!("{}  ", clean(&i.name)) };
-                    hits.push((body.len(), None, HitTarget { group: gi, item: Some(k) }));
+                    hits.push((body.len(), None, HitTarget::Artifact { group: gi, item: Some(k) }));
                     body.push(fit(Line::from(vec![Span::raw("    "), Span::styled(label, st(t.fg)), Span::styled(clean(&short_target(&i.target)), st(t.dim))]), iw));
                 }
             }
@@ -550,16 +770,19 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
         if let Some(wh) = i.what.as_ref().filter(|w| **w != first) {
             left.push(Span::styled(format!("  {}", clean(wh)), st(t.dim)));
         }
-        hits.push((body.len(), None, HitTarget { group: gi, item: Some(0) }));
+        hits.push((body.len(), None, HitTarget::Artifact { group: gi, item: Some(0) }));
         set_rows.push((body.len(), gi));
         body.push(flush(left, meta(&g.who, g.age_s, g.temporary), iw));
+    }
+    if more > 0 {
+        body.push(Line::from(Span::styled(format!("… {more} more"), st(t.dim))));
     }
     let mut lines = section("ARTIFACTS", &right, body, width, t);
     // the gutter numbers each set (1–9 open it here, and in `agent-status menu`) and points
     // at the cursor's
     {
         for (r, gi) in &set_rows {
-            let here = cx.ui.cursor.is_some_and(|c| c.group == *gi);
+            let here = cx.ui.cursor.is_some_and(|c| c.group() == Some(*gi));
             let digit = if *gi < 9 { char::from(b'1' + *gi as u8) } else { ' ' };
             if let Some(first) = lines.get_mut(r + 1).and_then(|l| l.spans.first_mut()) {
                 *first = Span::styled(format!("{}{digit}", if here { '▸' } else { ' ' }), st(if here { t.accent } else { t.dim }));
@@ -567,15 +790,16 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
         }
     }
     // what the last action did, right under the title, so a short pane keeps it
-    let said = cx.ui.footer.as_ref().map(|f| fit(Line::from(vec![Span::raw("  "), Span::styled(clean(f), st(t.gold))]), width));
+    let said = cx.ui.footer.as_ref().filter(|_| !page).map(|f| fit(Line::from(vec![Span::raw("  "), Span::styled(clean(f), st(t.gold))]), width));
     let top = 1 + usize::from(said.is_some());
     if let Some(l) = &said {
         lines.insert(1, l.clone());
     }
-    let shed = Some([vec![lines[0].clone()], said.into_iter().collect(), vec![Line::default()]].concat());
     // the section's title is line 0 and indents the body by two columns
-    let hits = hits.into_iter().map(|(r, cols, h)| (r + top, cols.map_or(0..width, |c| (c.start + 2).min(width)..(c.end + 2).min(width)), h)).collect();
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: top, keep: 110, fill: false, shed, tree: None, hits })
+    let hits: Vec<BlockHit> = hits.into_iter().map(|(r, cols, h)| (r + top, cols.map_or(0..width, |c| (c.start + 2).min(width)..(c.end + 2).min(width)), h)).collect();
+    let at = set_rows.iter().map(|(r, _)| r + top).chain([lines.len() - usize::from(more > 0)]).collect();
+    let list = Some(List { lines: lines.clone(), hits: hits.clone(), at, all: vm.artifacts.len() });
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: top, keep: 110, list, hits, ..Default::default() })
 }
 
 /// Rows "since you looked" scrolls through: the new ones, a divider, the older ones.
@@ -583,14 +807,27 @@ pub fn since_len(vm: &ViewModel) -> usize {
     vm.since.len() + vm.older.len() + usize::from(divider_before_older(vm))
 }
 
+/// Where scrolling "since you looked" `by` rows from `at` leads, of `len` rows. 0 is at rest;
+/// the first step, however many rows it is, opens the list at its top (1).
+pub fn since_scroll(at: usize, by: isize, len: usize) -> usize {
+    let by = if at == 0 { by.min(1) } else { by };
+    at.saturating_add_signed(by).min(len)
+}
+
 fn divider_before_older(vm: &ViewModel) -> bool {
     vm.older.first().is_some_and(|r| r.kind != "divider")
 }
 
-/// Since you looked, from `scroll`, at most `limit` rows: only what can be on screen is drawn.
-fn since(vm: &ViewModel, scroll: usize, limit: usize, width: usize, t: &Theme) -> Block {
+/// Since you looked: at rest (`scroll` 0) its title and one new entry, a failure or else the
+/// last; scrolled, the list from row `scroll` on, in half the pane or more when more is free.
+/// Only what can be on screen is drawn.
+fn since(vm: &ViewModel, scroll: usize, height: usize, width: usize, t: &Theme) -> Block {
+    let limit = if scroll > 0 { height } else { vm.since.len().min(1) };
     let total = since_len(vm);
-    let start = scroll.min(total.saturating_sub(1));
+    let start = match scroll {
+        0 => vm.since.iter().position(|r| r.kind == "failure").unwrap_or(0),
+        n => (n - 1).min(total.saturating_sub(1)),
+    };
     let older_at = vm.since.len() + usize::from(divider_before_older(vm));
     let mut rows: Vec<Line<'static>> = Vec::new();
     for k in start..(start + limit).min(total) {
@@ -626,18 +863,23 @@ fn since(vm: &ViewModel, scroll: usize, limit: usize, width: usize, t: &Theme) -
             width,
         ));
     }
-    let right = if vm.since.is_empty() { "nothing new".to_string() } else { vm.since.len().to_string() };
+    let mut right = if vm.since.is_empty() { "nothing new".to_string() } else { format!("{} new", vm.since.len()) };
+    let earlier = vm.older.iter().filter(|r| r.kind != "divider").count();
+    if earlier > 0 {
+        right.push_str(&format!(" · {earlier} earlier"));
+    }
     let mut lines = vec![fit(
         Line::from(vec![
             Span::styled("▌ ", st(t.accent)),
             Span::styled("SINCE YOU LOOKED", st(t.fg).add_modifier(Modifier::BOLD)),
             Span::styled(format!("  {right}"), st(t.dim)),
-            Span::styled(if total > limit { "  j/k" } else { "" }, st(mix(t.dim, t.bg, 0.4))),
+            Span::styled(if earlier > 0 || total > limit { "  j/k" } else { "" }, st(mix(t.dim, t.bg, 0.4))),
         ]),
         width,
     )];
     lines.extend(rows);
-    Block { lines, min: 2, keep: 90, fill: true, shed: None, tree: None, hits: Vec::new() }
+    let min = if scroll > 0 { lines.len().min(height / 2).max(2) } else { lines.len() };
+    Block { lines, min, keep: 90, fill: true, ..Default::default() }
 }
 
 struct Cx<'a> {
@@ -645,7 +887,31 @@ struct Cx<'a> {
     ui: &'a Ui,
     gfx: &'a dyn Graphics,
     height: usize,
+    steps: Steps,
+    /// The set whose pictures go in the rows nothing else needs, not under its own row.
+    elsewhere: Option<usize>,
 }
+
+/// How many steps are drawn under what the main agent says it is doing, and under each
+/// running helper's sentence, and the rows a long one may take.
+#[derive(Clone, Copy)]
+struct Steps {
+    main: usize,
+    helper: usize,
+    rows: usize,
+}
+
+/// They fill rows nothing else needs: the first of these that fits is drawn.
+const STEPS: [Steps; 8] = [
+    Steps { main: 5, helper: 2, rows: 2 },
+    Steps { main: 5, helper: 2, rows: 1 },
+    Steps { main: 4, helper: 1, rows: 1 },
+    Steps { main: 3, helper: 1, rows: 1 },
+    Steps { main: 2, helper: 1, rows: 1 },
+    Steps { main: 2, helper: 0, rows: 1 },
+    Steps { main: 1, helper: 0, rows: 1 },
+    Steps { main: 0, helper: 0, rows: 1 },
+];
 
 /// Pad every line to `width` cells (for side-by-side columns).
 fn pad_to(l: Line<'static>, width: usize) -> Line<'static> {
@@ -690,119 +956,231 @@ pub fn render(vm: &ViewModel, scroll: usize, frame_no: usize, width: usize, heig
 /// and where each artifact is.
 #[allow(clippy::too_many_arguments)]
 pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize, height: usize, t: &Theme, gfx: &dyn Graphics) -> Frame {
-    let cx = Cx { t, ui, gfx, height };
+    if let Some(l) = &vm.looking {
+        return page::frame(vm, l, ui, frame, width, height, t, gfx);
+    }
+    // the picture being worked on goes where rows are free, and in the row of its set if none are
+    let first = vm.pictures().first().map(|p| p.0);
+    let (mut f, drew) = whole(vm, scroll, frame, width, Cx { t, ui, gfx, height, steps: STEPS[0], elsewhere: first });
+    if drew != first {
+        f = whole(vm, scroll, frame, width, Cx { t, ui, gfx, height, steps: STEPS[0], elsewhere: None }).0;
+    }
+    // the blank line under the header, while there is room for one
+    if let Some(l) = f.lines.get_mut(1).filter(|l| line_width(l) == 0) {
+        *l = fit(under_header(vm, ui, t), width);
+    }
+    f
+}
+
+/// The pane with as many steps as fit, and the set whose pictures its free rows took.
+fn whole(vm: &ViewModel, scroll: usize, frame: usize, width: usize, mut cx: Cx) -> (Frame, Option<usize>) {
     let mut placements: Vec<Placement> = Vec::new();
+    let mut blocks: Vec<Block> = Vec::new();
+    for steps in STEPS {
+        placements.clear();
+        cx.steps = steps;
+        blocks = sections(vm, scroll, frame, width, &cx, &mut placements);
+        // since you looked, the one that fills, needs only its `min`
+        if blocks.iter().map(|b| if b.fill { b.min } else { b.lines.len() }).sum::<usize>() <= cx.height {
+            break;
+        }
+    }
+    let mut spare = spare::Spare::new(vm, &cx);
+    let f = fitted(blocks, placements, width, &cx, &mut spare);
+    (f, spare.drew)
+}
+
+/// What an agent said to be `busy: COMMAND, 40s` or the like is, in `room` cells: the
+/// command is cut, not the time.
+fn says_in(says: &str, room: usize) -> String {
+    let says = clean(says);
+    let cut = |s: &str, n: usize| fit(Line::from(s.to_string()), n).spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+    match says.rsplit_once(", ") {
+        Some((what, time)) if says.starts_with("busy: ") && room > w(time) + 10 => format!("{}, {time}", cut(what, room - w(time) - 2)),
+        _ => cut(&says, room),
+    }
+}
+
+/// What came of the user's `r`: how many were asked, how many have answered, and as much of
+/// who has not, and why, as fits. On a page it is about its agent.
+fn asked_line(vm: &ViewModel, ui: &Ui, width: usize, t: &Theme) -> Option<Line<'static>> {
+    let (fg, dim) = (st(t.fg), st(t.dim));
+    if let Some(n) = &ui.notice {
+        return Some(fit(Line::from(Span::styled(format!("  {}", clean(n)), st(t.gold))), width));
+    }
+    let r = vm.refresh.as_ref()?;
+    let mut line = vec![if r.open.is_empty() { Span::styled("  ✓ ", st(t.sage)) } else { Span::styled("  ↻ ", st(t.accent)) }];
+    if let Some(whom) = r.whom.as_ref() {
+        let said = r.open.first().map_or(if r.ended > 0 { "finished" } else { "answered" }, |o| o.says.as_str());
+        // the page's own name stands above
+        let name = if vm.looking.is_some() { String::new() } else { format!("{}{}", clean(whom), if r.open.is_empty() { " " } else { "  " }) };
+        let room = width.saturating_sub(4 + w(&name));
+        line.extend([Span::styled(name, fg), Span::styled(says_in(said, room), dim)]);
+        return Some(fit(Line::from(line), width));
+    }
+    if r.open.iter().any(|o| o.state == "unheard") {
+        line.push(Span::styled("can't reach the agents: this session runs an older agent-status", dim));
+        return Some(fit(Line::from(line), width));
+    }
+    let ended = if r.ended > 0 { format!(", {} finished", r.ended) } else { String::new() };
+    let count = if r.open.is_empty() && r.ended == 0 { "all answered".into() } else { format!("{} answered{ended}", r.answered) };
+    let said = format!("asked {} agents, {count}", r.asked);
+    let room = width.saturating_sub(4 + w(&said));
+    line.push(Span::styled(said, fg));
+    let all = r.open.len();
+    let named = |n: usize, why: bool| -> String {
+        let of = |o: &crate::viewmodel::OpenRow| if why && matches!(o.state.as_str(), "busy" | "asleep") { format!("{} ({})", clean(&o.name), clean(&o.says)) } else { clean(&o.name) };
+        let more = if n < all { format!(" +{}", all - n) } else { String::new() };
+        format!(" · not yet: {}{more}", r.open[..n].iter().map(of).collect::<Vec<_>>().join(", "))
+    };
+    let rest = match &r.open[..] {
+        [] => None,
+        // one alone keeps its reason, cut to fit
+        [o] if o.state == "busy" => {
+            let head = format!(" · not yet: {} (", clean(&o.name));
+            Some(format!("{head}{})", says_in(&o.says, room.saturating_sub(w(&head) + 1))))
+        }
+        _ => std::iter::once(named(all, true)).chain((1..=all).rev().map(|n| named(n, false))).find(|s| w(s) <= room),
+    };
+    line.extend(rest.map(|r| Span::styled(r, dim)));
+    Some(fit(Line::from(line), width))
+}
+
+/// The keys, while they work here; what the last one did, when there is no artifacts section
+/// to say it in.
+fn under_header(vm: &ViewModel, ui: &Ui, t: &Theme) -> Line<'static> {
+    let none = vm.artifacts.is_empty();
+    match &ui.footer {
+        Some(f) if none => Line::from(Span::styled(format!("  {}", clean(f)), st(t.gold))),
+        _ if ui.focused && vm.pages().len() > 1 => Line::from(Span::styled(if none { "  → agents · ? keys" } else { "  → agents · tab artifacts · ? keys" }, st(t.dim))),
+        _ => Line::default(),
+    }
+}
+
+/// The width from which the work stands beside the rest by itself.
+const TWO_COLUMNS: usize = 130;
+
+/// Names of sections, in rows of one or more columns: the layout's. In a wide pane whose
+/// layout sets no columns, the work goes beside the now card and what else there is.
+fn rows_of(vm: &ViewModel, width: usize) -> Vec<Vec<String>> {
+    let l = &vm.layout;
+    let rows: Vec<Vec<String>> = l.rows.iter().map(|r| r.iter().filter(|n| !matches!(n.as_str(), "history" | "since" | "activity")).cloned().collect()).collect();
+    let shows = |n: &str| !l.hide.iter().any(|h| h == n);
+    let work = (vm.plan.is_some() && shows("plan")) || (!vm.agents.is_empty() && shows("agents"));
+    if width < TWO_COLUMNS || !work || l.show.iter().any(|n| n == "now") || rows.iter().any(|r| r.len() > 1) {
+        return rows;
+    }
+    let beside = |n: &&str| matches!(*n, "plan" | "agents");
+    let below = |n: &&str| matches!(*n, "notes" | "artifacts");
+    let shown: Vec<&str> = rows.iter().flatten().flat_map(|c| c.split('+')).collect();
+    let mut left = vec!["now"];
+    for n in shown.iter().copied().chain(vm.panels.iter().map(|p| p.id.as_str())).chain(["progress", "watch", "investigation"]) {
+        if !beside(&n) && !below(&n) && !left.contains(&n) && shows(n) {
+            left.push(n);
+        }
+    }
+    let right: Vec<&str> = ["plan", "agents"].into_iter().filter(|n| shows(n)).collect();
+    let mut out = vec![vec![left.join("+"), right.join("+")]];
+    out.extend(shown.into_iter().filter(below).map(|n| vec![n.to_string()]));
+    out
+}
+
+/// Every section there is something for, in order, each at its full height.
+fn sections(vm: &ViewModel, scroll: usize, frame: usize, width: usize, cx: &Cx, placements: &mut Vec<Placement>) -> Vec<Block> {
+    let t = cx.t;
     let hidden = |n: &str| vm.layout.hide.iter().any(|h| h == n);
     let joined = tree::joined(vm);
     // any named block, at any width
     let block_for = |name: &str, width: usize, out: &mut Vec<Placement>| -> Option<Block> {
         match name {
-            "now" => Some(now_card(vm, width, t)),
+            "now" => Some(now_card(vm, width, cx)),
             "progress" => progress(vm, width, t),
             "watch" => watch(vm, width, t),
-            "plan" => tree::plan(vm, width, joined, t).map(|b| tree_block(b, 180)),
+            "plan" => tree::plan(vm, width, joined, t).map(|b| tree_block(b, 180, cx)),
             "investigation" => investigation(vm, width, t),
             "agents" if joined => None,
-            "agents" => tree::agents(vm, width, t).map(|b| tree_block(b, 170)),
+            "agents" => tree::agents(vm, width, t).map(|b| tree_block(b, 170, cx)),
             "notes" => extras(vm, width, t),
-            "artifacts" => artifacts(vm, width, &cx, out),
+            "artifacts" => artifacts(vm, width, cx, out),
             "activity" | "history" | "since" => None,
-            id => vm.panels.iter().find(|p| p.id == id).map(|p| panel(p, width, &cx, out)),
+            id => vm.panels.iter().find(|p| p.id == id).map(|p| panel(p, width, cx, out)),
         }
     };
     let mut blocks = vec![header(vm, frame, width, t)];
-    blocks.extend(ask(vm, width, t));
-    let now_placed = vm.layout.show.iter().any(|n| n == "now");
-    // a column may stack several blocks: `now+plan`
-    let stack_for = |col: &str, width: usize, out: &mut Vec<Placement>| -> Option<Block> {
-        let mut parts = col.split('+').filter(|n| !matches!(*n, "history" | "since" | "activity")).filter_map(|n| block_for(n, width, out));
-        let mut first = parts.next()?;
-        for b in parts {
-            // a stack of blocks no longer shrinks as its first one does
-            (first.shed, first.tree) = (None, None);
-            first.keep = first.keep.max(b.keep);
-            first.min = first.lines.len() + b.min;
-            let at = first.lines.len();
-            first.hits.extend(b.hits.into_iter().map(|(r, c, h)| (r + at, c, h)));
-            first.lines.extend(b.lines);
-        }
-        Some(first)
-    };
-    if !now_placed {
-        blocks.push(now_card(vm, width, t));
-        blocks.push(Block { lines: vec![Line::default()], min: 0, keep: 60, fill: false, shed: None, tree: None, hits: Vec::new() });
+    if let Some(l) = asked_line(vm, cx.ui, width, t) {
+        (blocks[0].lines[1], blocks[0].min) = (l, 2);
     }
-    for row in &vm.layout.rows {
-        let names: Vec<&String> = row.iter().filter(|n| !matches!(n.as_str(), "history" | "since" | "activity")).collect();
+    blocks.extend(ask(vm, width, t));
+    let rows = rows_of(vm, width);
+    let placed: Vec<&str> = rows.iter().flatten().flat_map(|c| c.split('+')).collect();
+    // a column may stack several blocks: `now+plan`
+    let stack_for = |col: &str, width: usize, out: &mut Vec<Placement>| -> Vec<Block> { col.split('+').filter_map(|n| block_for(n, width, out)).collect() };
+    if !placed.contains(&"now") {
+        blocks.push(now_card(vm, width, cx));
+        blocks.push(Block { lines: vec![Line::default()], min: 0, keep: 60, ..Default::default() });
+    }
+    for row in &rows {
+        let mut cols: Vec<Column> = Vec::new();
         // columns under 16 cells are no use: stack them instead
-        let gap = 1;
-        let fits = names.len() > 1 && width >= names.len() * 16 + gap * (names.len() - 1);
-        if names.len() > 1 && !fits {
-            for name in &names {
-                if let Some(mut b) = stack_for(name, width, &mut placements) {
-                    b.keep = b.keep.max(230);
-                    blocks.push(b);
+        if row.len() > 1 && width >= row.len() * (16 + GAP) - GAP {
+            let mut names: Vec<&String> = row.iter().collect();
+            // what has nothing to show leaves its width to the others
+            while cols.len() < names.len() {
+                let n = names.len();
+                let cw = (width - GAP * (n - 1)) / n;
+                // the last column takes the rounding remainder
+                let of = |k: usize| if k + 1 == n { width - (cw + GAP) * (n - 1) } else { cw };
+                let all: Vec<Column> = names.iter().enumerate().map(|(k, name)| Column { width: of(k), blocks: stack_for(name, of(k), placements) }).collect();
+                let mut any = all.iter().map(|c| !c.blocks.is_empty());
+                names.retain(|_| any.next().unwrap_or(false));
+                cols = all.into_iter().filter(|c| !c.blocks.is_empty()).collect();
+                if names.len() < n {
+                    cols.clear();
                 }
             }
+        }
+        if cols.len() > 1 {
+            let of = |f: &dyn Fn(&Block) -> usize| cols.iter().map(|c| c.blocks.iter().map(f).sum::<usize>()).max().unwrap_or(0);
+            let (min, rows) = (of(&|b| b.min), of(&|b| b.lines.len()));
+            let (mut lines, hits) = side_by_side(&cols, rows, t);
+            lines.push(Line::default());
+            blocks.push(Block { lines, min, keep: 240, hits, cols, ..Default::default() });
             continue;
         }
-        if names.len() == 1 {
-            if let Some(mut b) = stack_for(names[0], width, &mut placements) {
-                b.keep = b.keep.max(230);
-                blocks.push(b);
-            }
-        } else if names.len() > 1 {
-            let n = names.len();
-            let cw = width.saturating_sub(gap * (n - 1)) / n;
-            let mut cols = Vec::new();
-            let mut hits = Vec::new();
-            let mut keep = 230;
-            for (k, name) in names.iter().enumerate() {
-                // the last column takes the rounding remainder
-                let wk = if k + 1 == n { width.saturating_sub((cw + gap) * (n - 1)) } else { cw };
-                if let Some(mut b) = stack_for(name, wk, &mut placements) {
-                    keep = keep.max(b.keep);
-                    while b.lines.last().is_some_and(|l| line_width(l) == 0) {
-                        b.lines.pop();
-                    }
-                    b.trim_hits();
-                    let x = k * (cw + gap);
-                    hits.extend(b.hits.into_iter().map(|(r, c, h)| (r, x + c.start.min(wk)..x + c.end.min(wk), h)));
-                    cols.push((b.lines, wk));
-                }
-            }
-            let mut lines = join(cols, gap);
-            let min = lines.len();
-            lines.push(Line::default());
-            blocks.push(Block { lines, min, keep, fill: false, shed: None, tree: None, hits });
+        for b in row.iter().flat_map(|name| stack_for(name, width, placements)) {
+            blocks.push(Block { keep: b.keep.max(230), ..b });
         }
     }
-    let placed: Vec<&String> = vm.layout.show.iter().collect();
     for p in &vm.panels {
-        if !placed.contains(&&p.id) && !hidden(&p.id) {
-            blocks.push(panel(p, width, &cx, &mut placements));
+        if !placed.contains(&p.id.as_str()) && !hidden(&p.id) {
+            blocks.push(panel(p, width, cx, placements));
         }
     }
     for name in ["progress", "watch", "plan", "investigation", "agents", "notes", "artifacts"] {
-        if !placed.iter().any(|n| *n == name) && !hidden(name)
-            && let Some(b) = block_for(name, width, &mut placements)
+        if !placed.contains(&name) && !hidden(name)
+            && let Some(b) = block_for(name, width, placements)
         {
             blocks.push(b);
         }
     }
     if !hidden("since") {
-        blocks.push(since(vm, scroll, height, width, t));
+        blocks.push(since(vm, scroll, cx.height, width, t));
     }
+    blocks
+}
 
+/// The sections in `height` rows, the least important shrunk first, as far as they must be.
+fn shrink(blocks: &mut [Block], height: usize, t: &Theme) {
     let total = |bs: &[Block]| bs.iter().filter(|b| !b.fill).map(|b| b.lines.len()).sum::<usize>();
     let fill_min: usize = blocks.iter().filter(|b| b.fill).map(|b| b.min).sum();
     let budget = height.saturating_sub(fill_min);
+    let mut lists: Vec<(usize, List)> = Vec::new();
     let mut order: Vec<usize> = (0..blocks.len()).filter(|i| !blocks[*i].fill).collect();
     order.sort_by_key(|i| blocks[*i].keep);
-    // first drop the blank spacer lines, then shed (whole steps), then shrink sections,
-    // then drop them
+    // first drop the blank spacer lines, then draw lists and trees again in fewer rows, then
+    // shrink sections, then drop them
     for &i in &order {
-        if total(&blocks) <= budget {
+        if total(blocks) <= budget {
             break;
         }
         let b = &mut blocks[i];
@@ -812,49 +1190,58 @@ pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize,
         }
     }
     for &i in &order {
-        if total(&blocks) <= budget {
+        if total(blocks) <= budget {
             break;
         }
-        let over = total(&blocks) - budget;
+        let over = total(blocks) - budget;
         let b = &mut blocks[i];
         if let Some(tr) = &b.tree {
             // to a row each at first; rows fold only once the rest has shrunk
-            b.lines = tr.fitted(b.lines.len().saturating_sub(over).max(tr.compact().len()));
+            (b.lines, b.hits) = tr.fitted(b.lines.len().saturating_sub(over).max(tr.compact().0.len()));
         }
-        if let Some(shed) = blocks[i].shed.take()
-            && shed.len() < blocks[i].lines.len()
-        {
-            blocks[i].min = blocks[i].min.min(shed.len());
-            blocks[i].lines = shed;
-            // what it sheds to is a count line: nothing to click
-            blocks[i].hits.clear();
+        if !b.cols.is_empty() {
+            let a_row_each = |b: &Block| b.tree.as_ref().map_or(b.lines.len(), |tr| tr.compact().0.len());
+            let least = b.cols.iter().map(|c| c.blocks.iter().map(a_row_each).sum()).max().unwrap_or(0);
+            (b.lines, b.hits) = side_by_side(&b.cols, b.lines.len().saturating_sub(over).max(least), t);
+        }
+        if let Some(list) = b.list.take() {
+            // to its title; the rows nothing else needs in the end come back to it
+            b.lines.truncate(b.min);
+            b.trim_hits();
+            lists.push((i, list));
         }
     }
     for &i in &order {
-        if total(&blocks) <= budget {
+        if total(blocks) <= budget {
             break;
         }
-        let over = total(&blocks) - budget;
+        let over = total(blocks) - budget;
         let b = &mut blocks[i];
         let can = b.lines.len().saturating_sub(b.min.max(1));
         let cut = can.min(over);
         if cut > 0 {
             let keep = b.lines.len() - cut;
             if let Some(tr) = &b.tree {
-                b.lines = tr.fitted(keep);
+                (b.lines, b.hits) = tr.fitted(keep);
+                continue;
+            }
+            if !b.cols.is_empty() {
+                (b.lines, b.hits) = side_by_side(&b.cols, keep, t);
                 continue;
             }
             let is_card = b.lines.last().is_some_and(|l| l.spans.first().is_some_and(|s| s.content.starts_with('╰')));
             let tail = if is_card { b.lines.pop() } else { None };
+            let of_tail: Vec<BlockHit> = b.hits.iter().filter(|h| h.0 == b.lines.len()).cloned().collect();
             b.lines.truncate(keep.saturating_sub(if is_card { 1 } else { 0 }).max(1));
             b.trim_hits();
             if let Some(tl) = tail {
+                b.hits.extend(of_tail.into_iter().map(|h| (b.lines.len(), h.1, h.2)));
                 b.lines.push(tl);
             }
         }
     }
     for &i in &order {
-        if total(&blocks) <= budget {
+        if total(blocks) <= budget {
             break;
         }
         if blocks[i].keep < 200 {
@@ -862,14 +1249,54 @@ pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize,
             blocks[i].hits.clear();
         }
     }
+    for (i, list) in lists {
+        let rows = blocks[i].lines.len() + budget.saturating_sub(total(blocks));
+        if !blocks[i].lines.is_empty() {
+            (blocks[i].lines, blocks[i].hits) = list.fitted(rows, st(t.dim));
+        }
+    }
+}
+
+/// The sections in the pane's rows, those they leave blank given to `spare`, and what is
+/// where in them.
+fn fitted(mut blocks: Vec<Block>, mut placements: Vec<Placement>, width: usize, cx: &Cx, spare: &mut spare::Spare) -> Frame {
+    let (height, t, gfx) = (cx.height, cx.t, cx.gfx);
+    shrink(&mut blocks, height, t);
+    for b in blocks.iter_mut().filter(|b| !b.cols.is_empty() && !b.lines.is_empty()) {
+        let blank = usize::from(b.lines.last().is_some_and(|l| line_width(l) == 0));
+        let rows = b.lines.len() - blank;
+        let mut drawn: Vec<Rows> = b.cols.iter().map(|c| c.drawn(rows, t)).collect();
+        let mut x = 0;
+        for (c, (lines, _)) in b.cols.iter().zip(&mut drawn) {
+            // a blank row under what the column has
+            let at = lines.len() + 1;
+            let (more, hits) = spare.fill(c.width, rows.saturating_sub(at), &mut placements);
+            if !more.is_empty() {
+                lines.push(Line::default());
+                lines.extend(more);
+                b.spare.extend(hits.into_iter().map(|(r, k, h)| (r + at, x + k.start..x + k.end, h)));
+            }
+            x += c.width + GAP;
+        }
+        (b.lines, b.hits) = beside(&b.cols, drawn);
+        b.lines.resize(rows + blank, Line::default());
+    }
+    let used: usize = blocks.iter().map(|b| b.lines.len()).sum();
+    let (more, hits) = spare.fill(width, height.saturating_sub(used + 1), &mut placements);
+    if !more.is_empty() {
+        let hits = hits.into_iter().map(|(r, c, h)| (r + 1, c, h)).collect();
+        blocks.push(Block { lines: [vec![Line::default()], more].concat(), spare: hits, ..Default::default() });
+    }
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut hits: Vec<Hit> = Vec::new();
     for b in blocks {
         let at = out.len();
-        hits.extend(b.hits.into_iter().filter(|h| at + h.0 < height && h.1.start < width.min(h.1.end)).map(|(r, c, target)| Hit {
+        let own = b.hits.into_iter().map(|h| (h, false)).chain(b.spare.into_iter().map(|h| (h, true)));
+        hits.extend(own.filter(|(h, _)| at + h.0 < height && h.1.start < width.min(h.1.end)).map(|((r, c, target), again)| Hit {
             row: (at + r) as u16,
             cols: c.start as u16..c.end.min(width) as u16,
             target,
+            again,
         }));
         if b.fill {
             let room = height.saturating_sub(out.len());
@@ -883,8 +1310,13 @@ pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize,
         out.push(Line::default());
     }
     let out: Vec<Line<'static>> = out.into_iter().map(|l| fit(l, width)).collect();
-    // only pictures still whole on screen after shrinking; a cut one would be torn,
-    // so its rows give way to a one-line stand-in
+    let (lines, placements) = whole_pictures(out, placements, "▣ taller pane needed", t, gfx);
+    Frame { lines, placements, hits, page: None }
+}
+
+/// Only the pictures still whole on screen; a cut one would be torn, so its rows give way to
+/// `instead`, on one line.
+fn whole_pictures(out: Vec<Line<'static>>, mut placements: Vec<Placement>, instead: &str, t: &Theme, gfx: &dyn Graphics) -> (Vec<Line<'static>>, Vec<Placement>) {
     let id_of = |s: &Span| gfx.placement_of(s);
     let mut rows_seen: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     for l in &out {
@@ -909,7 +1341,7 @@ pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize,
                     Some(id) => {
                         let n = w(&s.content);
                         if said.insert(id) {
-                            let msg: String = "▣ taller pane needed".chars().take(n).collect();
+                            let msg: String = instead.chars().take(n).collect();
                             let pad = n.saturating_sub(w(&msg));
                             Span::styled(format!("{msg}{}", " ".repeat(pad)), st(t.dim))
                         } else {
@@ -922,7 +1354,7 @@ pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize,
             Line::from(spans)
         })
         .collect();
-    Frame { lines: out, placements, hits }
+    (out, placements)
 }
 
 /// Draw the keyboard's cursor: the first row of its target reversed.
@@ -991,9 +1423,10 @@ mod tests {
         let mut want: Vec<String> = (0..40).rev().map(|i| format!("now {i:02}")).collect();
         want.push("earlier conversation".into());
         want.extend((0..15).rev().map(|i| format!("then {i:02}")));
-        for scroll in [0, 7, 38, 39, 40, 41, 50, 55, 70] {
+        // at rest the newest; a first step opens the list there, each more goes one row on
+        for scroll in [0, 1, 8, 39, 40, 41, 42, 51, 56, 70] {
             let v = ViewState { now: 9000.0, scroll, previous: Some(prev.clone()), ..Default::default() };
-            let first = want[scroll.min(want.len() - 1)].clone();
+            let first = want[scroll.saturating_sub(1).min(want.len() - 1)].clone();
             let vm = crate::viewmodel::build(&s, &v);
             let out = text(&view_lines(&vm, scroll, 0, 70, 30, &Theme::default()));
             let h = out.iter().position(|l| l.starts_with("▌ SINCE YOU LOOKED")).expect("since");
@@ -1059,30 +1492,458 @@ mod tests {
     }
 
     #[test]
+    fn a_live_count_names_the_newest_files_on_its_own_line() {
+        let s = Session::from_events("s", &[ev(0.0, MAIN, "prompt", json!({})), stv(1.0, MAIN, "doing: x\nprogress: 0/563 clips | count: clips/*.mp4")]);
+        let drawn = |count: Option<f64>, newest: &[&str], w: usize| {
+            let v = ViewState { now: 9.0, count, newest: newest.iter().map(|n| n.to_string()).collect(), ..Default::default() };
+            text(&view_lines(&crate::viewmodel::build(&s, &v), 0, 0, w, 30, &Theme::default()))
+        };
+        let named = drawn(Some(489.0), &["snapu", "webster", "raiz"], 88);
+        assert!(named.iter().any(|l| l.trim_end() == "  489/563 clips (live)  last: snapu, webster, raiz"), "{named:#?}");
+        // no row more than without them, and in a narrow column cut like any line
+        let plain = drawn(Some(489.0), &[], 88);
+        let blank = |v: &[String]| v.iter().filter(|l| l.trim().is_empty()).count();
+        assert_eq!(blank(&named), blank(&plain), "{named:#?}");
+        assert!(plain.iter().any(|l| l.trim_end() == "  489/563 clips (live)"), "{plain:#?}");
+        assert!(drawn(Some(489.0), &["snapu", "webster"], 36).iter().any(|l| l.starts_with("  489/563 clips (live)  last: snapu") && l.trim_end().ends_with('…')));
+        // all made: nothing is being worked on
+        let done = drawn(Some(563.0), &["snapu"], 88);
+        assert!(!done.iter().any(|l| l.contains("snapu")), "{done:#?}");
+    }
+
+    #[test]
     fn since_section_empties_after_seen() {
         let s = redesign();
-        let out = text(&view_lines(&crate::viewmodel::build(&s, &ViewState { now: 120.0, ..Default::default() }), 0, 0, 100, 60, &Theme::default()));
+        let out = text(&view_lines(&crate::viewmodel::build(&s, &ViewState { now: 120.0, ..Default::default() }), 1, 0, 100, 60, &Theme::default()));
         let h = out.iter().position(|l| l.starts_with("▌ SINCE YOU LOOKED")).unwrap();
         assert!(out[h + 1..].iter().any(|l| l.contains("Merge branch 'size-phone' (45d97ae)")), "{out:#?}");
         assert!(out[h + 1..].iter().any(|l| l.contains("Bug hunt: test infra and builds: 10 bugs")), "{out:#?}");
-        let vm = crate::viewmodel::build(&s, &ViewState { now: 120.0, seen_at: Some(115.0), ..Default::default() });
+        let mut vm = crate::viewmodel::build(&s, &ViewState { now: 120.0, seen_at: Some(115.0), ..Default::default() });
+        vm.layout.hide.push("spare".into());
         let out = text(&view_lines(&vm, 0, 0, 100, 60, &Theme::default()));
         let h = out.iter().position(|l| l.starts_with("▌ SINCE YOU LOOKED")).unwrap();
-        assert!(out[h].contains("nothing new"), "{}", out[h]);
-        assert!(out[h + 1].contains("earlier"), "{out:#?}");
+        assert!(out[h].contains("nothing new · 4 earlier"), "{}", out[h]);
+        assert!(out[h + 1..].iter().all(|l| l.trim().is_empty()), "{out:#?}");
+    }
+
+    /// Notes 200 s apart: `seen` of them from before the user last looked, `new` since.
+    fn looked_after(seen: usize, new: usize) -> ViewModel {
+        let at = |i: usize| 200.0 * i as f64;
+        let evs: Vec<Event> = (0..seen + new).map(|i| stv(at(i + 1), MAIN, &format!("note: entry {i:02}"))).collect();
+        crate::viewmodel::build(&Session::from_events("s", &evs), &ViewState { now: at(seen + new + 1), seen_at: Some(at(seen) + 1.0), ..Default::default() })
+    }
+    /// "Since you looked" as drawn: its title, then its rows.
+    fn since_drawn(lines: &[Line]) -> Vec<String> {
+        let t = text(lines);
+        let h = t.iter().position(|l| l.starts_with("▌ SINCE YOU LOOKED")).unwrap_or_else(|| panic!("{t:#?}"));
+        let end = t[h + 1..].iter().position(|l| l.starts_with('▌')).map_or(t.len(), |n| h + 1 + n);
+        t[h..end].iter().filter(|l| !l.trim().is_empty()).cloned().collect()
+    }
+
+    #[test]
+    fn since_at_rest_is_two_rows_at_most() {
+        for (w, h) in [(88, 49), (73, 40), (60, 24)] {
+            let rest = |seen, new| since_drawn(&view_lines(&looked_after(seen, new), 0, 0, w, h, &Theme::default()));
+            let s = rest(5, 1);
+            assert_eq!(s.len(), 2, "the title and the new entry: {s:#?}");
+            assert!(s[0].contains("1 new · 5 earlier  j/k") && s[1].contains("entry 05"), "{s:#?}");
+            let s = rest(6, 0);
+            assert_eq!(s.len(), 1, "the title alone: {s:#?}");
+            assert!(s[0].contains("nothing new · 6 earlier  j/k"), "{s:#?}");
+            // several: the last one, and how many
+            let s = rest(0, 3);
+            assert_eq!(s.len(), 2, "{s:#?}");
+            assert!(s[0].contains("LOOKED  3 new  j/k") && s[1].contains("entry 02"), "{s:#?}");
+            // nothing more to see: nothing to scroll
+            assert!(rest(0, 1)[0].ends_with("LOOKED  1 new"));
+        }
+    }
+
+    #[test]
+    fn the_rest_opens_with_a_scroll_and_not_by_focus() {
+        let vm = looked_after(5, 2);
+        let drawn = |ui: &Ui, scroll: usize| since_drawn(&frame(&vm, ui, scroll, 0, 88, 49, &Theme::default(), &TextOnly).lines);
+        let in_the_pane = Ui { focused: true, ..Default::default() };
+        assert_eq!(drawn(&in_the_pane, 0), drawn(&Ui::default(), 0));
+        for ui in [&in_the_pane, &Ui::default()] {
+            let s = drawn(ui, 1);
+            assert_eq!(s.len(), 9, "{s:#?}");
+            assert!(s[1].contains("entry 06") && s[2].contains("entry 05") && s[3].contains("┄ earlier ┄") && s[8].contains("entry 00"), "{s:#?}");
+            assert!(drawn(ui, 2)[1].contains("entry 05"));
+        }
+    }
+
+    /// With room for one, a failure not yet fixed is the one, whatever came after it.
+    #[test]
+    fn a_failure_is_not_hidden_behind_newer_news() {
+        let s = Session::from_events(
+            "s",
+            &[stv(1.0, MAIN, "note: before"), ev(200.0, MAIN, "command", json!({"id": "a", "summary": "Build the app", "ok": false, "error": "no key"})), stv(400.0, MAIN, "note: after")],
+        );
+        let vm = crate::viewmodel::build(&s, &ViewState { now: 600.0, ..Default::default() });
+        let drawn = |scroll| since_drawn(&view_lines(&vm, scroll, 0, 88, 40, &Theme::default()));
+        assert!(drawn(0).len() == 2 && drawn(0)[1].contains("✗ failed: Build the app (no key)"), "{:#?}", drawn(0));
+        assert!(drawn(1)[1].contains("after") && drawn(1)[2].contains("✗") && drawn(1)[3].contains("before"), "{:#?}", drawn(1));
+    }
+
+    /// Reading back through a long history is no use through a slit.
+    #[test]
+    fn scrolled_it_takes_half_the_pane_from_the_others() {
+        let s = Session::from_events("s", &[at_work_events(), (0..40).map(|i| stv(-9000.0 + 200.0 * i as f64, MAIN, &format!("note: entry {i:02}"))).collect()].concat());
+        let vm = crate::viewmodel::build(&s, &ViewState { now: 600.0, seen_at: Some(590.0), ..Default::default() });
+        for h in [30, 40, 49] {
+            let rows = |scroll| since_drawn(&view_lines(&vm, scroll, 0, 88, h, &Theme::default())).len();
+            assert_eq!(rows(0), 1, "height {h}");
+            assert!(rows(1) >= h / 2 && rows(3) >= h / 2, "height {h}: {}", rows(3));
+        }
+    }
+
+    /// The user's own session: greenlights posted as being written, 19 steps ago, while the
+    /// app was built and put on the phone. Two artifacts, one helper.
+    fn at_work_events() -> Vec<Event> {
+        let step = |ts: f64, who: &str, id: &str, what: &str, took: f64| [ev(ts - took, who, "command_start", json!({"id": id, "summary": what})), ev(ts, who, "command", json!({"id": id, "tool": "Bash", "summary": what, "ok": true}))];
+        let mut evs = vec![
+            ev(0.0, MAIN, "prompt", json!({})),
+            stv(1.0, MAIN, "goal: Offline app of 568 tricks\nplan:\n- [x] Map the site\n- [>] Greenlights for 568 tricks\n- [ ] Test on the emulator\nartifact: /p/a.md — notes\nartifact: /p/b.md — more"),
+            stv(200.0, MAIN, "doing: Writing greenlights for the 251 backward tricks\nnext: every clip on the emulator\nprogress: 317/568 tricks"),
+            ev(210.0, "h1", "agent_start", json!({"label": "Status pane feedback"})),
+            stv(220.0, "h1", "doing: Making room for current progress: \"since you looked\" down to two lines, and what it frees goes to what is going on\nplan: [x] a; [>] b"),
+        ];
+        for (i, (what, took)) in [("Write the greenlights", 0.2), ("Pair with the phone using the code", 3.0), ("Ask the network where its port is", 15.0), ("Build the signed app", 30.0), ("Look for the port while keeping its Wi-Fi awake", 28.0), ("Install the app on the emulator", 12.0)].iter().enumerate() {
+            evs.extend(step(300.0 + 40.0 * i as f64, MAIN, &format!("m{i}"), what, *took));
+        }
+        evs.extend(step(560.0, "h1", "k0", "Read what earlier rounds found", 6.0));
+        evs.push(ev(588.0, "h1", "command_start", json!({"id": "k1", "summary": "Read the user's pane"})));
+        evs.push(ev(590.0, MAIN, "command_start", json!({"id": "m9", "summary": "Send the app to the phone and install it"})));
+        evs
+    }
+    fn at_work() -> ViewModel {
+        crate::viewmodel::build(&Session::from_events("s", &at_work_events()), &ViewState { now: 600.0, seen_at: Some(590.0), title: "tricking".into(), ..Default::default() })
+    }
+
+    #[test]
+    fn free_rows_go_to_what_is_going_on() {
+        let out: Vec<String> = text(&view_lines(&at_work(), 0, 0, 88, 49, &Theme::default())).iter().map(|l| l.trim_end().to_string()).collect();
+        let at = |p: &str| out.iter().position(|l| l.contains(p)).unwrap_or_else(|| panic!("no {p:?}: {out:#?}"));
+        // the now card: for how long, in how many steps, and the last five of them
+        assert!(out[at("╭─ now ─")].ends_with("─ for 6m · 6 steps ─╮"), "{out:#?}");
+        let d = at("▶ Writing greenlights for the 251");
+        let rows: Vec<&str> = out[d + 1..d + 6].iter().map(|l| l.trim_matches(['│', ' '])).collect();
+        assert!(rows[0].starts_with("⧗ Send the app to the phone and install it") && rows[0].ends_with(" 10s"), "{rows:#?}");
+        assert!(rows[1].starts_with("✓ Install the app on the emulator") && rows[1].ends_with(" 12s"), "{rows:#?}");
+        assert!(rows[4].starts_with("✓ Ask the network where its port is") && rows[4].ends_with(" 15s"), "{rows:#?}");
+        assert!(out[d + 6].contains("next → every clip on the emulator"), "{out:#?}");
+        // the item in progress: how long it has been going
+        assert!(out[at("▶ Greenlights for 568 tricks")].ends_with("   9m"), "{out:#?}");
+        // the helper: its sentence whole, then what it runs and what it ran
+        let h = at("● Status pane feedback");
+        let rows: Vec<&str> = out[h + 1..h + 5].iter().map(|l| l.trim()).collect();
+        assert!(rows[0].starts_with("Making room for current progress") && rows[1].ends_with("goes to what is going on"), "{rows:#?}");
+        assert!(rows[2].starts_with("⧗ Read the user's pane") && rows[2].ends_with(" 12s"), "{rows:#?}");
+        assert!(rows[3].starts_with("✓ Read what earlier rounds found") && rows[3].ends_with(" 6s"), "{rows:#?}");
+    }
+
+    /// `r` pressed at 600 with two helpers at work, one of them and the main agent in a command.
+    fn asked(more: &[Event], page: Option<&str>, now: f64) -> ViewModel {
+        let mut evs = at_work_events();
+        evs.insert(3, ev(212.0, "h2", "agent_start", json!({"label": "Player"})));
+        evs.push(ev(600.0, MAIN, "refresh", json!({"asked": [MAIN, "h1", "h2"], "open": [], "fresh": 0})));
+        evs.extend(more.to_vec());
+        crate::viewmodel::build(&Session::from_events("s", &evs), &ViewState { now, seen_at: Some(590.0), agent: page.map(str::to_string), ..Default::default() })
+    }
+
+    #[test]
+    fn r_shows_who_has_yet_to_answer() {
+        let drawn = |vm: &ViewModel, w: usize, h: usize| -> Vec<String> { text(&view_lines(vm, 0, 0, w, h, &Theme::default())).iter().map(|l| l.trim_end().to_string()).collect() };
+        let row = |out: &[String], what: &str| out.iter().find(|l| l.contains(what)).cloned().unwrap_or_else(|| panic!("no {what:?}: {out:#?}"));
+        let vm = asked(&[], None, 628.0);
+        for (w, h) in [(60, 9), (60, 14), (88, 16), (88, 30), (88, 49), (150, 40), (211, 48)] {
+            let out = drawn(&vm, w, h);
+            assert!(out[1].starts_with("  ↻ asked 3 agents, 0 answered"), "{w}x{h}: {out:#?}");
+        }
+        let out = drawn(&vm, 88, 49);
+        assert_eq!(out[1], "  ↻ asked 3 agents, 0 answered · not yet: main session, Status pane feedback, Player");
+        assert!(row(&out, "↻ Status pane feedback").contains("busy: Read the user's pane, 40s"), "{out:#?}");
+        assert!(row(&out, "↻ Player").contains("asked, gets it at its next step"), "{out:#?}");
+        assert!(row(&out, "╭─ now").ends_with(" busy: Send the app to the phone and install it, 38s ─╮"), "{out:#?}");
+        // a row each: the same there
+        let out = drawn(&vm, 88, 20);
+        assert!(row(&out, "↻ Status pane feedback").contains("busy: Read the user's pane, 40s"), "{out:#?}");
+        // with room for it the line says what keeps them
+        let out = drawn(&vm, 211, 48);
+        assert_eq!(out[1], "  ↻ asked 3 agents, 0 answered · not yet: main session (busy: Send the app to the phone and install it, 38s), Status pane feedback (busy: Read the user's pane, 40s), Player");
+
+        // the answers come in
+        let mut more = vec![stv(630.0, "h2", "doing: x")];
+        let out = drawn(&asked(&more, None, 631.0), 88, 49);
+        assert_eq!(out[1], "  ↻ asked 3 agents, 1 answered · not yet: main session, Status pane feedback");
+        assert!(row(&out, "● Player").contains("Player") && !row(&out, "Player").contains("asked"), "{out:#?}");
+        more.push(ev(632.0, "h1", "agent_stop", json!({})));
+        assert_eq!(drawn(&asked(&more, None, 633.0), 88, 49)[1], "  ↻ asked 3 agents, 1 answered, 1 finished · not yet: main session (busy: Send th…, 43s)", "the time is kept");
+        more.push(stv(640.0, MAIN, "doing: y"));
+        assert_eq!(drawn(&asked(&more, None, 641.0), 88, 49)[1], "  ✓ asked 3 agents, 2 answered, 1 finished");
+        let all = [stv(640.0, MAIN, "doing: y"), stv(640.0, "h1", "doing: y"), stv(641.0, "h2", "doing: y")];
+        assert_eq!(drawn(&asked(&all, None, 642.0), 88, 49)[1], "  ✓ asked 3 agents, all answered");
+        // and the line is blank again
+        assert_eq!(drawn(&asked(&all, None, 700.0), 88, 49)[1], "");
+    }
+
+    #[test]
+    fn r_says_when_the_agents_cannot_be_reached() {
+        let step = |id: &str| ev(610.0, id, "command", json!({"summary": "x", "ok": true}));
+        let line = |more: &[Event], page| text(&view_lines(&asked(more, page, 628.0), 0, 0, 100, 40, &Theme::default()))[if page.is_some() { 2 } else { 1 }].trim_end().to_string();
+        assert_eq!(line(&[step("h1")], None), "  ↻ can't reach the agents: this session runs an older agent-status");
+        assert_eq!(line(&[step("h1")], Some("h1")), "  ↻ can't be asked: this session runs an older agent-status");
+    }
+
+    #[test]
+    fn r_on_a_page_is_about_its_agent() {
+        let line = |more: &[Event], page: &str, now: f64| text(&view_lines(&asked(more, Some(page), now), 0, 0, 88, 40, &Theme::default()))[2].trim_end().to_string();
+        assert_eq!(line(&[], "h1", 628.0), "  ↻ busy: Read the user's pane, 40s");
+        assert_eq!(line(&[], "h2", 628.0), "  ↻ asked, gets it at its next step");
+        assert_eq!(line(&[stv(630.0, "h2", "doing: x")], "h2", 633.0), "  ✓ answered");
+        // asked from its page, and seen from the pane
+        let mut evs = at_work_events();
+        evs.push(ev(600.0, MAIN, "refresh", json!({"asked": ["h1"], "open": [], "fresh": 0})));
+        let line = |evs: &[Event], now: f64| text(&view_lines(&crate::viewmodel::build(&Session::from_events("s", evs), &ViewState { now, ..Default::default() }), 0, 0, 88, 40, &Theme::default()))[1].trim_end().to_string();
+        assert_eq!(line(&evs, 628.0), "  ↻ Status pane feedback  busy: Read the user's pane, 40s");
+        evs.push(stv(630.0, "h1", "doing: x"));
+        assert_eq!(line(&evs, 631.0), "  ✓ Status pane feedback answered");
+    }
+
+    /// More agents than names fit.
+    #[test]
+    fn r_names_as_many_as_fit() {
+        let mut evs = vec![ev(0.0, MAIN, "prompt", json!({})), stv(1.0, MAIN, "doing: x")];
+        let ids: Vec<String> = (0..12).map(|i| format!("h{i}")).collect();
+        evs.extend(ids.iter().enumerate().map(|(i, id)| ev(2.0, id, "agent_start", json!({"label": format!("Greenlights check {i}")}))));
+        evs.push(ev(600.0, MAIN, "refresh", json!({"asked": ([vec![MAIN.to_string()], ids].concat()), "open": [], "fresh": 0})));
+        let vm = crate::viewmodel::build(&Session::from_events("s", &evs), &ViewState { now: 610.0, ..Default::default() });
+        let line = |w: usize| text(&view_lines(&vm, 0, 0, w, 49, &Theme::default()))[1].trim_end().to_string();
+        assert_eq!(line(100), "  ↻ asked 13 agents, 0 answered · not yet: main session, Greenlights check 0 +11");
+        assert_eq!(line(60), "  ↻ asked 13 agents, 0 answered · not yet: main session +12");
+        assert_eq!(line(50), "  ↻ asked 13 agents, 0 answered");
+    }
+
+    /// Twelve artifacts, a plan whose item in progress is as long as the pane is wide.
+    fn many_artifacts() -> ViewModel {
+        let names: String = (0..10).map(|i| format!("artifact: /p/file-{i}.md — file {i}\n")).collect();
+        let mut evs = at_work_events();
+        evs.push(stv(202.0, MAIN, "plan:\n- [x] Map the site\n- [>] Greenlights for all of the 568 tricks, in five passes\n- [ ] Test"));
+        evs.push(stv(203.0, MAIN, &names));
+        crate::viewmodel::build(&Session::from_events("s", &evs), &ViewState { now: 600.0, seen_at: Some(590.0), ..Default::default() })
+    }
+    fn artifact_rows(lines: &[String]) -> Vec<String> {
+        lines.iter().skip_while(|l| !l.starts_with("▌ ARTIFACTS")).skip(1).take_while(|l| !l.trim().is_empty() && !l.starts_with('▌')).cloned().collect()
+    }
+
+    #[test]
+    fn times_cost_no_row_either() {
+        let vm = many_artifacts();
+        let mut bare = vm.clone();
+        bare.plan.iter_mut().flat_map(|p| &mut p.items).for_each(|i| i.since_s = None);
+        for h in 14..60 {
+            let n = |vm: &ViewModel| artifact_rows(&text(&view_lines(vm, 0, 0, 60, h, &Theme::default()))).len();
+            assert_eq!(n(&vm), n(&bare), "height {h}");
+        }
+        let tall = text(&view_lines(&vm, 0, 0, 60, 60, &Theme::default()));
+        assert!(tall.iter().any(|l| l.contains("▶ Greenlights for all") && l.trim_end().ends_with(" 6m")), "{tall:#?}");
+    }
+
+    /// One row short, it drops one artifact, not all of them; none is hidden beside free rows.
+    #[test]
+    fn artifacts_shrink_a_row_at_a_time() {
+        let vm = many_artifacts();
+        let mut counts = Vec::new();
+        for h in 14..60 {
+            let f = frame(&vm, &Ui::default(), 0, 0, 60, h, &Theme::default(), &TextOnly);
+            let (out, rows) = (text(&f.lines), artifact_rows(&text(&f.lines)));
+            let shown = rows.iter().filter(|l| l.contains("file-")).count();
+            let more = rows.iter().find_map(|l| l.trim().strip_prefix("… ")?.split(' ').next()?.parse::<usize>().ok());
+            assert!(shown == 0 || shown + more.unwrap_or(0) == 12, "height {h}: {rows:#?}");
+            assert_eq!(artifact_hits(&f).len(), shown, "height {h}: each one drawn can be clicked");
+            // one free row is too few for an entry and for how many more there are
+            let blank = out.iter().rev().take_while(|l| l.trim().is_empty()).count();
+            assert!(shown == 8 || blank <= 1, "height {h}: {blank} blank rows, {shown} shown\n{out:#?}");
+            counts.push(shown);
+        }
+        let whole = counts.iter().position(|n| *n == 8).unwrap();
+        assert_eq!(counts[whole - 4..whole], [4, 5, 6, 7], "{counts:?}");
+    }
+
+    /// What helpers made to check something is one line, there however much was made for the
+    /// user, and opens to the newest of it.
+    #[test]
+    fn the_helpers_checks_are_one_line() {
+        let mut evs = at_work_events();
+        evs.push(ev(201.0, "h2", "agent_start", json!({"label": "Tests"})));
+        for k in 0..12 {
+            let who = if k % 3 == 0 { "h1" } else { "h2" };
+            evs.push(ev(210.0 + k as f64, who, "artifact", json!({"kind": "picture", "target": format!("/tmp/x/frame-{k}.png")})));
+        }
+        let bare: Vec<Event> = evs.iter().filter(|e| e.ts != 1.0).cloned().collect();
+        let few = crate::viewmodel::build(&Session::from_events("s", &bare), &ViewState { now: 600.0, ..Default::default() });
+        evs.push(stv(203.0, MAIN, &(0..10).map(|i| format!("artifact: /p/file-{i}.md — file {i}\n")).collect::<String>()));
+        let vm = crate::viewmodel::build(&Session::from_events("s", &evs), &ViewState { now: 600.0, ..Default::default() });
+        let fold = vm.artifacts.iter().position(|g| g.scratch).unwrap();
+        let drawn = |vm: &ViewModel, ui: &Ui, h: usize| {
+            let f = frame(vm, ui, 0, 0, 100, h, &Theme::default(), &TextOnly);
+            let t = text(&f.lines);
+            (artifact_rows(&t), t, f.hits)
+        };
+        let (rows, all, hits) = drawn(&vm, &Ui::default(), 60);
+        assert_eq!(rows.len(), 9, "{rows:#?}");
+        assert!(rows[..7].iter().all(|l| l.contains("file-")) && rows[8].trim() == "… 5 more", "{rows:#?}");
+        assert!(rows[7].starts_with("    scratch 12 pictures  last: frame-11.png") && rows[7].contains("2 helpers"), "{}", rows[7]);
+        assert!(all.iter().any(|l| l.starts_with("▌ ARTIFACTS  12 · 12 new")), "counted without them: {all:#?}");
+        assert_eq!(hits.iter().filter(|h| h.target.group() == Some(fold)).map(|h| h.target.item()).collect::<Vec<_>>(), [None], "one target, itself");
+        // a row short, it goes before what was made for the user
+        let short = (14..60).rev().find(|h| drawn(&vm, &Ui::default(), *h).0.len() < 9).unwrap();
+        let (rows, ..) = drawn(&vm, &Ui::default(), short);
+        assert!(rows.iter().filter(|l| l.contains("file-")).count() == 7 && !rows.iter().any(|l| l.contains("scratch")) && rows[7].trim() == "… 6 more", "{rows:#?}");
+        // opened by hand: the newest, whose each is, and how many more
+        let open = Ui { open: vec!["scratch".into()], ..Default::default() };
+        let (rows, _, hits) = drawn(&vm, &open, 80);
+        let at = rows.iter().position(|l| l.contains("scratch")).unwrap();
+        assert!(rows[at + 1].trim_start().starts_with("frame-11.png  /tmp/x") && rows[at + 1].contains("Tests"), "{rows:#?}");
+        assert!(rows[at + 8].contains("frame-4.png") && rows[at + 9].trim() == "… 4 older, on their helpers' pages", "{rows:#?}");
+        assert_eq!(hits.iter().filter(|h| h.target.group() == Some(fold) && h.target.item().is_some()).count(), 8);
+        // with nothing for the user yet, no count of it
+        let (_, all, _) = drawn(&few, &Ui::default(), 60);
+        assert!(all.iter().any(|l| l.trim_end() == "▌ ARTIFACTS"), "{all:#?}");
+    }
+
+    /// The pictures of an open set go before the sets themselves, and the older sets before
+    /// the pictures of a new one.
+    #[test]
+    fn a_short_pane_closes_a_set_before_it_hides_it() {
+        let vm = crate::viewmodel::build(&redesign(), &ViewState { now: 120.0, ..Default::default() });
+        assert_eq!(vm.artifacts.len(), 3, "a merge, a doc, a set of three");
+        let names = |h: usize| -> Vec<&'static str> {
+            let rows = artifact_rows(&text(&view_lines(&vm, 0, 0, 100, h, &Theme::default())));
+            rows.iter().map(|l| if l.contains("/nope/") { "picture" } else if l.contains(" set ") { "set" } else if l.contains("more") { "more" } else { "one" }).collect()
+        };
+        let tall = (20..60).find(|h| names(*h).contains(&"picture")).unwrap();
+        assert_eq!(names(tall), ["one", "one", "set", "picture", "picture", "picture"]);
+        for h in tall - 3..tall {
+            assert_eq!(names(h), ["one", "one", "set"], "height {h}");
+        }
+        assert_eq!(names(tall - 4), ["one", "more"]);
+    }
+
+    /// Side by side the columns are narrow: what is cut there wraps while rows are free.
+    #[test]
+    fn free_rows_let_long_lines_wrap() {
+        let mut vm = at_work();
+        vm.layout.rows = vec![vec!["now".into(), "plan".into()]];
+        vm.layout.show = vec!["now".into(), "plan".into()];
+        vm.next = Some("every clip on the emulator, then dark mode, large text and landscape".into());
+        let drawn = |h: usize| text(&view_lines(&vm, 0, 0, 88, h, &Theme::default()));
+        // the left column's words, as they read down it
+        let card = |h: usize| -> String { drawn(h).iter().filter_map(|l| l.strip_prefix("│ ")).filter_map(|l| l.split('│').next()).map(str::trim).collect::<Vec<_>>().join(" ") };
+        let tall = card(49);
+        assert!(tall.contains("⧗ Send the app to the phone and") && tall.contains("install it") && tall.contains("large text and landscape") && !tall.contains('…'), "{tall}");
+        assert!(drawn(49).iter().any(|l| l.contains("⧗ Send the app to the phone and") && l.contains(" 10s │")), "the time on its first row");
+        let short = (20..49).rev().find(|h| card(*h).contains('…')).expect("cut before a step is dropped");
+        assert!(card(short).contains("Ask the network"), "{}", card(short));
+    }
+
+    /// Cut short, the card keeps what runs now over why.
+    #[test]
+    fn a_short_card_keeps_what_runs_now() {
+        let mut vm = at_work();
+        vm.why = Some("the site has no text for them".into());
+        for h in 8..60 {
+            let out = text(&view_lines(&vm, 0, 0, 88, h, &Theme::default()));
+            let at = |w: &str| out.iter().position(|l| l.contains(w));
+            assert!(at("⧗ Send the app to the phone").is_some(), "height {h}: {out:#?}");
+            // with its steps listed, why stands by what it explains
+            assert!(at("✓ Install the app").is_none() || at("because the site") < at("⧗ Send the app"), "height {h}: {out:#?}");
+        }
+    }
+
+    /// Steps are the first thing to go: at no height do they take a row from anything else.
+    #[test]
+    fn steps_take_only_free_rows() {
+        let mut vm = at_work();
+        vm.layout.hide.push("spare".into());
+        let mut bare = vm.clone();
+        bare.steps.clear();
+        bare.agents.iter_mut().for_each(|a| (a.doing, a.steps) = (None, Vec::new()));
+        let steps = |l: &str| l.contains("⧗") || l.contains("✓ Install") || l.contains("✓ Look for") || l.contains("✓ Build the") || l.contains("✓ Ask the") || l.contains("✓ Read what");
+        let mut seen = 0;
+        for h in 8..60 {
+            let drawn = |vm: &ViewModel| -> Vec<String> { text(&view_lines(vm, 0, 0, 88, h, &Theme::default())).into_iter().filter(|l| !l.trim().is_empty() && !steps(l)).collect() };
+            let (with, without) = (drawn(&vm), drawn(&bare));
+            for l in without.iter().filter(|l| !l.contains("Making room")) {
+                assert!(with.contains(l), "height {h}: lost {l:?}\n{with:#?}");
+            }
+            let n = text(&view_lines(&vm, 0, 0, 88, h, &Theme::default())).iter().filter(|l| steps(l)).count();
+            assert!(n >= seen || h < 24, "height {h}: a taller pane shows no fewer steps");
+            seen = n;
+        }
+        assert_eq!(seen, 7);
+    }
+
+    /// At rest the older entries are not on screen, so the first step to them must not
+    /// jump past any, however many rows a step of the wheel is.
+    #[test]
+    fn scrolling_shows_every_entry_and_comes_back_to_rest() {
+        for (seen, new) in [(9, 0), (9, 1), (9, 2), (9, 5), (0, 4)] {
+            let vm = looked_after(seen, new);
+            for by in [1, 3] {
+                let (mut scroll, mut shown) = (0, std::collections::BTreeSet::new());
+                loop {
+                    let s = since_drawn(&view_lines(&vm, scroll, 0, 88, 14, &Theme::default()));
+                    shown.extend(s[1..].iter().filter_map(|l| l.split("entry ").nth(1)).map(str::to_string));
+                    let next = since_scroll(scroll, by, since_len(&vm));
+                    if next == scroll {
+                        break;
+                    }
+                    scroll = next;
+                }
+                assert_eq!(shown.len(), seen + new, "{seen} seen, {new} new, by {by}: {shown:?}");
+                for _ in 0..20 {
+                    scroll = since_scroll(scroll, -by, since_len(&vm));
+                }
+                assert_eq!(scroll, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_pane_gives_since_no_row_it_has_nothing_for() {
+        let vm = crate::viewmodel::build(&redesign(), &ViewState { now: 120.0, seen_at: Some(119.0), ..Default::default() });
+        assert_eq!(vm.older.len(), 4, "a tick, a note, a result, a merge");
+        let h = 14;
+        let out = text(&view_lines(&vm, 0, 0, 100, h, &Theme::default()));
+        assert!(out[h - 1].starts_with("▌ SINCE YOU LOOKED  nothing new · 4 earlier"), "{out:#?}");
+        // scrolled, it has rows to show them in
+        let out = text(&view_lines(&vm, 1, 0, 100, h, &Theme::default()));
+        assert!(out.iter().any(|l| l.contains("Merge branch 'size-phone'")), "{out:#?}");
+        // the click that focuses the pane lands on the frame drawn before it: opening the
+        // section moves nothing above it
+        for (seen_at, h) in [None, Some(119.0)].into_iter().flat_map(|s| (6..60).map(move |h| (s, h))) {
+            let vm = crate::viewmodel::build(&redesign(), &ViewState { now: 120.0, seen_at, ..Default::default() });
+            let hits = |ui: &Ui| frame(&vm, ui, 0, 0, 100, h, &Theme::default(), &TextOnly).hits;
+            assert_eq!(hits(&Ui::default()), hits(&Ui { focused: true, ..Default::default() }), "height {h}");
+        }
     }
 
     #[test]
     fn short_pane_shrinks_in_order() {
         let vm = crate::viewmodel::build(&redesign(), &ViewState { now: 120.0, ..Default::default() });
-        let tall = text(&view_lines(&vm, 0, 0, 100, 60, &Theme::default()));
+        let tall = text(&view_lines(&vm, 1, 0, 100, 60, &Theme::default()));
         assert!(tall.iter().any(|l| l.contains("desktop cuts merged")), "{tall:#?}");
         let out = text(&view_lines(&vm, 0, 0, 100, 24, &Theme::default()));
         let has = |p: &str| out.iter().any(|l| l.contains(p));
         // the now card, the open plan items and the running helper stay
         assert!(has("Fixing the library bugs") && has("Ranked list for you") && has("Bug hunt: sheet viewer changes"), "{out:#?}");
-        // since you looked gives way first, then Artifacts shrinks to its count line
-        assert!(has("ARTIFACTS") && !has("RANKED.md"), "{out:#?}");
+        // since you looked gives way first, then a set's pictures, then the artifacts
+        assert!(has("RANKED.md") && has("pick a header") && !has("/nope/a.png"), "{out:#?}");
+        let out = text(&view_lines(&vm, 0, 0, 100, 19, &Theme::default()));
+        let has = |p: &str| out.iter().any(|l| l.contains(p));
+        assert!(has("ARTIFACTS") && !has("RANKED.md") && has("10 bugs: 5 missed gates"), "{out:#?}");
         // then the finished helpers, then the done items
         let out = text(&view_lines(&vm, 0, 0, 100, 16, &Theme::default()));
         let has = |p: &str| out.iter().any(|l| l.contains(p));
@@ -1096,7 +1957,7 @@ mod tests {
         assert!(out[0].contains("NEEDS YOU") && out[0].contains("videos"), "{out:#?}");
         assert!(out.iter().any(|l| l.starts_with("╭─ ? needs you")));
         assert!(out.iter().any(|l| l.contains("▶ Downloading the rest, 8 at a time")));
-        assert!(out.iter().any(|l| l.contains("⧗ Download remaining 17  running 37s")), "{out:#?}");
+        assert!(out.iter().any(|l| l.contains("⧗ Download remaining 17  ") && l.contains(" 37s")), "{out:#?}");
         assert!(out.iter().any(|l| l.contains("◉ download")));
         assert!(out.iter().any(|l| l.contains("41%")));
         assert!(out.iter().any(|l| l.starts_with("▌ WORK") && l.contains("1/3") && l.contains("1 running")), "{out:#?}");
@@ -1283,10 +2144,53 @@ mod tests {
     fn cells_text(b: &Buffer, h: &Hit) -> String {
         h.cols.clone().map(|x| b[(x, h.row)].symbol().to_string()).collect()
     }
+    #[test]
+    fn the_now_card_opens_the_main_agents_page_and_a_page_no_other() {
+        let mut vm = busy();
+        vm.everyone = vec![crate::viewmodel::Who { id: "main".into(), known: true, ..Default::default() }];
+        for height in [16, 30, 60] {
+            let f = frame(&vm, &Ui::default(), 0, 0, 90, height, &Theme::default(), &TextOnly);
+            let text = f.lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>();
+            let rows: Vec<usize> = f.hits.iter().filter(|h| h.target == HitTarget::Agent(0)).map(|h| h.row as usize).collect();
+            let top = text.iter().position(|l| l.starts_with("╭─ now")).unwrap();
+            let end = top + text[top..].iter().position(|l| l.starts_with('╰')).unwrap();
+            assert_eq!(rows, (top..=end).collect::<Vec<_>>(), "{height}: {text:#?}");
+        }
+    }
+
+    /// The blank line under the header names the keys while they work, and takes no row.
+    #[test]
+    fn the_focused_pane_names_its_keys_where_there_was_nothing() {
+        let who = |id: &str| crate::viewmodel::Who { id: id.into(), name: id.into(), known: true, ..Default::default() };
+        let mut vm = busy();
+        vm.everyone = vec![who("main"), who("h1")];
+        let rows = |vm: &ViewModel, ui: &Ui, h: usize| text(&frame(vm, ui, 0, 0, 88, h, &Theme::default(), &TextOnly).lines);
+        let on = Ui { focused: true, ..Default::default() };
+        let (off_rows, on_rows) = (rows(&vm, &Ui::default(), 50), rows(&vm, &on, 50));
+        assert_eq!(off_rows[1].trim(), "");
+        assert!(on_rows[1].contains("→ agents") && on_rows[1].contains("? keys"), "{}", on_rows[1]);
+        assert_eq!(off_rows[2..], on_rows[2..], "nothing else moves");
+        // the row given up in a short pane stays with what took it
+        let short = (12..50).find(|h| !rows(&vm, &Ui::default(), *h)[1].trim().is_empty());
+        if let Some(h) = short {
+            assert_eq!(rows(&vm, &Ui::default(), h)[1], rows(&vm, &on, h)[1]);
+        }
+        // with no artifacts, whose section has it otherwise, what the last key did is said here
+        assert!(vm.artifacts.is_empty());
+        let said = Ui { focused: true, footer: Some("nothing to open yet".into()), ..Default::default() };
+        assert!(rows(&vm, &said, 50)[1].contains("nothing to open yet"));
+        // alone, the main agent has no others to page to
+        vm.everyone.truncate(1);
+        assert!(!rows(&vm, &on, 50)[1].contains("agents"), "{}", rows(&vm, &on, 50)[1]);
+    }
+
+    fn artifact_hits(f: &Frame) -> Vec<Hit> {
+        f.hits.iter().filter(|h| h.target.group().is_some()).cloned().collect()
+    }
     /// The words a hit's row must show: a set's title, an item's file name or hash.
     fn shown_for(vm: &ViewModel, t: HitTarget) -> String {
-        let g = &vm.artifacts[t.group];
-        match t.item {
+        let g = &vm.artifacts[t.group().unwrap()];
+        match t.item() {
             None => g.title.clone().unwrap_or_else(|| g.name.replace('_', " ")),
             Some(i) => {
                 let it = &g.items[i];
@@ -1301,11 +2205,12 @@ mod tests {
         let f = frame(&vm, &Ui::default(), 0, 0, 100, 60, &Theme::default(), &TextOnly);
         let b = buf(&f.lines, 100);
         // the set's row, each listed picture, the merge, the doc
-        assert!(f.hits.iter().any(|h| h.target.item.is_none()), "the set's own row: {:?}", f.hits);
-        let targets: Vec<HitTarget> = f.hits.iter().map(|h| h.target).collect();
+        let hits = artifact_hits(&f);
+        assert!(hits.iter().any(|h| h.target.item().is_none()), "the set's own row: {hits:?}");
+        let targets: Vec<HitTarget> = hits.iter().map(|h| h.target).collect();
         let n_items: usize = vm.artifacts.iter().map(|g| if g.items.len() > 1 || g.title.is_some() { g.items.len() + 1 } else { 1 }).sum();
-        assert_eq!(targets.len(), n_items, "{:?}", f.hits);
-        for h in &f.hits {
+        assert_eq!(targets.len(), n_items, "{hits:?}");
+        for h in &hits {
             let row = cells_text(&b, h);
             assert!(row.contains(&shown_for(&vm, h.target)), "{h:?}: {row:?}");
             assert_eq!(h.cols, 0..100, "a row is clickable across the pane");
@@ -1320,12 +2225,13 @@ mod tests {
         for height in (4..60).rev() {
             let f = frame(&vm, &Ui::default(), 0, 0, 100, height, &Theme::default(), &TextOnly);
             let b = buf(&f.lines, 100);
-            for h in &f.hits {
+            let hits = artifact_hits(&f);
+            for h in &hits {
                 assert!((h.row as usize) < height);
                 let row = cells_text(&b, h);
                 assert!(row.contains(&shown_for(&vm, h.target)), "height {height}, {h:?}: {row:?}");
             }
-            shed |= f.hits.is_empty() && text(&f.lines).iter().any(|l| l.starts_with("▌ ARTIFACTS"));
+            shed |= hits.is_empty() && text(&f.lines).iter().any(|l| l.starts_with("▌ ARTIFACTS"));
         }
         assert!(shed, "a short pane sheds the artifacts to their count line, with no targets");
     }
@@ -1337,8 +2243,8 @@ mod tests {
         vm.layout.show = vec!["now".into(), "artifacts".into()];
         let f = frame(&vm, &Ui::default(), 0, 0, 160, 60, &Theme::default(), &TextOnly);
         let b = buf(&f.lines, 160);
-        assert!(!f.hits.is_empty());
-        for h in &f.hits {
+        assert!(!artifact_hits(&f).is_empty());
+        for h in &artifact_hits(&f) {
             assert!(h.cols.start >= 80 && h.cols.end <= 160, "{h:?}");
             assert!(cells_text(&b, h).contains(&shown_for(&vm, h.target)), "{h:?}");
         }
@@ -1359,10 +2265,10 @@ mod tests {
             let color = crate::kitty::id_color(p.id);
             let (x, y) = (0..f.lines.len() as u16).flat_map(|y| (0..120u16).map(move |x| (x, y))).find(|&(x, y)| b[(x, y)].fg == color).expect("a placeholder cell");
             let want = vm.artifacts[0].items.iter().position(|i| i.target == p.path).unwrap();
-            assert_eq!(hit_at(&f.hits, x, y), Some(HitTarget { group: 0, item: Some(want) }), "picture {k}");
+            assert_eq!(hit_at(&f.hits, x, y), Some(HitTarget::Artifact { group: 0, item: Some(want) }), "picture {k}");
         }
         // the three are side by side: their targets don't overlap
-        let pics: Vec<&Hit> = f.hits.iter().filter(|h| h.target.item.is_some()).collect();
+        let pics: Vec<&Hit> = f.hits.iter().filter(|h| h.target.item().is_some()).collect();
         for p in &pics {
             for q in &pics {
                 if p.target != q.target && p.row == q.row {
@@ -1391,7 +2297,7 @@ mod tests {
         assert_eq!(digits, ['1', '2', '3'], "{t:#?}");
         assert!(t[at].contains("⏎ open"), "the keys, while focused: {}", t[at]);
         // the cursor's set is marked
-        let cur = Ui { focused: true, cursor: Some(HitTarget { group: 1, item: Some(0) }), ..Default::default() };
+        let cur = Ui { focused: true, cursor: Some(HitTarget::Artifact { group: 1, item: Some(0) }), ..Default::default() };
         let (t, _, _) = rows(&cur, 60);
         assert!(t.iter().any(|l| l.starts_with("▸2")), "{t:#?}");
         // the footer, right under the title, and kept when the pane is short
@@ -1414,21 +2320,21 @@ mod tests {
         // everything seen: the set is its one line
         let vm = crate::viewmodel::build(&s, &ViewState { now: 120.0, seen_at: Some(119.0), ..Default::default() });
         let gi = vm.artifacts.iter().position(|g| g.title.as_deref() == Some("pick a header")).unwrap();
-        let n = |ui: &Ui| frame(&vm, ui, 0, 0, 100, 60, &Theme::default(), &TextOnly).hits.iter().filter(|h| h.target.group == gi).count();
+        let n = |ui: &Ui| frame(&vm, ui, 0, 0, 100, 60, &Theme::default(), &TextOnly).hits.iter().filter(|h| h.target.group() == Some(gi)).count();
         assert_eq!(n(&Ui::default()), 1);
         let open = Ui { open: vec![vm.artifacts[gi].name.clone()], ..Default::default() };
         assert_eq!(n(&open), 4, "the set's row and its 3 items");
         // a new set is open; closed by hand, it is its one line
         let vm2 = crate::viewmodel::build(&s, &ViewState { now: 120.0, ..Default::default() });
         let closed = Ui { closed: vec![vm.artifacts[gi].name.clone()], ..Default::default() };
-        let n2 = frame(&vm2, &closed, 0, 0, 100, 60, &Theme::default(), &TextOnly).hits.iter().filter(|h| h.target.group == gi).count();
+        let n2 = frame(&vm2, &closed, 0, 0, 100, 60, &Theme::default(), &TextOnly).hits.iter().filter(|h| h.target.group() == Some(gi)).count();
         assert_eq!(n2, 1);
     }
 
     #[test]
     fn the_cursor_is_drawn_reversed_on_its_first_row() {
         let vm = crate::viewmodel::build(&redesign(), &ViewState { now: 120.0, ..Default::default() });
-        let target = HitTarget { group: 1, item: Some(0) };
+        let target = HitTarget::Artifact { group: 1, item: Some(0) };
         let f = frame(&vm, &Ui { focused: true, cursor: Some(target), ..Default::default() }, 0, 0, 100, 60, &Theme::default(), &TextOnly);
         let mut b = buf(&f.lines, 100);
         mark_cursor(&mut b, &f.hits, Some(target));

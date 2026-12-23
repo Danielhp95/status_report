@@ -77,7 +77,7 @@ STATUS
 
 | key | write it as |
 |---|---|
-| `progress` | `n/m unit`, optional `\| eta: 4m`, `\| count: videos/*/*.mp4` (the pane counts the files itself) |
+| `progress` | `n/m unit`, optional `\| eta: 4m`, `\| count: videos/*/*.mp4` (the pane counts the files itself, and names the last ones made) |
 | `watch` | a log file a background job writes: the pane tails it live |
 | `phase` | `plan > [build] > review > ship` |
 | `question` / `hypothesis` / `confidence` / `evidence` | an investigation: the question, your best guess, how sure, `- [x]` for / `- [-]` against |
@@ -234,8 +234,9 @@ going for"), pin it: `panel look: image <path> pin "the look"`.
 **When to post:** your phase or step changes, a plan item finishes, your
 guess changes, you make a call the user will notice, you start waiting on the
 user, or the pane asks. Don't post on every tool call: commands are logged
-for you, and a long command shows as running with its `description`. So give
-every Bash call a `description` that says what it does for the goal. If you
+for you, and your last few show under `doing` by their `description`, with the
+time each took. So give every Bash call a `description` that says what it does
+for the goal, in words the user knows. If you
 keep a todo list with TodoWrite, the pane shows it as your plan until you
 post a `plan:` of your own.
 

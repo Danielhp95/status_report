@@ -37,7 +37,12 @@ meaning or goes away, bump `viewmodel::VERSION`.
 
 Version 3 added: `header.active_agents`, `header.last_step_s`, `header.failure`;
 `ask.answered`, `ask.who`; plan `items[].backing` (`{kind: running|unconfirmed, agent,
-age_s|finished_s, line, steps_done, steps_total}`) and `plan.drift`; `progress.retired_stale`;
+age_s|finished_s, line, steps_done, steps_total}`) and `plan.drift`; `progress.retired_stale`
+and `progress.newest` (of a live count's files, the names of the last ones made);
+`steps[{text, state: running|ok|failed, took_s, before}]` (the main agent's last steps,
+newest first; `before` it said what it is doing now), `doing_s` and `doing_steps` (how long
+it has said so, and its steps since); `agents[].doing` and `agents[].steps`; plan
+`items[].since_s` (since when an item is done, or being done);
 `agents[].result`, `agents[].new` and `agents_earlier` (finished helpers are listed only
 while new); `artifacts[{name,title,kind,who,age_s,new,temporary,pinned,items[{kind,name,
 target,what,age_s,new,temporary,picture}]}]`; `since[]` and `older[]` (`{age_s,who,kind,

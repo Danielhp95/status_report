@@ -1,16 +1,20 @@
-//! What the pane's keys and mouse do: a click opens the artifact drawn under it, a
-//! right-click previews it, and the keyboard walks the same targets. Pure apart from
-//! [`Effects`], which the view gives the real world and tests a recorder.
+//! What the pane's keys and mouse do: a click opens the artifact or the agent drawn under
+//! it, a right-click previews an artifact, and the keyboard walks the same targets. Pure
+//! apart from [`Effects`], which the view gives the real world and tests a recorder.
 //!
 //! Keys, with no cursor: `j`/`k` (and the wheel) scroll "since you looked", `g` goes to
 //! its top, `r` reloads, `q` (and `Esc`) quit. `Tab` puts a cursor on the first artifact;
-//! then `j`/`k`/arrows move it, `Enter`/`o` open, `p`/`Space` preview, `y` copies, `g`
-//! goes to the first, and `Esc` takes the cursor away. `1`–`9` open a set's row at any
-//! time (a set opens, then `a`/`b`/`c` pick its picture), `o` with no cursor opens the
-//! newest, `za` opens or closes a set, and `?` lists the keys. A text file opens in the
+//! then `j`/`k`/arrows move it, up to the agents too, `Enter`/`o` open, `p`/`Space` preview,
+//! `y` copies, `g` goes to the first, and `Esc` takes the cursor away. `1`–`9` open a set's
+//! row at any time (a set opens, then `a`/`b`/`c` pick its picture), `o` with no cursor opens
+//! the newest, `za` opens or closes a set, and `?` lists the keys. A text file opens in the
 //! editor, in a popup.
+//!
+//! `→` and `←` (`l`, `h`) page through the agents and back round to the pane. On an agent's
+//! page `j`/`k`, the wheel, `Space`, `PgUp`/`PgDn`, `g` and `G` scroll it, and `Esc` or `q`
+//! goes back.
 
-use crate::gloss::{Hit, HitTarget, Ui};
+use crate::gloss::{Hit, HitTarget, Place, Ui};
 use crate::open::{self, Display, Refusal, Target};
 use crate::viewmodel::{ArtifactGroupRow, ArtifactRow, ViewModel};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
@@ -23,8 +27,12 @@ const FOCUS_CLICK: Duration = Duration::from_millis(300);
 const FOOTER: Duration = Duration::from_secs(5);
 /// One open per artifact per this long (a double-click opens one window).
 const AGAIN: Duration = Duration::from_secs(1);
+/// A click this soon after one that opened a page is the second of a double-click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
-pub const KEYS: &str = "click/⏎ open · o newest · p preview · y copy · tab j k move · 1-9 a row · za a set";
+pub const KEYS: &str = "→ agents · click/⏎ open · o newest · p preview · y copy · tab j k move · 1-9 a row · za a set";
+/// On an agent's page.
+pub const PAGE_KEYS: &str = "j k space g G scroll · ← → other agents · tab ⏎ open · p preview · y copy · esc back";
 
 /// What the world does for the pane; tests record it.
 pub trait Effects {
@@ -78,7 +86,7 @@ impl Effects for Live {
 /// The link a terminal opens on shift+click for what `t` stands for: a page's URL, a
 /// file's `file://` URI; none for a set's row or a commit.
 pub fn link_for(vm: &ViewModel, t: HitTarget, host: &str) -> Option<String> {
-    let (_, it) = item(vm, t)?;
+    let (_, _, it) = item(vm, t)?;
     let it = it?;
     if matches!(it.kind.as_str(), "commit" | "merge" | "push") {
         return None;
@@ -126,7 +134,8 @@ pub enum Outcome {
     /// Scroll "since you looked" by this many rows.
     Scroll(isize),
     Top,
-    Reload,
+    /// Ask the agents (on a page: its own) for a fresh status, and read the log again.
+    Refresh,
     Quit,
 }
 
@@ -144,11 +153,24 @@ pub struct Controller {
     picked: Option<usize>,
     /// `z` was pressed: an `a` next folds or unfolds a set.
     fold: bool,
+    /// The agent whose page is open, by id; None is the pane.
+    page: Option<String>,
+    /// Where that page is scrolled to, in rows from its end, and how it was last drawn.
+    from_end: Option<usize>,
+    place: Place,
+    /// Where the cursor was when it opened the page, to go on from there.
+    left: Option<HitTarget>,
+    /// When a click last changed the page.
+    turned: Option<Instant>,
+    /// Why `r` asked nobody, and since when that is shown.
+    notice: Option<(String, Instant)>,
 }
 
-fn item(vm: &ViewModel, t: HitTarget) -> Option<(&ArtifactGroupRow, Option<&ArtifactRow>)> {
-    let g = vm.artifacts.get(t.group)?;
-    Some((g, t.item.and_then(|i| g.items.get(i))))
+/// The artifact `t` stands for: its set's place, the set, and the item (None: the set).
+fn item(vm: &ViewModel, t: HitTarget) -> Option<(usize, &ArtifactGroupRow, Option<&ArtifactRow>)> {
+    let gi = t.group()?;
+    let g = vm.artifacts.get(gi)?;
+    Some((gi, g, t.item().and_then(|i| g.items.get(i))))
 }
 
 /// The targets in drawing order, each once.
@@ -177,7 +199,53 @@ impl Controller {
             footer: self.footer.as_ref().filter(|(_, at, d)| now.duration_since(*at) < *d).map(|(s, ..)| s.clone()),
             open: self.open.clone(),
             closed: self.closed.clone(),
+            from_end: self.from_end,
+            notice: self.notice.as_ref().filter(|(_, at)| now.duration_since(*at) < FOOTER).map(|(s, _)| s.clone()),
         }
+    }
+
+    /// Say, where the count of answers would be, why `r` asked nobody.
+    pub fn notice(&mut self, s: impl Into<String>, now: Instant) {
+        self.notice = Some((s.into(), now));
+    }
+
+    /// The agent whose page is open.
+    pub fn page(&self) -> Option<&str> {
+        self.page.as_deref()
+    }
+
+    /// Where the page stood in the frame just drawn; None when the pane was drawn, for want
+    /// of an agent by that name.
+    pub fn drew(&mut self, place: Option<Place>) {
+        match place {
+            Some(p) => self.place = p,
+            None => (self.page, self.from_end) = (None, None),
+        }
+    }
+
+    /// Open an agent's page at its top, or (None) go back to the pane.
+    fn turn(&mut self, to: Option<String>) -> Outcome {
+        self.cursor = self.left.take().filter(|_| to.is_none());
+        (self.page, self.from_end) = (to, None);
+        Outcome::Top
+    }
+
+    /// The page `by` places on from this one; the pane comes before the first and after the
+    /// last.
+    fn flip(&mut self, by: isize, vm: &ViewModel) -> Outcome {
+        let ids: Vec<&str> = vm.pages().into_iter().map(|i| vm.everyone[i].id.as_str()).collect();
+        let here = self.page().and_then(|p| ids.iter().position(|id| *id == p)).map_or(0, |i| i as isize + 1);
+        let to = (here + by).rem_euclid(ids.len() as isize + 1) as usize;
+        self.left = None;
+        self.turn(to.checked_sub(1).map(|i| ids[i].to_string()))
+    }
+
+    /// Scroll the page. At its top it follows what comes in there, elsewhere it stands still.
+    fn scroll(&mut self, by: isize) -> Outcome {
+        let to = self.place.top.saturating_add_signed(by).min(self.place.last);
+        self.from_end = (to > 0).then(|| self.place.len - to);
+        self.place.top = to;
+        Outcome::Redraw
     }
 
     fn say(&mut self, s: impl Into<String>, now: Instant) {
@@ -196,7 +264,8 @@ impl Controller {
                 self.focused = false;
                 self.cursor = None;
                 self.press = None;
-                Outcome::Redraw
+                // a pane left scrolled would hide what is new
+                Outcome::Top
             }
             Event::Mouse(m) => {
                 let at = crate::gloss::hit_at(hits, m.column, m.row);
@@ -204,7 +273,8 @@ impl Controller {
                     MouseEventKind::Down(b @ (MouseButton::Left | MouseButton::Right)) => {
                         let came = self.focus_at.is_some_and(|f| now.duration_since(f) < FOCUS_CLICK);
                         self.focus_at = None;
-                        self.press = at.map(|t| (b, t, came));
+                        let double = self.turned.is_some_and(|t| now.duration_since(t) < DOUBLE_CLICK);
+                        self.press = at.filter(|_| !double).map(|t| (b, t, came));
                         // the click that focused the pane on nothing: stay, for the keys
                         Outcome::Nothing
                     }
@@ -212,6 +282,18 @@ impl Controller {
                         let Some((pb, t, came)) = self.press.take() else { return Outcome::Nothing };
                         if pb != b || at != Some(t) {
                             return Outcome::Nothing;
+                        }
+                        // an agent's page: the pane keeps the focus, to scroll it and to write
+                        let page = match t {
+                            // most of the pane is its now card: a click there may only focus it
+                            HitTarget::Agent(0) if came && self.page.is_none() => return Outcome::Nothing,
+                            HitTarget::Agent(i) => Some(vm.everyone.get(i).map(|w| w.id.clone())),
+                            HitTarget::Overview => Some(None),
+                            HitTarget::Artifact { .. } => None,
+                        };
+                        if let Some(to) = page {
+                            (self.turned, self.left) = (Some(now), None);
+                            return self.turn(to);
                         }
                         if !came {
                             self.cursor = Some(t);
@@ -222,6 +304,8 @@ impl Controller {
                         }
                         Outcome::Redraw
                     }
+                    MouseEventKind::ScrollDown if self.page.is_some() => self.scroll(3),
+                    MouseEventKind::ScrollUp if self.page.is_some() => self.scroll(-3),
                     MouseEventKind::ScrollDown => Outcome::Scroll(3),
                     MouseEventKind::ScrollUp => Outcome::Scroll(-3),
                     _ => Outcome::Nothing,
@@ -250,13 +334,41 @@ impl Controller {
             };
             targets.get(i).copied()
         };
+        // the artifacts first, as the agents have keys of their own
+        let start = || targets.iter().copied().find(|t| t.group().is_some()).or(step(None, 0));
+        let agent = |c: Option<HitTarget>| match c {
+            Some(HitTarget::Agent(i)) => vm.everyone.get(i).map(|w| w.id.clone()),
+            _ => None,
+        };
+        let (page, free) = (self.page.is_some(), self.cursor.is_none());
+        let rows = self.place.room as isize;
         match code {
             KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => Outcome::Quit,
+            KeyCode::Right | KeyCode::Char('l') if free => self.flip(1, vm),
+            KeyCode::Left | KeyCode::Char('h') if free => self.flip(-1, vm),
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter | KeyCode::Char('o') if agent(self.cursor).is_some() => {
+                let at = self.cursor.filter(|_| !page);
+                let o = self.turn(agent(self.cursor));
+                self.left = at;
+                o
+            }
+            KeyCode::Char('q') if page => self.turn(None),
+            KeyCode::Esc if page && free => self.turn(None),
+            KeyCode::Char('d') if page && mods.contains(KeyModifiers::CONTROL) => self.scroll(rows / 2),
+            KeyCode::Char('u') if page && mods.contains(KeyModifiers::CONTROL) => self.scroll(-rows / 2),
+            KeyCode::Char('j') | KeyCode::Down if page && free => self.scroll(1),
+            KeyCode::Char('k') | KeyCode::Up if page && free => self.scroll(-1),
+            // two rows stay in sight, to keep the thread
+            KeyCode::Char(' ') if page && free => self.scroll((rows - 2).max(1)),
+            KeyCode::PageDown if page => self.scroll((rows - 2).max(1)),
+            KeyCode::PageUp if page => self.scroll(-(rows - 2).max(1)),
+            KeyCode::Char('g') | KeyCode::Home if page && free => self.scroll(isize::MIN),
+            KeyCode::Char('G') | KeyCode::End if page => self.scroll(isize::MAX),
             // a set's picture by its letter, right after the set's digit
             KeyCode::Char(c) if picked.is_some() && vm.artifacts.get(picked.unwrap()).is_some_and(|g| g.items.iter().any(|i| i.name == c.to_string())) => {
                 let gi = picked.unwrap_or_default();
                 let k = vm.artifacts[gi].items.iter().position(|i| i.name == c.to_string()).unwrap_or_default();
-                let t = HitTarget { group: gi, item: Some(k) };
+                let t = HitTarget::Artifact { group: gi, item: Some(k) };
                 self.cursor = Some(t);
                 self.open(t, vm, hits, false, now, fx);
                 Outcome::Redraw
@@ -268,9 +380,9 @@ impl Controller {
             KeyCode::Char('a') if fold => {
                 // the cursor's set, else the first there is
                 let set = |gi: usize| vm.artifacts.get(gi).is_some_and(|g| g.items.len() > 1 || g.title.is_some());
-                if let Some(gi) = self.cursor.map(|c| c.group).or_else(|| targets.iter().map(|t| t.group).find(|g| set(*g))).filter(|g| set(*g)) {
+                if let Some(gi) = self.cursor.and_then(HitTarget::group).or_else(|| targets.iter().filter_map(|t| t.group()).find(|g| set(*g))).filter(|g| set(*g)) {
                     self.toggle(gi, vm, hits);
-                    self.cursor = self.cursor.map(|_| HitTarget { group: gi, item: None });
+                    self.cursor = self.cursor.map(|_| HitTarget::Artifact { group: gi, item: None });
                 }
                 Outcome::Redraw
             }
@@ -281,22 +393,24 @@ impl Controller {
             }
             KeyCode::Esc => Outcome::Quit,
             KeyCode::Tab => {
-                self.cursor = if self.cursor.is_some() { step(self.cursor, 1) } else { step(None, 0) };
+                self.cursor = if self.cursor.is_some() { step(self.cursor, 1) } else { start() };
                 if self.cursor.is_none() {
                     self.say("nothing to open yet", now);
                 }
                 Outcome::Redraw
             }
             KeyCode::BackTab => {
-                self.cursor = step(self.cursor, -1);
+                self.cursor = if self.cursor.is_some() { step(self.cursor, -1) } else { start() };
                 Outcome::Redraw
             }
-            KeyCode::Char('j') | KeyCode::Down | KeyCode::Char('l') | KeyCode::Right if self.cursor.is_some() => {
-                self.cursor = step(self.cursor, 1);
-                Outcome::Redraw
-            }
-            KeyCode::Char('k') | KeyCode::Up | KeyCode::Char('h') | KeyCode::Left if self.cursor.is_some() => {
-                self.cursor = step(self.cursor, -1);
+            KeyCode::Char('j' | 'l' | 'k' | 'h') | KeyCode::Down | KeyCode::Right | KeyCode::Up | KeyCode::Left if !free => {
+                let by = if matches!(code, KeyCode::Char('j' | 'l') | KeyCode::Down | KeyCode::Right) { 1 } else { -1 };
+                let to = step(self.cursor, by);
+                // at the last row in sight the page moves on under it
+                if page && to == self.cursor {
+                    self.scroll(by);
+                }
+                self.cursor = to;
                 Outcome::Redraw
             }
             KeyCode::Char('j') | KeyCode::Down => Outcome::Scroll(1),
@@ -306,9 +420,9 @@ impl Controller {
                 Outcome::Redraw
             }
             KeyCode::Char('g') | KeyCode::Home => Outcome::Top,
-            KeyCode::Char('r') => Outcome::Reload,
+            KeyCode::Char('r') => Outcome::Refresh,
             KeyCode::Char('?') => {
-                self.footer = Some((KEYS.into(), now, FOOTER * 2));
+                self.footer = Some((if page { PAGE_KEYS } else { KEYS }.into(), now, FOOTER * 2));
                 Outcome::Redraw
             }
             KeyCode::Enter | KeyCode::Char('o') => {
@@ -316,11 +430,11 @@ impl Controller {
                 let t = self.cursor.or_else(|| {
                     let gi = vm.artifacts.iter().position(crate::menu::opens)?;
                     let g = &vm.artifacts[gi];
-                    Some(HitTarget { group: gi, item: (g.items.len() == 1 && g.title.is_none()).then_some(0) })
+                    Some(HitTarget::Artifact { group: gi, item: (g.items.len() == 1 && g.title.is_none()).then_some(0) })
                 });
                 match t {
                     // a set's own row: all its pictures, large
-                    Some(t) if t.item.is_none() => self.preview(t, vm, false, now, fx),
+                    Some(t) if t.item().is_none() => self.preview(t, vm, false, now, fx),
                     Some(t) => self.open(t, vm, hits, false, now, fx),
                     None => self.say("nothing to open yet", now),
                 }
@@ -340,21 +454,21 @@ impl Controller {
             }
             KeyCode::Char(d @ '1'..='9') => {
                 let gi = (d as u8 - b'1') as usize;
-                if !targets.iter().any(|t| t.group == gi) {
+                if !targets.iter().any(|t| t.group() == Some(gi)) {
                     return Outcome::Nothing;
                 }
                 let g = &vm.artifacts[gi];
                 let set = g.items.len() > 1 || g.title.is_some();
                 if set {
-                    let t = HitTarget { group: gi, item: None };
+                    let t = HitTarget::Artifact { group: gi, item: None };
                     self.cursor = Some(t);
                     // a closed set opens; an open one stays open
-                    if !targets.iter().any(|t| t.group == gi && t.item.is_some()) {
+                    if !targets.iter().any(|t| t.group() == Some(gi) && t.item().is_some()) {
                         self.toggle(gi, vm, hits);
                     }
                     self.picked = Some(gi);
                 } else {
-                    let t = HitTarget { group: gi, item: Some(0) };
+                    let t = HitTarget::Artifact { group: gi, item: Some(0) };
                     self.cursor = Some(t);
                     self.open(t, vm, hits, false, now, fx);
                 }
@@ -366,7 +480,7 @@ impl Controller {
 
     /// Open a set drawn closed, close one drawn open.
     fn toggle(&mut self, gi: usize, vm: &ViewModel, hits: &[Hit]) {
-        let shown = hits.iter().any(|h| h.target.group == gi && h.target.item.is_some());
+        let shown = hits.iter().any(|h| h.target.group() == Some(gi) && h.target.item().is_some());
         self.keep(gi, vm, !shown);
     }
 
@@ -381,11 +495,11 @@ impl Controller {
     /// Open what `t` stands for; a set's own row opens or closes the set.
     fn open(&mut self, t: HitTarget, vm: &ViewModel, hits: &[Hit], back: bool, now: Instant, fx: &mut dyn Effects) {
         match item(vm, t) {
-            Some((_, None)) => self.toggle(t.group, vm, hits),
-            Some((g, Some(it))) => {
+            Some((gi, _, None)) => self.toggle(gi, vm, hits),
+            Some((gi, g, Some(it))) => {
                 // a set clicked into stays open once seen, to pick among its pictures
                 if g.items.len() > 1 || g.title.is_some() {
-                    self.keep(t.group, vm, true);
+                    self.keep(gi, vm, true);
                 }
                 let shown = std::path::Path::new(&it.target).file_name().and_then(|n| n.to_str()).filter(|_| !open::is_link(&it.target)).unwrap_or(if it.kind == "page" { &it.name } else { &it.target }).to_string();
                 match open::target(&it.kind, &it.target, it.temporary) {
@@ -422,9 +536,9 @@ impl Controller {
 
     /// Preview what `t` stands for in a popup; a set's row previews its pictures.
     fn preview(&mut self, t: HitTarget, vm: &ViewModel, back: bool, now: Instant, fx: &mut dyn Effects) {
-        let Some((g, it)) = item(vm, t) else { return };
+        let Some((gi, g, it)) = item(vm, t) else { return };
         if g.items.len() > 1 || g.title.is_some() {
-            self.keep(t.group, vm, true);
+            self.keep(gi, vm, true);
         }
         let mut args: Vec<String> = Vec::new();
         let title;
@@ -467,7 +581,7 @@ impl Controller {
     }
 
     fn copy(&mut self, t: HitTarget, vm: &ViewModel, now: Instant, fx: &mut dyn Effects) {
-        let Some((g, it)) = item(vm, t) else { return };
+        let Some((_, g, it)) = item(vm, t) else { return };
         let text = match it {
             Some(it) => it.target.clone(),
             // a set: the folder its files are in
@@ -546,7 +660,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let h = |row: u16, cols: std::ops::Range<u16>, group: usize, item: Option<usize>| Hit { row, cols, target: HitTarget { group, item } };
+        let h = |row: u16, cols: std::ops::Range<u16>, group: usize, item: Option<usize>| Hit { row, cols, target: HitTarget::Artifact { group, item }, again: false };
         let hits = vec![h(1, 0..80, 0, Some(0)), h(2, 0..80, 1, None), h(3, 6..20, 1, Some(0)), h(3, 22..36, 1, Some(1)), h(4, 6..20, 1, Some(0)), h(5, 0..80, 2, Some(0)), h(6, 0..80, 3, Some(0))];
         (d, vm, hits)
     }
@@ -579,7 +693,7 @@ mod tests {
         fx.log.clear();
         click(&mut c, &vm, &hits, &mut fx, MouseButton::Left, 70, 5, t0 + Duration::from_secs(2));
         assert_eq!(fx.log, ["open Link(\"https://claude.ai/artifact/0f1e\")"]);
-        assert_eq!(c.ui(t0).cursor, Some(HitTarget { group: 2, item: Some(0) }));
+        assert_eq!(c.ui(t0).cursor, Some(HitTarget::Artifact { group: 2, item: Some(0) }));
     }
 
     #[test]
@@ -603,7 +717,7 @@ mod tests {
         // the set's own row closes the set drawn open, and opens it drawn closed
         click(&mut c, &vm, &hits, &mut fx, MouseButton::Left, 40, 2, t0);
         assert_eq!((c.ui(t0).open.len(), c.ui(t0).closed.clone()), (0, vec!["pick".to_string()]));
-        let closed: Vec<Hit> = hits.iter().filter(|h| !(h.target.group == 1 && h.target.item.is_some())).cloned().collect();
+        let closed: Vec<Hit> = hits.iter().filter(|h| !(h.target.group() == Some(1) && h.target.item().is_some())).cloned().collect();
         click(&mut c, &vm, &closed, &mut fx, MouseButton::Left, 40, 2, t0);
         assert_eq!((c.ui(t0).open.clone(), c.ui(t0).closed.len()), (vec!["pick".to_string()], 0));
     }
@@ -679,16 +793,16 @@ mod tests {
         assert_eq!(c.handle(&key(KeyCode::Char('j')), &vm, &hits, t0, &mut fx), Outcome::Scroll(1));
         assert_eq!(c.handle(&key(KeyCode::Char('k')), &vm, &hits, t0, &mut fx), Outcome::Scroll(-1));
         assert_eq!(c.handle(&key(KeyCode::Char('g')), &vm, &hits, t0, &mut fx), Outcome::Top);
-        assert_eq!(c.handle(&key(KeyCode::Char('r')), &vm, &hits, t0, &mut fx), Outcome::Reload);
+        assert_eq!(c.handle(&key(KeyCode::Char('r')), &vm, &hits, t0, &mut fx), Outcome::Refresh);
         // tab: the first target; j/k move it in drawing order
         c.handle(&key(KeyCode::Tab), &vm, &hits, t0, &mut fx);
-        assert_eq!(c.ui(t0).cursor, Some(HitTarget { group: 0, item: Some(0) }));
+        assert_eq!(c.ui(t0).cursor, Some(HitTarget::Artifact { group: 0, item: Some(0) }));
         for _ in 0..3 {
             c.handle(&key(KeyCode::Char('j')), &vm, &hits, t0, &mut fx);
         }
-        assert_eq!(c.ui(t0).cursor, Some(HitTarget { group: 1, item: Some(1) }), "doc, set, a, b");
+        assert_eq!(c.ui(t0).cursor, Some(HitTarget::Artifact { group: 1, item: Some(1) }), "doc, set, a, b");
         c.handle(&key(KeyCode::Char('k')), &vm, &hits, t0, &mut fx);
-        assert_eq!(c.ui(t0).cursor, Some(HitTarget { group: 1, item: Some(0) }));
+        assert_eq!(c.ui(t0).cursor, Some(HitTarget::Artifact { group: 1, item: Some(0) }));
         c.handle(&key(KeyCode::Enter), &vm, &hits, t0, &mut fx);
         c.handle(&key(KeyCode::Char('p')), &vm, &hits, t0, &mut fx);
         c.handle(&key(KeyCode::Char('y')), &vm, &hits, t0, &mut fx);
@@ -725,7 +839,7 @@ mod tests {
         // a digit past the drawn rows: nothing
         assert_eq!(c.handle(&key(KeyCode::Char('9')), &vm, &hits, t0, &mut fx), Outcome::Nothing);
         // a closed set opens on its digit
-        let closed: Vec<Hit> = hits.iter().filter(|h| !(h.target.group == 1 && h.target.item.is_some())).cloned().collect();
+        let closed: Vec<Hit> = hits.iter().filter(|h| !(h.target.group() == Some(1) && h.target.item().is_some())).cloned().collect();
         let mut c = Controller::new();
         c.handle(&key(KeyCode::Char('2')), &vm, &closed, t0, &mut fx);
         assert_eq!(c.ui(t0).open, ["pick"]);
@@ -761,13 +875,183 @@ mod tests {
         assert!(c.ui(t0).footer.unwrap().contains("nothing to open yet"));
     }
 
+    /// The fixture with three agents: the main one's now card in rows 7–9, a helper at work in
+    /// row 10 and one that has finished in row 11; the artifacts come after them.
+    fn team() -> (tempfile::TempDir, ViewModel, Vec<Hit>) {
+        let (d, mut vm, hits) = fixture();
+        let who = |id: &str, ended_s: Option<f64>| crate::viewmodel::Who { id: id.into(), name: id.into(), running: ended_s.is_none(), known: true, ended_s };
+        vm.everyone = vec![who("main", None), who("old", Some(60.0)), who("busy", None)];
+        let agent = |row: u16, i: usize| Hit { row, cols: 0..80, target: HitTarget::Agent(i), again: false };
+        let above = [agent(7, 0), agent(8, 0), agent(9, 0), agent(10, 2), agent(11, 1)];
+        let hits = above.into_iter().chain(hits.into_iter().map(|h| Hit { row: h.row + 20, ..h })).collect();
+        (d, vm, hits)
+    }
+
+    #[test]
+    fn the_arrows_page_through_the_agents_and_round_to_the_pane() {
+        let (_d, vm, hits) = team();
+        let mut c = Controller::new();
+        let mut fx = Rec::default();
+        let t0 = Instant::now();
+        assert_eq!(c.page(), None);
+        let mut press = |c: &mut Controller, k: KeyCode| {
+            let o = c.handle(&key(k), &vm, &hits, t0, &mut fx);
+            (c.page().map(str::to_string), o)
+        };
+        let at = |p: Option<&str>| (p.map(str::to_string), Outcome::Top);
+        // the main one, those at work, those that finished, and the pane again
+        for p in [Some("main"), Some("busy"), Some("old"), None, Some("main")] {
+            assert_eq!(press(&mut c, KeyCode::Right), at(p));
+        }
+        for p in [None, Some("old"), Some("busy")] {
+            assert_eq!(press(&mut c, KeyCode::Char('h')), at(p));
+        }
+        assert_eq!(press(&mut c, KeyCode::Char('l')), at(Some("old")));
+        // back, then out
+        assert_eq!(press(&mut c, KeyCode::Esc), at(None));
+        press(&mut c, KeyCode::Left);
+        assert_eq!(press(&mut c, KeyCode::Char('q')), at(None), "q leaves the page, not the pane");
+        assert_eq!(press(&mut c, KeyCode::Char('q')).1, Outcome::Quit);
+        assert!(fx.log.is_empty(), "{:?}", fx.log);
+    }
+
+    #[test]
+    fn a_click_on_a_helper_opens_its_page_and_keeps_the_focus() {
+        let (_d, vm, hits) = team();
+        let mut c = Controller::new();
+        let mut fx = Rec::default();
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        c.handle(&Event::FocusGained, &vm, &hits, t0, &mut fx);
+        // clicked from the other pane, to focus this one: the now card is most of what there is
+        click(&mut c, &vm, &hits, &mut fx, MouseButton::Left, 10, 8, ms(5));
+        assert_eq!(c.page(), None);
+        click(&mut c, &vm, &hits, &mut fx, MouseButton::Left, 10, 8, ms(2000));
+        assert_eq!(c.page(), Some("main"));
+        c.handle(&key(KeyCode::Esc), &vm, &hits, ms(4000), &mut fx);
+        // a helper's row is meant, wherever the click came from
+        c.handle(&Event::FocusLost, &vm, &hits, ms(4100), &mut fx);
+        c.handle(&Event::FocusGained, &vm, &hits, ms(5000), &mut fx);
+        click(&mut c, &vm, &hits, &mut fx, MouseButton::Left, 10, 10, ms(5005));
+        assert_eq!(c.page(), Some("busy"));
+        assert!(fx.log.is_empty(), "the pane keeps the focus, to scroll and to write: {:?}", fx.log);
+        // the second click of a double one lands on whatever the page has there
+        click(&mut c, &vm, &hits, &mut fx, MouseButton::Left, 10, 21, ms(5150));
+        assert!(fx.log.is_empty() && c.page() == Some("busy"), "{:?}", fx.log);
+        // what the page itself has to click
+        let on_page = [Hit { row: 1, cols: 0..20, target: HitTarget::Overview, again: false }, Hit { row: 1, cols: 60..80, target: HitTarget::Agent(1), again: false }];
+        click(&mut c, &vm, &on_page, &mut fx, MouseButton::Left, 70, 1, ms(6000));
+        assert_eq!(c.page(), Some("old"));
+        click(&mut c, &vm, &on_page, &mut fx, MouseButton::Right, 5, 1, ms(7000));
+        assert_eq!(c.page(), None);
+    }
+
+    #[test]
+    fn the_cursor_goes_up_from_the_artifacts_to_the_agents() {
+        let (_d, vm, hits) = team();
+        let mut c = Controller::new();
+        let mut fx = Rec::default();
+        let t0 = Instant::now();
+        c.handle(&Event::FocusGained, &vm, &hits, t0, &mut fx);
+        let mut press = |c: &mut Controller, k: KeyCode| {
+            c.handle(&key(k), &vm, &hits, t0, &mut fx);
+            c.ui(t0).cursor
+        };
+        assert_eq!(press(&mut c, KeyCode::Tab), Some(HitTarget::Artifact { group: 0, item: Some(0) }), "as ever, the first artifact");
+        assert_eq!(press(&mut c, KeyCode::Char('k')), Some(HitTarget::Agent(1)));
+        assert_eq!(press(&mut c, KeyCode::Up), Some(HitTarget::Agent(2)));
+        press(&mut c, KeyCode::Enter);
+        assert_eq!((c.page(), c.ui(t0).cursor), (Some("busy"), None));
+        // back to where it was, to go on from there
+        assert_eq!(press(&mut c, KeyCode::Esc), Some(HitTarget::Agent(2)));
+        assert_eq!(press(&mut c, KeyCode::Down), Some(HitTarget::Agent(1)));
+        press(&mut c, KeyCode::Right);
+        assert_eq!(c.page(), Some("old"), "into the one under the cursor");
+        press(&mut c, KeyCode::Esc);
+        assert_eq!(press(&mut c, KeyCode::Char('g')), Some(HitTarget::Agent(0)));
+        // preview and copy are for artifacts
+        press(&mut c, KeyCode::Char('p'));
+        press(&mut c, KeyCode::Char('y'));
+        assert!(fx.log.is_empty() && c.page().is_none(), "{:?}", fx.log);
+        // with none, the first agent
+        let agents: Vec<Hit> = hits.iter().filter(|h| h.target.group().is_none()).cloned().collect();
+        let mut c = Controller::new();
+        c.handle(&Event::FocusGained, &vm, &agents, t0, &mut fx);
+        c.handle(&key(KeyCode::Tab), &vm, &agents, t0, &mut fx);
+        assert_eq!(c.ui(t0).cursor, Some(HitTarget::Agent(0)));
+    }
+
+    #[test]
+    fn a_page_scrolls_from_its_top_to_its_end() {
+        let (_d, vm, _) = team();
+        let mut c = Controller::new();
+        let mut fx = Rec::default();
+        let t0 = Instant::now();
+        c.handle(&key(KeyCode::Right), &vm, &[], t0, &mut fx);
+        // 100 rows, 20 in sight: as the view draws it after each input
+        let place = |from_end: Option<usize>| Place { len: 100, top: from_end.map_or(0, |n| 100 - n).min(80), last: 80, room: 20 };
+        let mut to = |c: &mut Controller, ev: Event| {
+            c.drew(Some(place(c.ui(t0).from_end)));
+            assert_eq!(c.handle(&ev, &vm, &[], t0, &mut fx), Outcome::Redraw);
+            place(c.ui(t0).from_end).top
+        };
+        let ctrl = |k: char| Event::Key(KeyEvent::new(KeyCode::Char(k), KeyModifiers::CONTROL));
+        assert_eq!(to(&mut c, key(KeyCode::Char('j'))), 1);
+        assert_eq!(to(&mut c, key(KeyCode::Down)), 2);
+        assert_eq!(to(&mut c, key(KeyCode::Char('k'))), 1);
+        assert_eq!(to(&mut c, mouse(MouseEventKind::ScrollDown, 1, 1)), 4);
+        assert_eq!(to(&mut c, mouse(MouseEventKind::ScrollUp, 1, 1)), 1);
+        assert_eq!(to(&mut c, key(KeyCode::Char(' '))), 19, "a page less two rows, to keep the thread");
+        assert_eq!(to(&mut c, key(KeyCode::PageUp)), 1);
+        assert_eq!(to(&mut c, ctrl('d')), 11);
+        assert_eq!(to(&mut c, ctrl('u')), 1);
+        assert_eq!(to(&mut c, key(KeyCode::Char('G'))), 80);
+        assert_eq!(to(&mut c, key(KeyCode::PageDown)), 80, "no further than the end");
+        assert_eq!(to(&mut c, key(KeyCode::Home)), 0);
+        assert_eq!(c.ui(t0).from_end, None, "at the top it follows what is new");
+        assert_eq!(to(&mut c, key(KeyCode::Char('k'))), 0);
+        // the place stays while the user is in the other pane, and the next page starts at its top
+        to(&mut c, key(KeyCode::End));
+        c.handle(&Event::FocusLost, &vm, &[], t0, &mut fx);
+        assert_eq!((c.page(), c.ui(t0).from_end), (Some("main"), Some(20)));
+        c.handle(&key(KeyCode::Right), &vm, &[], t0, &mut fx);
+        assert_eq!((c.page(), c.ui(t0).from_end), (Some("busy"), None));
+        // drawn without a page: its agent is not in this session
+        c.drew(None);
+        assert_eq!(c.page(), None);
+    }
+
+    #[test]
+    fn a_pages_cursor_takes_the_page_along() {
+        let (_d, vm, hits) = team();
+        let hits: Vec<Hit> = hits.into_iter().filter(|h| h.target.group().is_some()).collect();
+        let mut c = Controller::new();
+        let mut fx = Rec::default();
+        let t0 = Instant::now();
+        c.handle(&Event::FocusGained, &vm, &hits, t0, &mut fx);
+        c.handle(&key(KeyCode::Right), &vm, &hits, t0, &mut fx);
+        c.drew(Some(Place { len: 100, top: 0, last: 80, room: 20 }));
+        c.handle(&key(KeyCode::Tab), &vm, &hits, t0, &mut fx);
+        let last = HitTarget::Artifact { group: 3, item: Some(0) };
+        for _ in 0..9 {
+            c.handle(&key(KeyCode::Char('j')), &vm, &hits, t0, &mut fx);
+        }
+        let ui = c.ui(t0);
+        assert_eq!(ui.cursor, Some(last));
+        assert!(ui.from_end.is_some_and(|n| n < 100), "past the last row in sight the page moves: {ui:?}");
+        for _ in 0..20 {
+            c.handle(&key(KeyCode::Char('k')), &vm, &hits, t0, &mut fx);
+        }
+        assert_eq!((c.ui(t0).cursor, c.ui(t0).from_end), (Some(HitTarget::Artifact { group: 0, item: Some(0) }), None));
+    }
+
     #[test]
     fn links_on_the_cells_of_files_and_pages_only() {
         let (_d, vm, hits) = fixture();
-        assert!(link_for(&vm, HitTarget { group: 0, item: Some(0) }, "lenovo").unwrap().starts_with("file://lenovo/"));
-        assert_eq!(link_for(&vm, HitTarget { group: 2, item: Some(0) }, "h").as_deref(), Some("https://claude.ai/artifact/0f1e"));
-        assert_eq!(link_for(&vm, HitTarget { group: 3, item: Some(0) }, "h"), None, "a commit");
-        assert_eq!(link_for(&vm, HitTarget { group: 1, item: None }, "h"), None, "a set's row");
+        assert!(link_for(&vm, HitTarget::Artifact { group: 0, item: Some(0) }, "lenovo").unwrap().starts_with("file://lenovo/"));
+        assert_eq!(link_for(&vm, HitTarget::Artifact { group: 2, item: Some(0) }, "h").as_deref(), Some("https://claude.ai/artifact/0f1e"));
+        assert_eq!(link_for(&vm, HitTarget::Artifact { group: 3, item: Some(0) }, "h"), None, "a commit");
+        assert_eq!(link_for(&vm, HitTarget::Artifact { group: 1, item: None }, "h"), None, "a set's row");
         let mut b = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, 8));
         b.set_string(0, 5, "page    Search ranking", ratatui::style::Style::default());
         b.set_string(0, 6, "commit  eb291a7", ratatui::style::Style::default());
@@ -778,6 +1062,12 @@ mod tests {
         let once = b[(3, 5)].symbol().to_string();
         link_cells(&mut b, &hits, &|t| link_for(&vm, t, "h"));
         assert_eq!(b[(3, 5)].symbol(), once);
+    }
+
+    #[test]
+    fn leaving_the_pane_goes_back_to_the_top() {
+        let (_d, vm, hits) = fixture();
+        assert_eq!(Controller::new().handle(&Event::FocusLost, &vm, &hits, Instant::now(), &mut Rec::default()), Outcome::Top);
     }
 
     #[test]

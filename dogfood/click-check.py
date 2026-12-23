@@ -17,7 +17,11 @@ its arguments. Then, typed into the client as kitty would send them:
 4. a click on the page's row: xdg-open gets its URL;
 5. a click on the commit's row: nothing opens, the footer says why;
 6. `prefix a` from the left pane: tmux's menu lists what opens under the pane's
-   numbers, and the doc's number opens the doc, the page's the page.
+   numbers, and the doc's number opens the doc, the page's the page;
+7. "since you looked", all of it seen by now, is one line; the wheel over it opens the
+   older entries without taking focus, and folds them; a click into the pane moves nothing,
+   `j` opens them there, and leaving the pane folds them. What came while away is counted
+   and shown, stays new while the pane has the focus, and is seen once it is left.
 
 usage: nix develop -c cargo build && python3 -I dogfood/click-check.py
 Touches nothing outside a temporary folder and its own tmux server.
@@ -84,7 +88,9 @@ try:
         f"artifact: {doc} — ranked size cuts\n"
         f"artifact pick: a={pics['a']} b={pics['b']} c={pics['c']} \"which header?\"\n"
     )
-    subprocess.run([os.path.join(BIN, "agent-status")], input=post, text=True, env=env, check=True, capture_output=True)
+    notes = ["first of three", "second of three", "third of three"]
+    for text in [post, *(f"note: {n}" for n in notes)]:
+        subprocess.run([os.path.join(BIN, "agent-status")], input=text, text=True, env=env, check=True, capture_output=True)
     events = os.path.join(store, "check", "events.jsonl")
     now = time.time()
     with open(events, "a") as f:
@@ -247,6 +253,47 @@ try:
     menu(n_page, b"which header?")
     check("6. the page's number opens the page", until(lambda: log().count("\n") == n + 1) and log().strip().endswith("0f1e2d3c"), f"{n_page=} {log()}")
     check("6. focus stays where it was", active() == left[0], f"active {active()}")
+
+    def since():
+        rows = screen()
+        at = next((i for i, l in enumerate(rows) if "SINCE YOU LOOKED" in l), len(rows))
+        return at, [l for l in rows[at:] if l.strip()]
+
+    def folded(earlier=3):
+        rows = since()[1]
+        return len(rows) == 1 and f"nothing new · {earlier} earlier" in rows[0]
+
+    def opened_up():
+        return all(any(n in l for l in since()[1]) for n in notes)
+
+    def wheel(btn):
+        os.write(fd, f"\x1b[<{btn};{vx + 13};{vy + since()[0] + 1}M".encode())
+
+    check("7. all seen: since you looked is one line", until(folded), "\n".join(screen()))
+    wheel(65)
+    check("7. the wheel opens every older entry", until(opened_up), "\n".join(screen()))
+    check("7. without taking focus", active() == left[0], f"active {active()}")
+    wheel(64)
+    check("7. the wheel back folds it", until(folded), "\n".join(screen()))
+    press(0, 12, since()[0])
+    check("7. a click into the pane moves nothing", until(lambda: active() == view[0]) and folded(), "\n".join(screen()))
+    os.write(fd, b"j")
+    check("7. j opens it there", until(opened_up), "\n".join(screen()))
+    t("select-pane", "-t", left[0])
+    check("7. leaving the pane folds it", until(folded), "\n".join(screen()))
+    subprocess.run([os.path.join(BIN, "agent-status")], input="note: while away", text=True, env=env, check=True, capture_output=True)
+
+    def one_new():
+        rows = since()[1]
+        return len(rows) == 2 and "1 new · 3 earlier" in rows[0] and "while away" in rows[1]
+
+    check("7. what came while away is counted and shown", until(one_new), "\n".join(screen()))
+    press(0, 12, since()[0])
+    until(lambda: active() == view[0])
+    time.sleep(1.5)
+    check("7. it stays new while the pane has the focus", active() == view[0] and one_new(), "\n".join(screen()))
+    t("select-pane", "-t", left[0])
+    check("7. and is seen once the pane is left", until(lambda: folded(4)), "\n".join(screen()))
 finally:
     subprocess.run(["tmux", "-L", SOCK, "kill-server"], capture_output=True, env={**os.environ, "TMUX_TMPDIR": tmp})
     try:

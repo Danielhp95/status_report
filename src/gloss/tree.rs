@@ -2,10 +2,10 @@
 //! mark for every state, what went wrong first, totals in the title, and in a short pane
 //! the rows that matter least fold into counts instead of falling off the end.
 
-use super::{flush, st, wrapped};
+use super::{BlockHit, HitTarget, flush, st, step_lines, wrapped};
 use crate::fresh::Backing;
 use crate::render::{Theme, ago, clean, fit};
-use crate::viewmodel::{AgentRow, ViewModel};
+use crate::viewmodel::{AgentRow, StepRow, ViewModel};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::collections::HashSet;
@@ -28,15 +28,29 @@ struct Node {
     prio: u8,
     glyph: Span<'static>,
     text: String,
+    /// Rows its text may take when there is room.
+    text_rows: usize,
     style: Style,
+    /// What it says it is doing, and its last steps: drawn for `detail` when rows are free.
+    said: Option<String>,
+    steps: Vec<StepRow>,
     detail: Option<String>,
+    /// Why it has not answered the user's `r` yet.
+    asked: Option<String>,
     /// Rows its detail may take when there is room.
     detail_rows: usize,
     right: Vec<Span<'static>>,
+    /// How long an item has been in progress, where nothing else is at its right.
+    age: Option<Span<'static>>,
     kids: Vec<usize>,
     /// Counted in the title and the fold's line (a heading isn't).
     counts: bool,
+    /// The agent whose row this is, in `vm.everyone`.
+    agent: Option<usize>,
 }
+
+/// Rows, and whose they are.
+type Rows = (Vec<Line<'static>>, Vec<BlockHit>);
 
 /// A section drawn as a tree: it knows its rows, so it can be drawn again smaller.
 #[derive(Clone)]
@@ -47,7 +61,7 @@ pub(super) struct Tree {
     /// The roots carry branches too (helpers alone); a plan's items stand at the edge.
     branched: bool,
     width: usize,
-    dim: Style,
+    theme: Theme,
 }
 
 fn bold(s: Style) -> Style {
@@ -75,7 +89,7 @@ fn mark(k: Kind, t: &Theme) -> Span<'static> {
     }
 }
 
-fn agent_node(a: &AgentRow, t: &Theme) -> Node {
+fn agent_node(vm: &ViewModel, a: &AgentRow, t: &Theme) -> Node {
     let kind = kind_of(a);
     let right = match (a.running, a.took_s) {
         (true, _) => {
@@ -102,14 +116,21 @@ fn agent_node(a: &AgentRow, t: &Theme) -> Node {
             Kind::Waiting | Kind::Todo => 3,
             Kind::Done => 4,
         },
-        glyph: mark(kind, t),
+        glyph: if a.asked.is_some() && matches!(kind, Kind::Running | Kind::Waiting) { Span::styled("↻", bold(st(t.accent))) } else { mark(kind, t) },
         text: clean(&a.name),
+        text_rows: 1,
         style: if a.running { bold(st(t.fg)) } else { st(t.fg) },
+        // a question, or whom it waits on, outranks what it was doing
+        said: a.doing.as_deref().filter(|_| !a.asks && a.waits_on.is_none()).map(clean),
+        steps: a.steps.clone(),
         detail: Some(clean(&detail)).filter(|d| !d.is_empty()),
+        asked: a.asked.clone(),
         detail_rows: if a.running { 1 } else { 4 },
         right,
+        age: None,
         kids: Vec::new(),
         counts: true,
+        agent: vm.everyone.iter().position(|w| w.id == a.id),
     }
 }
 
@@ -208,7 +229,7 @@ pub(super) fn agents(vm: &ViewModel, width: usize, t: &Theme) -> Option<Tree> {
     if vm.agents.is_empty() {
         return None;
     }
-    let mut nodes: Vec<Node> = vm.agents.iter().map(|a| agent_node(a, t)).collect();
+    let mut nodes: Vec<Node> = vm.agents.iter().map(|a| agent_node(vm, a, t)).collect();
     let mut roots = link_agents(vm, &mut nodes);
     sort_kids(&mut nodes);
     by_urgency(&nodes, &mut roots);
@@ -219,35 +240,51 @@ pub(super) fn agents(vm: &ViewModel, width: usize, t: &Theme) -> Option<Tree> {
             prio: 5,
             glyph: mark(Kind::Done, t),
             text: format!("{} done earlier{last}", vm.agents_earlier),
+            text_rows: 1,
             style: st(t.dim),
+            said: None,
+            steps: Vec::new(),
             detail: None,
+            asked: None,
             detail_rows: 0,
             right: Vec::new(),
+            age: None,
             kids: Vec::new(),
             counts: false,
+            agent: None,
         });
         roots.push(nodes.len() - 1);
     }
     let title = heading("AGENTS", Vec::new(), totals(vm, width.saturating_sub(12), t), width, t);
-    Some(Tree { title, nodes, roots, branched: true, width, dim: st(t.dim) })
+    Some(Tree { title, nodes, roots, branched: true, width, theme: t.clone() })
 }
 
 /// The plan, and (`with_agents`) each helper under the item it works on.
 pub(super) fn plan(vm: &ViewModel, width: usize, with_agents: bool, t: &Theme) -> Option<Tree> {
     let p = vm.plan.as_ref()?;
     let wide = width >= 80;
-    let mut nodes: Vec<Node> = if with_agents { vm.agents.iter().map(|a| agent_node(a, t)).collect() } else { Vec::new() };
+    let mut nodes: Vec<Node> = if with_agents { vm.agents.iter().map(|a| agent_node(vm, a, t)).collect() } else { Vec::new() };
     let mut free = if with_agents { link_agents(vm, &mut nodes) } else { Vec::new() };
     sort_kids(&mut nodes);
     let mut roots = Vec::new();
-    let blank = Node { kind: Kind::Todo, prio: 3, glyph: mark(Kind::Todo, t), text: String::new(), style: st(t.fg), detail: None, detail_rows: 2, right: Vec::new(), kids: Vec::new(), counts: true };
+    let blank = Node { kind: Kind::Todo, prio: 3, glyph: mark(Kind::Todo, t), text: String::new(), text_rows: 1, style: st(t.fg), said: None, steps: Vec::new(), detail: None, asked: None, detail_rows: 2, right: Vec::new(), age: None, kids: Vec::new(), counts: true, agent: None };
     let done: Vec<_> = p.items.iter().filter(|i| i.mark == "done").collect();
-    if let Some(last) = done.last() {
-        let text = if done.len() == 1 { clean(&last.text) } else { format!("{} done · last: {}", done.len(), clean(&last.text)) };
-        nodes.push(Node { kind: Kind::Done, prio: 5, glyph: mark(Kind::Done, t), text, style: st(t.dim), counts: false, ..blank.clone() });
+    let ticked = |i: &crate::viewmodel::Item, text: String| {
+        let right = i.since_s.filter(|_| width >= 60).map(|s| Span::styled(format!("{} ago", ago(s)), st(t.dim))).into_iter().collect();
+        Node { kind: Kind::Done, prio: 5, glyph: mark(Kind::Done, t), text, style: st(t.dim), right, counts: false, ..blank.clone() }
+    };
+    // a page lists every item, the pane folds the finished ones into one row
+    let page = vm.looking.is_some();
+    if let Some(last) = done.last().filter(|_| !page) {
+        nodes.push(ticked(last, if done.len() == 1 { clean(&last.text) } else { format!("{} done · last: {}", done.len(), clean(&last.text)) }));
         roots.push(nodes.len() - 1);
     }
-    for i in p.items.iter().filter(|i| i.mark != "done") {
+    for i in p.items.iter().filter(|i| page || i.mark != "done") {
+        if i.mark == "done" {
+            nodes.push(ticked(i, clean(&i.text)));
+            roots.push(nodes.len() - 1);
+            continue;
+        }
         let mut kids: Vec<usize> = free.iter().copied().filter(|k| i.agents.contains(&vm.agents[*k].id)).collect();
         free.retain(|k| !kids.contains(k));
         by_urgency(&nodes, &mut kids);
@@ -280,13 +317,20 @@ pub(super) fn plan(vm: &ViewModel, width: usize, with_agents: bool, t: &Theme) -
             }
             _ => {}
         }
+        if n.kind == Kind::Running {
+            n.text_rows = 2;
+            // a helper's row says how long for its item too
+            if n.right.is_empty() && kids.is_empty() {
+                n.age = i.since_s.map(|s| Span::styled(format!("{:>4}", ago(s)), st(t.dim)));
+            }
+        }
         // one helper of the same name: one row says both
         if let [k] = kids[..]
             && nodes[k].kids.is_empty()
             && nodes[k].text.to_lowercase() == n.text.to_lowercase()
         {
             let a = nodes[k].clone();
-            let glyph = if a.kind == Kind::Done { n.glyph } else if a.kind == Kind::Running { Span::styled("▶", bold(st(t.accent))) } else { a.glyph };
+            let glyph = if a.kind == Kind::Done { n.glyph } else if a.kind == Kind::Running && a.asked.is_none() { Span::styled("▶", bold(st(t.accent))) } else { a.glyph };
             n = Node { text: n.text, glyph, right: if a.kind == Kind::Done { n.right } else { a.right }, prio: a.prio.min(n.prio), kind: a.kind, style: n.style, ..a };
             kids.clear();
         }
@@ -317,18 +361,19 @@ pub(super) fn plan(vm: &ViewModel, width: usize, with_agents: bool, t: &Theme) -
     }
     let used: usize = 2 + crate::render::w(name) + after.iter().map(|s| crate::render::w(&s.content)).sum::<usize>();
     let right = if both { totals(vm, width.saturating_sub(used + 3), t) } else { Vec::new() };
-    Some(Tree { title: heading(name, after, right, width, t), nodes, roots, branched: false, width, dim: st(t.dim) })
+    Some(Tree { title: heading(name, after, right, width, t), nodes, roots, branched: false, width, theme: t.clone() })
 }
 
 impl Tree {
-    /// Every row, with each helper's sentence under it.
-    pub(super) fn full(&self) -> Vec<Line<'static>> {
-        self.draw(&|_| true, false)
+    /// Every row, with each helper's sentence under it and `steps` of its last steps, each in
+    /// at most `rows` lines.
+    pub(super) fn full(&self, steps: usize, rows: usize) -> Rows {
+        self.draw(&|_| true, Some((steps, rows)))
     }
 
     /// One row each.
-    pub(super) fn compact(&self) -> Vec<Line<'static>> {
-        self.draw(&|_| true, true)
+    pub(super) fn compact(&self) -> Rows {
+        self.draw(&|_| true, None)
     }
 
     /// Rows worth keeping before other sections are dropped.
@@ -338,13 +383,13 @@ impl Tree {
 
     /// The tree in at most `rows` lines: whole, then a row each, then the rows that matter
     /// most, with what is left out counted where it was.
-    pub(super) fn fitted(&self, rows: usize) -> Vec<Line<'static>> {
-        let full = self.full();
-        if full.len() <= rows {
+    pub(super) fn fitted(&self, rows: usize) -> Rows {
+        let full = self.full(0, 1);
+        if full.0.len() <= rows {
             return full;
         }
         let compact = self.compact();
-        if compact.len() <= rows {
+        if compact.0.len() <= rows {
             return compact;
         }
         // a title, and a last row for the counts
@@ -363,9 +408,10 @@ impl Tree {
                 keep.extend(need);
             }
         }
-        let mut out = self.draw(&|i| keep.contains(&i), true);
+        let (mut out, mut hits) = self.draw(&|i| keep.contains(&i), None);
         out.truncate(rows.max(1));
-        out
+        hits.retain(|h| h.0 < out.len());
+        (out, hits)
     }
 
     fn walk(&self, i: usize, above: &mut Vec<usize>, out: &mut Vec<(usize, Vec<usize>)>) {
@@ -375,6 +421,13 @@ impl Tree {
             self.walk(*k, above, out);
         }
         above.pop();
+    }
+
+    /// Why this row's agent has not answered `r` yet, for the room between `left` and `right`.
+    fn owed(&self, n: &Node, left: &[Span<'static>], right: &[Span<'static>]) -> Option<Span<'static>> {
+        let wide = |s: &[Span<'static>]| s.iter().map(|s| crate::render::w(&s.content)).sum::<usize>();
+        let room = self.width.saturating_sub(wide(left) + wide(right) + 4);
+        n.asked.as_ref().filter(|_| room >= 10).map(|q| Span::styled(format!("  {}", super::says_in(q, room)), st(self.theme.dim)))
     }
 
     /// How many of each kind are at `i` or below it.
@@ -387,14 +440,16 @@ impl Tree {
         }
     }
 
-    fn draw(&self, shown: &dyn Fn(usize) -> bool, compact: bool) -> Vec<Line<'static>> {
-        let mut out = vec![self.title.clone()];
+    /// `steps`: how many of a helper's steps go under its sentence, and the lines each may
+    /// take; None is a row for each node.
+    fn draw(&self, shown: &dyn Fn(usize) -> bool, steps: Option<(usize, usize)>) -> Rows {
+        let mut out: Rows = (vec![self.title.clone()], Vec::new());
         let roots: Vec<usize> = self.roots.iter().copied().filter(|i| shown(*i)).collect();
         let mut gone = Vec::new();
         self.roots.iter().filter(|i| !shown(**i)).for_each(|i| self.count(*i, &mut gone));
         for (k, i) in roots.iter().enumerate() {
             let last = k + 1 == roots.len() && gone.is_empty();
-            self.node(*i, "  ", self.branched.then_some(last), shown, compact, &mut out);
+            self.node(*i, "  ", self.branched.then_some(last), shown, steps, &mut out);
         }
         if !gone.is_empty() {
             let n = |k: Kind| gone.iter().filter(|g| **g == k).count();
@@ -404,13 +459,16 @@ impl Tree {
                 .enumerate()
                 .map(|(i, (k, word))| format!("{}{} {word}", n(k), if i == 0 { " more" } else { "" }))
                 .collect();
-            out.push(fit(Line::from(Span::styled(format!("  {}… {}", if self.branched { "╰─ " } else { "" }, said.join(" · ")), self.dim)), self.width));
+            out.0.push(fit(Line::from(Span::styled(format!("  {}… {}", if self.branched { "╰─ " } else { "" }, said.join(" · ")), st(self.theme.dim))), self.width));
         }
         out
     }
 
-    fn node(&self, i: usize, lead: &str, branch: Option<bool>, shown: &dyn Fn(usize) -> bool, compact: bool, out: &mut Vec<Line<'static>>) {
+    fn node(&self, i: usize, lead: &str, branch: Option<bool>, shown: &dyn Fn(usize) -> bool, steps: Option<(usize, usize)>, rows: &mut Rows) {
         let n = &self.nodes[i];
+        let (out, hits) = rows;
+        let from = out.len();
+        let dim = st(self.theme.dim);
         let kids: Vec<usize> = n.kids.iter().copied().filter(|k| shown(*k)).collect();
         let (tee, below) = match branch {
             None => (String::new(), lead.to_string()),
@@ -422,44 +480,70 @@ impl Tree {
         let mut hidden = Vec::new();
         n.kids.iter().filter(|k| !shown(**k)).for_each(|k| self.count(*k, &mut hidden));
         if !hidden.is_empty() {
-            right.insert(0, Span::styled(format!("{} below  ", hidden.len()), self.dim));
+            right.insert(0, Span::styled(format!("{} below  ", hidden.len()), dim));
         }
+        let age = n.age.clone().filter(|_| right.is_empty());
         let detail = n.detail.as_deref().unwrap_or("");
-        let prefix = vec![Span::styled(head.clone(), self.dim), n.glyph.clone(), Span::raw(" ")];
-        if compact {
-            let mut left = prefix;
-            left.push(Span::styled(n.text.clone(), n.style));
-            if !detail.is_empty() {
-                left.push(Span::styled(format!("  {detail}"), self.dim));
-            }
-            out.push(flush(left, right, self.width));
-        } else {
-            if right.is_empty() {
-                // room for a long plan item's second line
-                let pw = crate::render::w(&head) + 2;
-                for (k, l) in crate::render::wrap(&n.text, self.width.saturating_sub(pw).max(4), if n.kind == Kind::Running { 2 } else { 1 }).into_iter().enumerate() {
-                    let mut spans = if k == 0 { prefix.clone() } else { vec![Span::styled(format!("{below}{}", if kids.is_empty() { "  " } else { "│ " }), self.dim)] };
-                    spans.push(Span::styled(l, n.style));
-                    out.push(fit(Line::from(spans), self.width));
+        let prefix = vec![Span::styled(head.clone(), dim), n.glyph.clone(), Span::raw(" ")];
+        if let Some((steps, step_rows)) = steps {
+            // the branch runs on beside every line of it
+            let bar = Span::styled(format!("{below}{}", if kids.is_empty() { "  " } else { "│ " }), dim);
+            let words = |right: &[Span<'static>], rows: usize| {
+                let rw: usize = right.iter().map(|s| crate::render::w(&s.content)).sum();
+                let room = self.width.saturating_sub(crate::render::w(&head) + 2 + if rw > 0 { rw + 2 } else { 0 });
+                crate::render::wrap(&n.text, room.max(8), rows)
+            };
+            // what stands at the right is worth another row of text only while rows are free
+            let free = steps > 0;
+            let mut text = words(&right, if free || right.is_empty() { n.text_rows } else { 1 });
+            if let Some(age) = age {
+                let beside = words(std::slice::from_ref(&age), n.text_rows);
+                if free || beside.len() == text.len() {
+                    (right, text) = (vec![age], beside);
                 }
-            } else {
-                let mut left = prefix;
-                left.push(Span::styled(n.text.clone(), n.style));
-                out.push(flush(left, right, self.width));
             }
-            if !detail.is_empty() {
-                let bar = Span::styled(format!("{below}{}", if kids.is_empty() { "  " } else { "│ " }), self.dim);
-                out.extend(wrapped(bar.clone(), detail, self.dim, self.width, n.detail_rows).into_iter().enumerate().map(|(k, mut l)| {
-                    // the branch runs on beside every line of it
+            let lines = text.len();
+            for (k, l) in text.into_iter().enumerate() {
+                let mut spans = if k == 0 { prefix.clone() } else { vec![bar.clone()] };
+                spans.push(Span::styled(l, n.style));
+                let right = if k == 0 { right.clone() } else { Vec::new() };
+                if k + 1 == lines {
+                    spans.extend(self.owed(n, &spans, &right));
+                }
+                out.push(flush(spans, right, self.width));
+            }
+            let last: Vec<&StepRow> = n.steps.iter().take(steps).collect();
+            // with its steps under it, what it says stands whole; else the one line for both
+            let (text, rows) = match &n.said {
+                Some(s) if !last.is_empty() => (s.as_str(), 2),
+                None if !last.is_empty() => ("", 0),
+                _ => (detail, n.detail_rows),
+            };
+            if !text.is_empty() {
+                out.extend(wrapped(bar.clone(), text, dim, self.width, rows).into_iter().enumerate().map(|(k, mut l)| {
                     if k > 0 {
                         l.spans[0] = bar.clone();
                     }
                     fit(l, self.width)
                 }));
             }
+            out.extend(last.into_iter().flat_map(|r| step_lines(bar.clone(), r, self.width, step_rows, &self.theme)));
+        } else {
+            let mut left = prefix;
+            left.push(Span::styled(n.text.clone(), n.style));
+            if n.asked.is_some() {
+                left.extend(self.owed(n, &left, &right));
+            } else if !detail.is_empty() {
+                left.push(Span::styled(format!("  {detail}"), dim));
+            }
+            right.extend(age);
+            out.push(flush(left, right, self.width));
+        }
+        if let Some(a) = n.agent {
+            hits.extend((from..out.len()).map(|r| (r, 0..self.width, HitTarget::Agent(a))));
         }
         for (k, kid) in kids.iter().enumerate() {
-            self.node(*kid, &below, Some(k + 1 == kids.len()), shown, compact, out);
+            self.node(*kid, &below, Some(k + 1 == kids.len()), shown, steps, rows);
         }
     }
 }
@@ -576,7 +660,7 @@ mod tests {
         let t = crate::render::Theme::default();
         let tree = super::agents(&v, 75, &t).unwrap();
         for rows in 4..40 {
-            let out: Vec<String> = tree.fitted(rows).iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+            let out: Vec<String> = tree.fitted(rows).0.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
             assert!(out.len() <= rows, "{rows}: {out:#?}");
             // the failure, and the one it hangs from
             assert!(out.iter().any(|l| l.contains("✗ Helper 13")) && out.iter().any(|l| l.contains("Helper 12")), "{rows}: {out:#?}");
@@ -584,6 +668,33 @@ mod tests {
             let folded: usize = out.iter().find(|l| l.contains(" more ")).map_or(0, |l| l.split_whitespace().find_map(|w| w.parse().ok()).unwrap());
             assert_eq!(named + folded, 14, "{rows}: every helper is drawn or counted\n{out:#?}");
         }
+    }
+
+    #[test]
+    fn a_helpers_rows_open_its_page_however_short_the_tree() {
+        use crate::gloss::{Hit, HitTarget, Ui, frame};
+        let v = vm(night(), 60.0);
+        let drawn_as = ["", "○ Video: both sides", "● Phone side", "▶ Card hunt", "● Release notes"];
+        assert_eq!(v.everyone.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["main session", "Video: both sides", "Phone side", "Card hunt", "Release notes"]);
+        let mut whole = 0;
+        for height in 8..50 {
+            let f = frame(&v, &Ui::default(), 0, 0, 90, height, &crate::render::Theme::default(), &crate::graphics::TextOnly);
+            let text: Vec<String> = f.lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+            for (i, name) in drawn_as.iter().enumerate().skip(1) {
+                let rows: Vec<&Hit> = f.hits.iter().filter(|h| !h.again && h.target == HitTarget::Agent(i)).collect();
+                let at = text.iter().position(|l| l.contains(name));
+                assert_eq!(rows.first().map(|h| h.row as usize), at, "height {height}, {name}: {rows:?}\n{text:#?}");
+                whole += usize::from(at.is_some());
+            }
+            // what it says it is doing is its row too
+            if let Some(at) = text.iter().position(|l| l.contains("checking widths")) {
+                assert_eq!(crate::gloss::hit_at(&f.hits, 40, at as u16), Some(HitTarget::Agent(3)), "height {height}");
+            }
+            // the plan's own rows open nobody
+            let item = text.iter().position(|l| l.contains("▶ Video implement"));
+            assert_eq!(item.and_then(|at| crate::gloss::hit_at(&f.hits, 5, at as u16)), None, "height {height}");
+        }
+        assert!(whole > 100, "{whole}");
     }
 
     #[test]

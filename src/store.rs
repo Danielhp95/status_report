@@ -156,6 +156,24 @@ impl Store {
         }
     }
 
+    /// Whether the Claude Code that ran the session is gone, by the hooks' index of
+    /// processes; false when that knows none.
+    pub fn ended(&self, session: &str) -> bool {
+        let mut known = false;
+        for e in fs::read_dir(&self.root).into_iter().flatten().flatten() {
+            let name = e.file_name();
+            if let Some(pid) = name.to_str().and_then(|n| n.strip_prefix("pid-"))
+                && fs::read_to_string(e.path()).is_ok_and(|s| s.trim() == session)
+            {
+                if Path::new("/proc").join(pid).exists() {
+                    return false;
+                }
+                known = true;
+            }
+        }
+        known
+    }
+
     pub fn view_alive(&self, session: &str, max_age: f64) -> bool {
         self.dir(session)
             .and_then(|d| fs::metadata(d.join("view.alive")).ok())
@@ -217,7 +235,7 @@ fn mtime(p: &Path) -> f64 {
 }
 
 /// Directories private to the user, like the files in them.
-fn mkdirs(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn mkdirs(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }

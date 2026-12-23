@@ -1,7 +1,7 @@
 //! The live status pane: redraws when the session's files change (inotify), and
 //! while something animates. A click on an artifact opens it, a right-click previews
-//! it; keys in `agent_status::input` (j/k scroll, g top, r reload, q quit, Tab the
-//! artifacts, ? the keys).
+//! it, a click on an agent opens its page; keys in `agent_status::input` (j/k scroll, g
+//! top, r reload, q quit, arrows the agents' pages, Tab the artifacts, ? the keys).
 
 use agent_status::model::Session;
 use agent_status::render::{self, FLASH_SECS, Theme, ViewState};
@@ -116,6 +116,13 @@ fn main() {
     }
 }
 
+/// The user has seen the session as of now: for the next view of it too.
+fn seen(store: &Store, id: &str) -> f64 {
+    let t = now();
+    let _ = store.update_meta(id, Map::from_iter([("seen_at".to_string(), json!(t))]));
+    t
+}
+
 /// Click reporting on or off (never motion: kitty's shift+drag still selects text).
 fn mouse(on: bool) {
     use std::io::Write;
@@ -184,22 +191,17 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     let mut dirty = true;
     let mut last_draw = Instant::now();
     let mut last_fs = Instant::now() - Duration::from_secs(10);
-    let mut fs_cache: (Option<agent_status::render::WatchTail>, Option<f64>) = (None, None);
+    let mut fs_cache: (Option<agent_status::render::WatchTail>, Option<agent_status::show::Counted>) = (None, None);
     let mut prefs: Option<String> = None;
     // rows "since you looked" can scroll through, as last drawn
     let mut scroll_len = 0usize;
     let mut last_poll = Instant::now();
+    let mut last_ring = Instant::now();
 
-    let mut seen_due: Option<Instant> = None;
     let result = loop {
-        if seen_due.is_some_and(|d| Instant::now() >= d) {
-            seen_due = None;
-            let t = now();
-            seen_at = Some(t);
-            let mut m = Map::new();
-            m.insert("seen_at".into(), json!(t));
-            let _ = store.update_meta(&w.id, m);
-            dirty = true;
+        if last_ring.elapsed().as_secs_f64() >= agent_status::hooks::RING_AGAIN {
+            agent_status::hooks::ring_again(&store, &w.session, now());
+            last_ring = Instant::now();
         }
         if last_beat.elapsed() >= Duration::from_secs(2) {
             store.touch_heartbeat(&w.id);
@@ -223,7 +225,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
             frame = frame.wrapping_add(1);
             // the file-system reads (a watched log, a counted glob) at most once a second
             if last_fs.elapsed() >= Duration::from_secs(1) || dirty {
-                fs_cache = (agent_status::show::watch_for(&w.session, &w.meta, t), agent_status::show::progress_count(&w.session, &w.meta));
+                fs_cache = (agent_status::show::watch_for(&w.session, &w.meta, t), agent_status::show::progress_count(&w.session, &w.meta, t));
                 prefs = agent_status::show::read_prefs();
                 last_fs = Instant::now();
             }
@@ -235,9 +237,11 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                 title: w.title.clone(),
                 previous: w.previous.clone(),
                 watch: fs_cache.0.clone(),
-                count: fs_cache.1,
                 prefs: prefs.clone(),
-            };
+                agent: ctl.page().map(str::to_string),
+                ..Default::default()
+            }
+            .with_count(fs_cache.1.clone());
             if let Err(e) = terminal.draw(|f| {
                 let area = f.area();
                 if classic {
@@ -257,6 +261,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                     agent_status::input::link_cells(buf, &fr.hits, &|t| agent_status::input::link_for(&vm, t, &hostname));
                     placements = fr.placements;
                     hits = fr.hits;
+                    ctl.drew(fr.page);
                     last_vm = vm;
                 }
             }) {
@@ -266,38 +271,46 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
             dirty = false;
             last_draw = Instant::now();
         }
-        let timeout = if animating || seen_due.is_some() { Duration::from_millis(100) } else { Duration::from_millis(1000) };
+        let timeout = if animating { Duration::from_millis(100) } else { Duration::from_millis(1000) };
         match rx.recv_timeout(timeout) {
             Ok(Msg::Files) => {
                 while let Ok(Msg::Files) = rx.try_recv() {}
                 dirty |= w.update();
             }
-            Ok(Msg::Term(ev @ (TermEvent::Key(_) | TermEvent::Mouse(_) | TermEvent::FocusLost))) => match ctl.handle(&ev, &last_vm, &hits, Instant::now(), &mut fx) {
-                Outcome::Quit => break Ok(()),
-                Outcome::Scroll(n) => {
-                    // since you looked, then the older rows and the earlier conversation's
-                    scroll = scroll.saturating_add_signed(n).min(scroll_len.saturating_sub(1));
-                    dirty = true;
+            Ok(Msg::Term(ev @ (TermEvent::Key(_) | TermEvent::Mouse(_) | TermEvent::FocusLost))) => {
+                if ev == TermEvent::FocusLost && ctl.ui(Instant::now()).focused {
+                    // what was new stayed marked while the user looked
+                    seen_at = Some(seen(&store, &w.id));
                 }
-                Outcome::Top => {
-                    scroll = 0;
-                    dirty = true;
+                match ctl.handle(&ev, &last_vm, &hits, Instant::now(), &mut fx) {
+                    Outcome::Quit => break Ok(()),
+                    Outcome::Scroll(n) => {
+                        // since you looked, then the older rows and the earlier conversation's
+                        scroll = agent_status::gloss::since_scroll(scroll, n, scroll_len);
+                        dirty = true;
+                    }
+                    Outcome::Top => {
+                        scroll = 0;
+                        dirty = true;
+                    }
+                    Outcome::Refresh => {
+                        let cur = w.id.clone();
+                        w = Watched::open(&store, &cur);
+                        if let Err(why) = agent_status::refresh::press(&store, &w.session, ctl.page(), now()) {
+                            ctl.notice(why, Instant::now());
+                        }
+                        dirty = true;
+                    }
+                    Outcome::Redraw => dirty = true,
+                    Outcome::Nothing => {}
                 }
-                Outcome::Reload => {
-                    let cur = w.id.clone();
-                    w = Watched::open(&store, &cur);
-                    dirty = true;
-                }
-                Outcome::Redraw => dirty = true,
-                Outcome::Nothing => {}
-            },
+            }
             Ok(Msg::Term(TermEvent::FocusGained)) => {
                 ctl.handle(&TermEvent::FocusGained, &last_vm, &hits, Instant::now(), &mut fx);
                 // another terminal window may be showing this pane now: send the pictures again
                 pictures.sink.forget();
-                // seen, once the click that may have focused the pane has acted on the
-                // frame it was aimed at (seeing closes the sets it may be picking from)
-                seen_due = Some(Instant::now() + Duration::from_millis(400));
+                // on record in case the pane is closed from here; drawn as seen once it is left
+                seen(&store, &w.id);
                 dirty = true;
             }
             Ok(Msg::Term(TermEvent::Resize(..))) => {

@@ -17,6 +17,8 @@ const TURN_QUIET: f64 = 120.0;
 const PRUNE_EVERY: f64 = 86400.0;
 const PRUNE_DAYS: f64 = 14.0;
 const SUMMARY_MAX: usize = 120;
+/// A helper's task and report are kept this long, for its page.
+const REPORT_MAX: usize = 8000;
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str).filter(|x| !x.is_empty())
@@ -28,6 +30,12 @@ fn first_line(t: &str) -> String {
 
 fn cap(t: String) -> String {
     if t.chars().count() <= SUMMARY_MAX { t } else { t.chars().take(SUMMARY_MAX - 1).collect::<String>() + "…" }
+}
+
+/// A helper's task or report, for its page.
+fn whole(t: &str) -> String {
+    let t = t.trim();
+    if t.chars().count() <= REPORT_MAX { t.to_string() } else { t.chars().take(REPORT_MAX - 1).collect::<String>() + "…" }
 }
 
 fn basename(p: &str) -> &str {
@@ -211,6 +219,12 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
             let _ = store.append(session, agent, "agent_start", Value::Object(data), Some(ctx.now));
         }
         "SubagentStop" => {
+            // the user's words, before it goes: it reads them and works on
+            if let Some(said) = crate::inbox::take(store, session, agent, ctx.now) {
+                return Some(added(event, &said));
+            }
+            // not a request for its status: the last it says is its report
+            crate::refresh::forget(store, session, agent);
             let mut data = Map::new();
             if let Some(l) = subagent_label(s(payload, "transcript_path"), s(payload, "agent_transcript_path"), agent) {
                 data.insert("label".into(), json!(l));
@@ -218,10 +232,14 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
             // its report's first line: the result the pane shows
             if let Some(r) = s(payload, "last_assistant_message").and_then(crate::fresh::first_line) {
                 data.insert("result".into(), json!(r));
+                data.insert("report".into(), json!(whole(s(payload, "last_assistant_message").unwrap_or(""))));
             }
             let _ = store.append(session, agent, "agent_stop", Value::Object(data), Some(ctx.now));
         }
         "Stop" => {
+            if let Some(said) = from_the_pane(store, session, agent, ctx.now) {
+                return Some(added(event, &said));
+            }
             let _ = store.append(session, agent, "turn_end", json!({}), Some(ctx.now));
             // asked while the turn ran, and no step came to deliver it
             if !payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false)
@@ -234,8 +252,8 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
         "UserPromptSubmit" => {
             let data = if s(payload, "prompt").is_some_and(not_the_user) { json!({"auto": true}) } else { json!({}) };
             let _ = store.append(session, agent, "prompt", data, Some(ctx.now));
-            return pending_ask(store, session, agent, &meta, ctx.now)
-                .map(str::to_string)
+            return from_the_pane(store, session, agent, ctx.now)
+                .or_else(|| pending_ask(store, session, agent, &meta, ctx.now).map(str::to_string))
                 .or_else(|| drift_request(session, agent, &meta, ctx, crate::drift::Moment::Prompt))
                 .map(|text| added(event, &text));
         }
@@ -306,7 +324,7 @@ fn post_tool(session: &str, agent: &str, payload: &Value, meta: &Map<String, Val
     } else if tool == "SubagentHandback" {
         // a helper's report to its caller: its first line is the helper's result
         if let Some(r) = s(&input, "message").and_then(crate::fresh::first_line) {
-            let _ = store.append(session, agent, "agent_result", json!({"text": r}), Some(ctx.now));
+            let _ = store.append(session, agent, "agent_result", json!({"text": r, "report": whole(s(&input, "message").unwrap_or(""))}), Some(ctx.now));
         }
     } else if tool != "SubagentHandback" && !own {
         let (summary, ok) = tool_summary(tool, &input, &response);
@@ -315,13 +333,14 @@ fn post_tool(session: &str, agent: &str, payload: &Value, meta: &Map<String, Val
             data.insert("id".into(), json!(id));
         }
         if failed && let Some(err) = s(payload, "error") {
-            data.insert("error".into(), json!(cap(err.chars().take(400).collect())));
+            data.insert("error".into(), json!(err.chars().take(400).collect::<String>()));
         }
         let _ = store.append(session, agent, "command", Value::Object(data), Some(ctx.now));
         // What it made for the user: a page, a file sent, a document, a commit on main.
         if ok && !failed {
             let cwd = s(payload, "cwd");
-            for a in crate::artifacts::from_tool(tool, &input, &response, cwd, &crate::artifacts::run_git) {
+            let took = payload.get("duration_ms").and_then(Value::as_f64).map(|ms| ms / 1000.0);
+            for a in crate::artifacts::from_tool(tool, &input, &response, took, cwd, &crate::artifacts::run_git) {
                 let _ = store.append(session, agent, "artifact", a, Some(ctx.now));
             }
         }
@@ -330,13 +349,21 @@ fn post_tool(session: &str, agent: &str, payload: &Value, meta: &Map<String, Val
             && let (Some(id), Some(desc)) = (s(&response, "agentId"), s(&input, "description"))
             && safe_name(id)
         {
-            let _ = store.append(session, id, "agent_label", json!({"label": desc, "parent": agent}), Some(ctx.now));
+            let task = whole(s(&input, "prompt").unwrap_or(""));
+            let _ = store.append(session, id, "agent_label", json!({"label": desc, "parent": agent, "task": task}), Some(ctx.now));
         }
     }
-    pending_ask(store, session, agent, meta, ctx.now)
-        .map(str::to_string)
+    // handing back ends a helper's run: a note given with that call is never read
+    let said = (tool != "SubagentHandback").then(|| from_the_pane(store, session, agent, ctx.now)).flatten();
+    said.or_else(|| pending_ask(store, session, agent, meta, ctx.now).map(str::to_string))
         .or_else(|| drift_request(session, agent, meta, ctx, crate::drift::Moment::Step))
         .map(|text| added(event, &text))
+}
+
+/// What the user sent this agent from the pane: their words, then `r`'s request for its status.
+fn from_the_pane(store: &Store, session: &str, agent: &str, now: f64) -> Option<String> {
+    let said = [crate::inbox::take(store, session, agent, now), crate::refresh::take(store, session, agent, now)];
+    said.into_iter().flatten().reduce(|a, b| format!("{a}\n\n{b}"))
 }
 
 /// The one drift request for this agent, when the pane is open and it is due: after a
@@ -391,6 +418,22 @@ pub fn ask_file(store: &Store, session: &str) -> Option<std::path::PathBuf> {
     store.dir(session).map(|d| d.join("ask"))
 }
 
+/// Wake the session, if it is idle and watches its ask file. Whether it does.
+pub fn ring(store: &Store, session: &str, now: f64) -> bool {
+    store.read_meta(session).get("ask_watch").and_then(Value::as_bool).unwrap_or(false)
+        && ask_file(store, session).is_some_and(|f| std::fs::write(f, format!("{now}\n")).is_ok())
+}
+
+/// How long the main agent is quiet before the pane rings again.
+pub const RING_AGAIN: f64 = 20.0;
+
+/// Ring again for what the main agent has not taken: a wake during a turn is declined, and
+/// a turn that was interrupted has neither a next step nor an end to bring it.
+pub fn ring_again(store: &Store, s: &crate::model::Session, now: f64) -> bool {
+    let quiet = s.main().last_activity.is_none_or(|t| now - t > RING_AGAIN);
+    quiet && crate::inbox::waits(store, &s.id, crate::model::MAIN) && !store.ended(&s.id) && ring(store, &s.id, now)
+}
+
 /// Have Claude Code watch the session's ask file. The file must be there to be watched.
 fn watch(store: &Store, session: &str, event: &str) -> Option<Value> {
     let file = ask_file(store, session)?;
@@ -402,8 +445,8 @@ fn watch(store: &Store, session: &str, event: &str) -> Option<Value> {
 }
 
 /// The `FileChanged` hook (`asyncRewake`): the text to wake the session with, when
-/// `open` wrote its ask file.
-pub fn wake(payload: &Value, ctx: &Ctx) -> Option<&'static str> {
+/// `open` or a message from the pane wrote its ask file.
+pub fn wake(payload: &Value, ctx: &Ctx) -> Option<String> {
     let session = s(payload, "session_id").filter(|x| safe_name(x))?;
     let path = std::path::Path::new(s(payload, "file_path")?);
     let ours = path.file_name().is_some_and(|n| n == "ask")
@@ -416,7 +459,7 @@ pub fn wake(payload: &Value, ctx: &Ctx) -> Option<&'static str> {
         return None;
     }
     // no view_alive check: the view may still be starting
-    claim_ask(ctx.store, session, ctx.now)
+    from_the_pane(ctx.store, session, crate::model::MAIN, ctx.now).or_else(|| claim_ask(ctx.store, session, ctx.now).map(str::to_string))
 }
 
 /// The main agent is in a turn and did something lately. An interrupted turn logs no end,
@@ -830,7 +873,7 @@ mod tests {
         assert_eq!(wake(&payload(&file, "unlink"), &ctx), None);
         assert_eq!(wake(&payload(std::path::Path::new("/p/.envrc"), "change"), &ctx), None);
         assert_eq!(wake(&payload(&ask_file(&t.store, "s2").unwrap(), "change"), &ctx), None);
-        assert_eq!(wake(&payload(&file, "change"), &ctx), Some(ASK));
+        assert_eq!(wake(&payload(&file, "change"), &ctx).as_deref(), Some(ASK));
         assert_eq!(wake(&payload(&file, "change"), &ctx), None);
     }
 
@@ -955,10 +998,209 @@ mod tests {
         assert_eq!(out["reason"], ASK);
         // idle: woken
         pend();
-        assert_eq!(wake_at(now + 2.0), Some(ASK));
+        assert_eq!(wake_at(now + 2.0).as_deref(), Some(ASK));
         // a turn that went quiet without an end was interrupted: woken
         run(&t, "UserPromptSubmit", now + 3.0, json!({"prompt": "hi"}));
         pend();
-        assert_eq!(wake_at(now + 4.0 + TURN_QUIET), Some(ASK));
+        assert_eq!(wake_at(now + 4.0 + TURN_QUIET).as_deref(), Some(ASK));
+    }
+
+    fn helper(id: &str, mut payload: Value) -> Value {
+        payload["agent_id"] = json!(id);
+        payload
+    }
+    fn send(t: &T, to: &str, text: &str, now: f64) {
+        crate::inbox::send(&t.store, "s1", to, None, text, now).unwrap();
+    }
+    fn kinds(t: &T) -> Vec<String> {
+        t.store.read_events("s1").into_iter().map(|e| format!("{}:{}", e.agent, e.kind)).collect()
+    }
+
+    /// The pane's queue: only the one it is for gets it, at its next step, once.
+    #[test]
+    fn a_message_reaches_the_agent_it_is_for_and_no_other() {
+        let t = t();
+        send(&t, "a1", "Skip YouTube, use the articles", 1.0);
+        assert_eq!(context(run(&t, "PostToolUse", 2.0, bash("ls"))), None, "not the main agent");
+        assert_eq!(context(run(&t, "PostToolUse", 2.0, helper("a2", bash("ls")))), None, "not another helper");
+        let got = context(run(&t, "PostToolUse", 3.0, helper("a1", bash("ls")))).expect("its own next step");
+        assert!(got.contains("The user is writing to you") && got.contains("\nSkip YouTube, use the articles\n"), "{got}");
+        assert_eq!(context(run(&t, "PostToolUse", 4.0, helper("a1", bash("ls")))), None, "once");
+        // a step that failed delivers too; two that waited arrive together, oldest first
+        send(&t, "main", "first", 5.0);
+        send(&t, "main", "second", 6.0);
+        let got = context(run(&t, "PostToolUseFailure", 7.0, bash("ls"))).unwrap();
+        assert!(got.find("first").unwrap() < got.find("second").unwrap(), "{got}");
+        let log = kinds(&t);
+        assert_eq!(log.iter().filter(|k| k.contains("message")).collect::<Vec<_>>(), ["a1:message", "a1:message_read", "main:message", "main:message", "main:message_read", "main:message_read"]);
+    }
+
+    /// The last chance before an agent stops: it reads the message and goes on, so nothing
+    /// is logged as finished yet.
+    #[test]
+    fn a_message_that_waits_at_the_end_keeps_the_agent_going() {
+        let t = t();
+        run(&t, "SubagentStart", 1.0, json!({"agent_id": "a1", "agent_type": "general-purpose"}));
+        run(&t, "UserPromptSubmit", 1.0, json!({"prompt": "go"}));
+        for (event, id, over) in [("SubagentStop", "a1", "a1:agent_stop"), ("Stop", "main", "main:turn_end")] {
+            send(&t, id, "One more thing", 2.0);
+            // even when a hook already kept it going once
+            let end = |now: f64| run(&t, event, now, helper(id, json!({"stop_hook_active": true})));
+            let out = end(3.0).unwrap_or_else(|| panic!("{event}"));
+            assert_eq!(out["hookSpecificOutput"]["hookEventName"], event);
+            assert!(context(Some(out)).unwrap().contains("One more thing"));
+            assert!(!kinds(&t).contains(&over.to_string()), "{event}: not over yet");
+            end(4.0);
+            assert!(kinds(&t).contains(&over.to_string()), "{event}");
+        }
+    }
+
+    /// The call that hands a helper's report back ends its run: a note given with it is
+    /// never read, so the message waits for the helper's `SubagentStop`.
+    #[test]
+    fn the_call_that_hands_back_takes_no_message() {
+        let t = t();
+        send(&t, "a1", "Wait", 1.0);
+        assert_eq!(context(run(&t, "PostToolUse", 2.0, helper("a1", json!({"tool_name": "SubagentHandback", "tool_input": {"message": "All done"}})))), None);
+        assert!(context(run(&t, "SubagentStop", 3.0, json!({"agent_id": "a1"}))).unwrap().contains("Wait"));
+    }
+
+    #[test]
+    fn a_message_wakes_an_idle_main_agent() {
+        let t = t();
+        let now = crate::store::now();
+        let file = ask_file(&t.store, "s1").unwrap();
+        let wake_at = |at: f64| wake(&json!({"session_id": "s1", "file_path": file, "event": "change"}), &Ctx { store: &t.store, env: &env, now: at });
+        run(&t, "UserPromptSubmit", now - 9.0, json!({"prompt": "hi"}));
+        send(&t, "main", "Use the smaller clips", now - 8.0);
+        assert_eq!(wake_at(now - 8.0), None, "in a turn: its next step brings it");
+        assert!(context(run(&t, "PostToolUse", now - 7.0, bash("ls"))).unwrap().contains("smaller clips"));
+        run(&t, "Stop", now - 6.0, json!({"stop_hook_active": true}));
+        send(&t, "main", "And keep the names", now);
+        assert!(wake_at(now).unwrap().contains("And keep the names"));
+        assert_eq!(wake_at(now + 1.0), None);
+        // sent while no hook ran: with the user's next words
+        send(&t, "main", "Third", now + 2.0);
+        assert!(context(run(&t, "UserPromptSubmit", now + 3.0, json!({"prompt": "hi"}))).unwrap().contains("Third"));
+    }
+
+    /// A finished helper runs no hooks. The main agent is told whose message it is and how
+    /// to pass it on, and nothing says that the helper has it.
+    #[test]
+    fn a_message_for_a_finished_helper_goes_through_the_main_agent() {
+        let t = t();
+        let to = crate::inbox::Helper { id: "a1".into(), name: "Research backward tricks".into() };
+        crate::inbox::send(&t.store, "s1", "main", Some(to), "Add the cork", 1.0).unwrap();
+        let got = context(run(&t, "PostToolUse", 2.0, bash("ls"))).unwrap();
+        assert!(got.contains("\"Research backward tricks\"") && got.contains("finished") && got.contains("SendMessage") && got.contains("a1") && got.contains("\nAdd the cork\n"), "{got}");
+        assert!(!got.contains("writing to you."), "{got}");
+    }
+
+    /// A turn under way with two helpers at work, and `r` pressed at 100.
+    fn pressed_r() -> T {
+        let t = t();
+        run(&t, "UserPromptSubmit", 1.0, json!({"prompt": "go"}));
+        for id in ["a1", "a2"] {
+            run(&t, "SubagentStart", 1.0, json!({"agent_id": id, "agent_type": "general-purpose"}));
+        }
+        let s = Session::from_events("s1", &t.store.read_events("s1"));
+        assert_eq!(crate::refresh::press(&t.store, &s, None, 100.0), Ok(3));
+        t
+    }
+
+    #[test]
+    fn r_reaches_every_agent_at_work_once() {
+        let t = pressed_r();
+        for id in ["main", "a1", "a2"] {
+            let step = |now| context(run(&t, "PostToolUse", now, helper(id, bash("ls"))));
+            assert!(step(101.0).unwrap_or_else(|| panic!("{id} heard nothing")).contains("pressed r"));
+            assert_eq!(step(102.0), None, "{id}: once");
+            // the pane has just asked: its own request about a stale line can wait
+            assert_eq!(t.store.read_meta("s1")[&format!("drift_at_{id}")], 101.0);
+        }
+        // the user's own words come first
+        let t = pressed_r();
+        send(&t, "a1", "Skip the tests", 101.0);
+        let got = context(run(&t, "PostToolUse", 102.0, helper("a1", bash("ls")))).unwrap();
+        assert!(got.find("Skip the tests").unwrap() < got.find("pressed r").unwrap(), "{got}");
+    }
+
+    /// A helper's last words are its report: held for a status, it would end on another.
+    #[test]
+    fn r_holds_no_helper_that_ends_but_the_main_agents_turn() {
+        let t = pressed_r();
+        let hand_back = json!({"tool_name": "SubagentHandback", "tool_input": {"message": "All done"}});
+        assert_eq!(context(run(&t, "PostToolUse", 101.0, helper("a1", hand_back))), None);
+        for id in ["a1", "a2"] {
+            assert_eq!(run(&t, "SubagentStop", 102.0, json!({"agent_id": id})), None);
+            assert!(kinds(&t).contains(&format!("{id}:agent_stop")));
+            assert_eq!(context(run(&t, "PostToolUse", 103.0, helper(id, bash("ls")))), None, "nothing is left for it");
+        }
+        // even when a hook already kept it going once
+        let end = |now: f64| run(&t, "Stop", now, json!({"stop_hook_active": true}));
+        assert!(context(end(104.0)).unwrap().contains("pressed r"));
+        assert!(!kinds(&t).contains(&"main:turn_end".to_string()), "not over yet");
+        assert_eq!(end(105.0), None);
+        assert!(kinds(&t).contains(&"main:turn_end".to_string()));
+    }
+
+    #[test]
+    fn r_wakes_an_idle_main_agent() {
+        let t = t();
+        let now = crate::store::now();
+        let file = ask_file(&t.store, "s1").unwrap();
+        run(&t, "UserPromptSubmit", now - 90.0, json!({"prompt": "hi"}));
+        run(&t, "Stop", now - 80.0, json!({"stop_hook_active": true}));
+        let press = |at: f64| crate::refresh::press(&t.store, &Session::from_events("s1", &t.store.read_events("s1")), None, at);
+        let wake_at = |at: f64| wake(&json!({"session_id": "s1", "file_path": file, "event": "change"}), &Ctx { store: &t.store, env: &env, now: at });
+        assert_eq!(press(now), Ok(1));
+        assert!(wake_at(now + 0.5).unwrap().contains("reply with only: Status posted."));
+        assert_eq!(wake_at(now + 1.0), None);
+        // or with the user's next words, when nothing woke it
+        post(&t, now + 2.0, "doing: d");
+        assert_eq!(press(now + 60.0), Ok(1));
+        assert!(context(run(&t, "UserPromptSubmit", now + 61.0, json!({"prompt": "hi"}))).unwrap().contains("pressed r"));
+    }
+
+    /// An interrupted turn logs no end, so the wake that came in it was declined: the pane
+    /// rings again once the main agent has been quiet a while.
+    #[test]
+    fn what_waits_for_a_quiet_main_agent_rings_again() {
+        let t = t();
+        let now = crate::store::now();
+        let file = ask_file(&t.store, "s1").unwrap();
+        let session = || Session::from_events("s1", &t.store.read_events("s1"));
+        run(&t, "SessionStart", now - 300.0, json!({"source": "startup"}));
+        run(&t, "UserPromptSubmit", now - 130.0, json!({"prompt": "hi"}));
+        run(&t, "PostToolUse", now - 125.0, bash("ls"));
+        assert!(!ring_again(&t.store, &session(), now), "nothing waits");
+        crate::refresh::press(&t.store, &session(), None, now - 124.0).unwrap();
+        let wake_at = |at: f64| wake(&json!({"session_id": "s1", "file_path": file, "event": "change"}), &Ctx { store: &t.store, env: &env, now: at });
+        assert_eq!(wake_at(now - 123.9), None);
+        std::fs::write(&file, "").unwrap();
+        assert!(!ring_again(&t.store, &session(), now - 120.0), "its next step may bring it");
+        assert!(ring_again(&t.store, &session(), now));
+        assert!(!std::fs::read_to_string(&file).unwrap().is_empty());
+        assert!(wake_at(now).unwrap().contains("pressed r"));
+        assert!(!ring_again(&t.store, &session(), now + 60.0), "it has it");
+    }
+
+    /// What an agent's page shows of a helper: its task and its report, whole.
+    #[test]
+    fn a_helpers_task_and_whole_report_are_kept() {
+        let t = t();
+        let long = format!("## Report\n\n**10 bugs found**\n{}", "x".repeat(REPORT_MAX));
+        run(&t, "PostToolUse", 1.0, json!({"tool_name": "Agent", "tool_input": {"description": "bug hunt", "prompt": "Find the bugs.\nReport each."}, "tool_response": {"agentId": "a1"}}));
+        run(&t, "PostToolUse", 2.0, json!({"agent_id": "a1", "tool_name": "SubagentHandback", "tool_input": {"message": long}}));
+        run(&t, "SubagentStop", 3.0, json!({"agent_id": "a1", "last_assistant_message": "Handed back."}));
+        run(&t, "PostToolUse", 4.0, json!({"tool_name": "Agent", "tool_input": {"description": "count", "prompt": "Count."}, "tool_response": {"agentId": "a2"}}));
+        run(&t, "SubagentStop", 5.0, json!({"agent_id": "a2", "last_assistant_message": "Seven.\nAll in lib.rs"}));
+        let s = Session::from_events("s1", &t.store.read_events("s1"));
+        let (a1, a2) = (&s.agents["a1"], &s.agents["a2"]);
+        assert_eq!(a1.task.as_deref(), Some("Find the bugs.\nReport each."));
+        let report = a1.report.as_deref().unwrap();
+        assert!(report.starts_with("## Report\n\n**10 bugs found**\n") && report.ends_with("x…") && report.chars().count() == REPORT_MAX, "{}", report.chars().count());
+        assert_eq!(a1.result.as_deref(), Some("10 bugs found"));
+        assert_eq!(a2.report.as_deref(), Some("Seven.\nAll in lib.rs"));
     }
 }

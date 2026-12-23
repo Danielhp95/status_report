@@ -14,6 +14,8 @@ use serde::Serialize;
 /// helpers only while new.
 pub const VERSION: u32 = 3;
 const QUIET_SECS: f64 = 300.0;
+/// How long ago what is being worked on can have been drawn.
+const AT_IT_SECS: f64 = 900.0;
 /// A watched log retires after this long without output.
 const WATCH_QUIET_SECS: f64 = 600.0;
 
@@ -32,6 +34,11 @@ pub struct ViewModel {
     pub running: Option<Cmd>,
     /// The newest finished command, when it is newer than the last post.
     pub latest: Option<Cmd>,
+    /// The main agent's last steps, newest first, while its turn runs.
+    pub steps: Vec<StepRow>,
+    /// How long it has said it is doing this, and how many steps it took meanwhile.
+    pub doing_s: Option<f64>,
+    pub doing_steps: usize,
     pub why: Option<String>,
     pub next: Option<String>,
     /// The plan has moved on since `next` was posted: drawn dim.
@@ -64,6 +71,137 @@ pub struct ViewModel {
     pub since: Vec<SinceRow>,
     /// The same, from before (and the previous conversation's, after a divider row).
     pub older: Vec<SinceRow>,
+    /// The agent whose page this is; the rest is then the pane as that agent has it: its own
+    /// now card, plan, helpers, panels and artifacts.
+    pub looking: Option<Looking>,
+    /// Every agent of the session, in the order they came: the main one, then the helpers.
+    pub everyone: Vec<Who>,
+    /// The user's last message to the main agent, until a while after it was picked up.
+    pub message: Option<MessageRow>,
+    /// The user's last `r`, until a while after the last answer; on a page, its agent's part.
+    pub refresh: Option<RefreshRow>,
+    /// Why the main agent (on a page: its agent) has not answered that yet.
+    pub asked: Option<String>,
+}
+
+/// One press of `r`: every agent at work was asked for a fresh status.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct RefreshRow {
+    pub age_s: f64,
+    /// The one asked, when it was one.
+    pub whom: Option<String>,
+    /// How many were asked, how many of those have posted since, and how many ended first.
+    pub asked: usize,
+    pub answered: usize,
+    pub ended: usize,
+    /// Those not asked, having posted just before.
+    pub fresh: usize,
+    /// Who has yet to answer, the main agent first.
+    pub open: Vec<OpenRow>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct OpenRow {
+    pub id: String,
+    pub name: String,
+    /// busy | waiting | told | asleep | unheard
+    pub state: String,
+    /// The same, in words.
+    pub says: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Looking {
+    pub id: String,
+    pub name: String,
+    /// Who started it: empty for the main agent, else `main` or a helper's name.
+    pub by: String,
+    pub running: bool,
+    /// How long ago it finished.
+    pub ended_s: Option<f64>,
+    /// Tool calls so far, how many of them failed, and how many the log no longer has.
+    pub steps: u64,
+    pub failed: u64,
+    pub gone: u64,
+    /// What it did, newest first; a helper's ends with what it was asked.
+    pub log: Vec<LogRow>,
+    /// The user's last message to it.
+    pub message: Option<MessageRow>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct LogRow {
+    /// running | step | failure | note | call | plan_done | ask | phase | result | message |
+    /// report | task | gone
+    pub kind: String,
+    pub text: String,
+    pub age_s: f64,
+    /// How long a step took, or has been running.
+    pub took_s: Option<f64>,
+    /// Why a step failed; where a message is.
+    pub more: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Who {
+    pub id: String,
+    pub name: String,
+    pub running: bool,
+    /// It did something: Claude Code's own hidden agents do not.
+    pub known: bool,
+    /// How long ago a finished helper finished.
+    pub ended_s: Option<f64>,
+}
+
+impl ViewModel {
+    /// The agents one pages through, by their place in `everyone`: the main one, the helpers
+    /// at work, then the finished ones, the last to finish first.
+    pub fn pages(&self) -> Vec<usize> {
+        let mut all: Vec<usize> = (0..self.everyone.len()).filter(|i| self.everyone[*i].known).collect();
+        all.sort_by(|a, b| {
+            let ended = |i: usize| self.everyone[i].ended_s.unwrap_or(-1.0);
+            ended(*a).total_cmp(&ended(*b))
+        });
+        all
+    }
+}
+
+impl ViewModel {
+    /// The pictures not yet on screen in a panel, what is being worked on first: (set, item),
+    /// or a whole set, when it is one to choose from. A set the user is asked about comes
+    /// first, then what was made for them or by the main agent a short while ago, then
+    /// whoever's is newest: helpers check something with a picture far more often than the
+    /// main agent has one to show.
+    pub fn pictures(&self) -> Vec<(usize, Option<usize>)> {
+        let shown = |path: &str| self.panels.iter().filter(|p| !self.layout.hide.contains(&p.id)).flat_map(|p| &p.images).any(|i| i.path == path);
+        let drawable = |i: &ArtifactRow| i.picture.is_some() && !shown(&i.target);
+        let mut all: Vec<(u8, f64, usize, Option<usize>)> = Vec::new();
+        for (gi, g) in self.artifacts.iter().enumerate() {
+            let rank = |own: bool, age: f64| if own && age < AT_IT_SECS { 1 } else { 2 };
+            if g.items.len() > 1 && g.items.iter().all(|i| i.given && drawable(i)) {
+                all.push((if g.asked { 0 } else { rank(true, g.age_s) }, g.age_s, gi, None));
+                continue;
+            }
+            // of those one command made, the last it named: a scratch set has it first already
+            let mut items: Vec<usize> = (0..g.items.len()).filter(|k| drawable(&g.items[*k])).collect();
+            if !g.scratch {
+                items.reverse();
+            }
+            all.extend(items.into_iter().map(|k| (rank(g.items[k].given || g.items[k].who.is_empty(), g.items[k].age_s), g.items[k].age_s, gi, Some(k))));
+        }
+        all.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        all.into_iter().map(|(_, _, g, k)| (g, k)).collect()
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct MessageRow {
+    pub text: String,
+    pub age_s: f64,
+    /// waiting | picked_up | with_main | passed_on | unread | unheard
+    pub state: String,
+    /// The same, in words.
+    pub says: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -81,6 +219,8 @@ pub struct ArtifactGroupRow {
     pub asked: bool,
     pub temporary: bool,
     pub pinned: bool,
+    /// The temporary pictures helpers made to check something, all in one, the last row.
+    pub scratch: bool,
     pub items: Vec<ArtifactRow>,
 }
 
@@ -92,6 +232,10 @@ pub struct ArtifactRow {
     /// A path, a link, or a commit's short hash.
     pub target: String,
     pub what: Option<String>,
+    /// Who made it, as its set's `who`.
+    pub who: String,
+    /// Handed to the user, or named for them by an agent.
+    pub given: bool,
     pub age_s: f64,
     pub new: bool,
     pub temporary: bool,
@@ -467,6 +611,8 @@ pub struct Progress {
     pub spark: Vec<f64>,
     /// `done` is a live file count.
     pub live: bool,
+    /// The last of those files made, newest first, until all are.
+    pub newest: Vec<String>,
     /// No new value through 15 minutes of work: drawn dim, marked stale.
     pub retired_stale: bool,
 }
@@ -484,6 +630,9 @@ pub struct Item {
     /// done | doing | todo | blocked | waiting | failed
     pub mark: String,
     pub text: String,
+    /// How long ago it was done, or it began (plan items only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since_s: Option<f64>,
     /// The helper behind an open plan item (plan items only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backing: Option<crate::fresh::Backing>,
@@ -531,6 +680,8 @@ pub struct AgentRow {
     pub took_s: Option<f64>,
     pub steps_done: usize,
     pub steps_total: usize,
+    /// Its own count (`progress: 57/243 tricks`), when it has a total.
+    pub progress: Option<Progress>,
     /// Steps failed since its last one that worked.
     pub failures: u64,
     /// 8 cells over the session: true where the helper was alive.
@@ -539,6 +690,28 @@ pub struct AgentRow {
     pub result: Option<String>,
     /// Finished since the user last looked.
     pub new: bool,
+    /// What it says it is doing, and its last steps, newest first (while it runs).
+    pub doing: Option<String>,
+    pub steps: Vec<StepRow>,
+    /// The user's last message to it, until a while after it was picked up.
+    pub message: Option<MessageRow>,
+    /// Why it has not answered the user's `r` yet, while it hasn't.
+    pub asked: Option<String>,
+}
+
+/// A step of an agent: a tool call, or several alike in a row.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct StepRow {
+    pub text: String,
+    /// running | ok | failed
+    pub state: String,
+    /// How long it took, or has been running; None for under a second, or when the log
+    /// doesn't say.
+    pub took_s: Option<f64>,
+    /// How long ago it ended; 0 while it runs.
+    pub age_s: f64,
+    /// From before the agent said what it is doing now.
+    pub before: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -576,6 +749,13 @@ fn fmt_num(x: f64) -> String {
     if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x:.1}") }
 }
 
+/// A rate, from what is done in a minute: by the hour when that is less than one.
+fn fmt_rate(a_minute: f64, unit: &str) -> String {
+    let (r, per) = if a_minute < 1.0 { (a_minute * 60.0, "h") } else { (a_minute, "min") };
+    let r = if r < 20.0 { (r * 10.0).round() / 10.0 } else { r.round() };
+    format!("{} {unit}/{per}", fmt_num(r)).replace(" /", "/")
+}
+
 /// Whether every helper `waits_on:` names (separated by commas) has finished; a name
 /// nobody has is waited for still.
 fn all_finished(s: &Session, names: &str) -> bool {
@@ -585,8 +765,13 @@ fn all_finished(s: &Session, names: &str) -> bool {
     })
 }
 
+/// The name of the row that holds what helpers made for themselves.
+const SCRATCH: &str = "scratch";
+
 /// Artifacts for the view: the session's sets, and the pictures the pane retired from panels.
-fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f64>, now: f64) -> Vec<ArtifactGroupRow> {
+/// First what was made for the user or is there to last, then the temporary, and last, folded
+/// into one (`fold`), the pictures helpers made to check something.
+fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f64>, now: f64, fold: bool) -> Vec<ArtifactGroupRow> {
     use crate::artifacts::{ArtKind, Artifact, Group};
     let mut groups = crate::artifacts::groups(s);
     for r in retired.iter().filter(|r| r.how == crate::fresh::Retire::ToArtifacts) {
@@ -605,29 +790,53 @@ fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f6
                 target: path,
                 what: None,
                 group: None,
+                given: true,
             })
             .collect();
         if !items.is_empty() {
             groups.push(Group { name: r.id.clone(), title: spec.title.clone(), items, pinned: false });
         }
     }
-    groups.sort_by(|a, b| b.ts().total_cmp(&a.ts()));
+    let mut scratch: Vec<Artifact> = Vec::new();
+    for g in groups.iter_mut().filter(|_| fold) {
+        scratch.extend(g.items.extract_if(.., |a| a.kind == ArtKind::Picture && a.temporary && !a.given && a.agent != MAIN));
+    }
+    groups.retain(|g| !g.items.is_empty());
+    // newest first; of those one command made, the last it named
+    scratch.reverse();
+    scratch.sort_by(|a, b| b.ts.total_cmp(&a.ts));
+    // one alone is a row like any other
+    let folded = scratch.len() > 1;
+    if let Some(a) = scratch.first() {
+        groups.push(Group { name: if folded { SCRATCH.into() } else { a.name.clone() }, title: None, items: scratch, pinned: false });
+    }
+    let last = groups.len();
     // who has a question up that the user hasn't replied to
     let asking = |id: &str| s.agents.get(id).filter(|a| a.id == MAIN || a.running()).is_some_and(|a| a.text("ask").is_some() && s.last_prompt.is_none_or(|p| a.set_at.get("ask").is_some_and(|t| *t >= p)));
     let is_new = |ts: f64| seen.is_none_or(|x| ts > x);
-    groups
+    let maker = |a: &Artifact| s.agents.get(&a.agent).map(who).unwrap_or_default();
+    let mut rows: Vec<ArtifactGroupRow> = groups
         .into_iter()
-        .map(|g| {
+        .enumerate()
+        .map(|(i, g)| {
+            let scratch = folded && i + 1 == last;
             let newest = g.items.iter().max_by(|a, b| a.ts.total_cmp(&b.ts)).cloned();
             let ts = g.ts();
             ArtifactGroupRow {
                 kind: newest.as_ref().map_or("", |a| a.kind.name()).into(),
-                who: newest.as_ref().and_then(|a| s.agents.get(&a.agent)).map(who).unwrap_or_default(),
+                who: match newest.as_ref().map(&maker).unwrap_or_default() {
+                    _ if scratch && g.items.iter().any(|a| a.agent != g.items[0].agent) => {
+                        let makers: std::collections::HashSet<&str> = g.items.iter().map(|a| a.agent.as_str()).collect();
+                        format!("{} helpers", makers.len())
+                    }
+                    w => w,
+                },
                 age_s: (now - ts).max(0.0),
-                new: is_new(ts),
-                asked: s.last_prompt.is_none_or(|p| ts > p) && newest.as_ref().is_some_and(|a| asking(&a.agent)),
+                new: is_new(ts) && !scratch,
+                asked: !scratch && s.last_prompt.is_none_or(|p| ts > p) && newest.as_ref().is_some_and(|a| asking(&a.agent)),
                 temporary: g.items.iter().all(|a| a.temporary),
                 pinned: g.pinned,
+                scratch,
                 items: g
                     .items
                     .iter()
@@ -636,6 +845,8 @@ fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f6
                         name: a.name.clone(),
                         target: a.target.clone(),
                         what: a.what.clone(),
+                        who: maker(a),
+                        given: a.given,
                         age_s: (now - a.ts).max(0.0),
                         new: is_new(a.ts),
                         temporary: a.temporary,
@@ -649,10 +860,320 @@ fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f6
                 title: g.title,
             }
         })
-        .collect()
+        .collect();
+    // the question that is up, then what was made for the user or is there to last, then the rest
+    let rank = |g: &ArtifactGroupRow| match () {
+        _ if g.scratch => 3,
+        _ if g.asked && g.items.len() > 1 && g.items.iter().all(|i| i.given) => 0,
+        _ if g.items.iter().any(|i| i.given || !i.temporary) => 1,
+        _ => 2,
+    };
+    rows.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.age_s.total_cmp(&b.age_s)));
+    rows
 }
 
+/// A posted count with a total, as it stands: words are no count.
+fn counted_out_of(p: format::Progress) -> Option<Progress> {
+    let (done, total) = (p.done?, p.total.filter(|t| *t > 0.0)?);
+    Some(Progress { done, total: Some(total), unit: p.unit, frac: Some((done / total).clamp(0.0, 1.0)), ..Default::default() })
+}
+
+/// Steps kept for an agent's row.
+const STEPS: usize = 5;
+
+/// The tool and the file of a step that reads or edits one.
+fn file_of(c: &crate::model::Command) -> Option<(&str, &str)> {
+    c.summary.split_once(' ').filter(|(t, _)| *t == c.tool && matches!(*t, "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit"))
+}
+
+/// One name more, older than those there are, each kept once and counted.
+fn count_in<'a>(names: &mut Vec<(&'a str, usize)>, name: &'a str) {
+    match names.iter_mut().find(|(w, _)| *w == name) {
+        Some((_, n)) => *n += 1,
+        None => names.insert(0, (name, 1)),
+    }
+}
+
+/// `Read a, b ×2`
+fn counted(tool: &str, names: &[(&str, usize)]) -> String {
+    let names: Vec<String> = names.iter().map(|(w, n)| if *n > 1 { format!("{w} ×{n}") } else { w.to_string() }).collect();
+    format!("{tool}{}{}", if tool.is_empty() { "" } else { " " }, names.join(", "))
+}
+
+/// An agent's last steps, newest first: those running for 2 s or more (most take less than
+/// one), then the finished ones. Files read or edited one after the other are one step, as is
+/// the same step again; a tool that says nothing but its name is left out.
+fn steps_of(a: &Agent, now: f64) -> Vec<StepRow> {
+    let said = a.doing_since.unwrap_or(f64::NEG_INFINITY);
+    let mut out: Vec<StepRow> = a
+        .running_cmds
+        .iter()
+        .rev()
+        .filter(|(_, ts, _)| now - ts >= 2.0 && now - ts < 3600.0)
+        .map(|(_, ts, what)| StepRow { text: what.clone(), state: "running".into(), took_s: Some(now - ts), age_s: 0.0, before: *ts < said })
+        .collect();
+    // the group the last row stands for: its tool, when it names files, and what it names,
+    // oldest first
+    let mut group: (&str, Vec<(&str, usize)>) = ("", Vec::new());
+    for c in a.commands.iter().rev().filter(|c| c.summary != c.tool.rsplit("__").next().unwrap_or("")) {
+        let (tool, what) = file_of(c).unwrap_or(("", &c.summary));
+        let state = if c.ok { "ok" } else { "failed" };
+        let before = c.ts <= said;
+        let same = !group.1.is_empty()
+            && out.last().is_some_and(|r| r.state == state && r.before == before)
+            && group.0 == tool
+            && (!tool.is_empty() || group.1[0].0 == what);
+        if !same {
+            if out.len() >= STEPS {
+                break;
+            }
+            group = (tool, Vec::new());
+            out.push(StepRow { text: String::new(), state: state.into(), took_s: c.began.map(|b| c.ts - b).filter(|s| *s >= 1.0), age_s: (now - c.ts).max(0.0), before });
+        }
+        count_in(&mut group.1, what);
+        if let Some(r) = out.last_mut() {
+            r.text = counted(group.0, &group.1);
+        }
+    }
+    out.truncate(STEPS);
+    out
+}
+
+/// The pane, or the page of the agent `v.agent` names: the pane as that agent has it, and
+/// all it did.
 pub fn build(s: &Session, v: &ViewState) -> ViewModel {
+    let own = v.agent.as_deref().and_then(|id| Some((id, s.of(id)?)));
+    let mut vm = match &own {
+        // the counted files, the watched log and the conversation before are the main agent's
+        Some((id, of)) if *id != MAIN => pane(of, &ViewState { count: None, newest: Vec::new(), watch: None, previous: None, ..v.clone() }),
+        _ => pane(s, v),
+    };
+    vm.everyone = everyone(s, v.now);
+    vm.message = marked(s, MAIN, v.now);
+    for a in vm.agents.iter_mut() {
+        a.message = marked(s, &a.id, v.now);
+        a.asked = s.agents.get(&a.id).and_then(|a| owed(s, a, v.now));
+    }
+    let page = own.as_ref().map(|(id, _)| *id);
+    vm.refresh = refresh(s, page, v.now);
+    vm.asked = owed(s, &s.agents[page.unwrap_or(MAIN)], v.now);
+    if let Some((id, _)) = own {
+        // whoever asks, the user sees it
+        vm.ask = ask_of(s).map(|(by, a)| match by {
+            by if by == id => Ask { who: String::new(), ..a },
+            MAIN => Ask { who: "main session".into(), ..a },
+            _ => a,
+        });
+        vm.looking = Some(looking(s, &s.agents[id], v.now));
+    }
+    vm
+}
+
+/// The question that is up, and the id of the agent that asks it: the main agent's first,
+/// else a running helper's.
+fn ask_of(s: &Session) -> Option<(&str, Ask)> {
+    let a = std::iter::once(s.main()).chain(s.helpers().filter(|a| a.running())).find(|a| a.text("ask").is_some())?;
+    let at = a.set_at.get("ask").copied().unwrap_or(0.0);
+    let (question, guess, default) = format::ask(a.text("ask")?);
+    Some((a.id.as_str(), Ask { question, guess, default, answered: s.last_prompt.is_some_and(|p| p > at), who: who(a) }))
+}
+
+fn everyone(s: &Session, now: f64) -> Vec<Who> {
+    let main = Who { id: MAIN.into(), name: "main session".into(), running: !s.idle(), known: true, ended_s: None };
+    let helper = |a: &Agent| Who { id: a.id.clone(), name: a.display_name(), running: a.running(), known: a.started.is_some() || a.last_post.is_some() || a.tool_count > 0, ended_s: a.stopped.map(|t| (now - t).max(0.0)) };
+    std::iter::once(main).chain(s.helpers().map(helper)).collect()
+}
+
+/// How long an agent's row says that a message was picked up.
+const PICKED_UP_SECS: f64 = 60.0;
+/// An idle agent wakes for a message within a second or two, if it does at all.
+const WAKES_SECS: f64 = 15.0;
+
+/// The user's last message to an agent.
+fn last_message(s: &Session, id: &str, now: f64) -> Option<(Option<f64>, MessageRow)> {
+    let m = s.messages.iter().rev().find(|m| m.to == id)?;
+    Some((m.read, message_row(s, m, now)))
+}
+
+/// The same, for the agent's row: until a while after it was picked up.
+fn marked(s: &Session, id: &str, now: f64) -> Option<MessageRow> {
+    last_message(s, id, now).filter(|(read, _)| read.is_none_or(|t| now - t < PICKED_UP_SECS)).map(|(_, m)| m)
+}
+
+fn message_row(s: &Session, m: &crate::model::Message, now: f64) -> MessageRow {
+    let ago = |t: f64| crate::render::ago((now - t).max(0.0));
+    let to = s.agents.get(&m.to);
+    let (state, says) = match m.read {
+        Some(t) if m.through_main => match to.and_then(|a| a.started).filter(|again| *again > t) {
+            Some(again) => ("passed_on", format!("passed on: it started again {} ago", ago(again))),
+            None => ("with_main", "the main agent has it, to pass on".into()),
+        },
+        Some(t) => ("picked_up", format!("picked up {} ago", ago(t))),
+        None => {
+            // a step that ended as it was sent may have been past its hook
+            let by = if m.through_main { MAIN } else { m.to.as_str() };
+            let steps = s.agents.get(by).map_or(0, |a| a.commands.iter().filter(|c| c.ts > m.ts + 1.0).count());
+            let idle = by == MAIN && s.idle();
+            if steps >= 2 {
+                ("unheard", format!("not picked up in {steps} steps: this session runs an older agent-status"))
+            } else if idle && now - m.ts > WAKES_SECS {
+                ("waiting", "it is idle and did not wake: it gets this with your next prompt there".into())
+            } else if m.through_main {
+                ("waiting", "waiting for the main agent, which passes it on".into())
+            } else if idle {
+                ("waiting", "waiting: it is idle, and this wakes it".into())
+            } else if by != MAIN && !to.is_some_and(|a| a.running()) {
+                ("unread", "not read: it finished first".into())
+            } else {
+                ("waiting", "waiting for its next step".into())
+            }
+        }
+    };
+    MessageRow { text: m.text.clone(), age_s: (now - m.ts).max(0.0), state: state.into(), says }
+}
+
+/// How long the count of answers to `r` stays once the last is in, or once it is plain that
+/// none will come.
+const ANSWERED_SECS: f64 = 15.0;
+const UNHEARD_SECS: f64 = 60.0;
+
+/// Why an agent has not answered `r` yet; None when it owes no answer.
+fn open_row(s: &Session, a: &Agent, now: f64) -> Option<OpenRow> {
+    let q = crate::refresh::open(a, now)?;
+    let idle = a.id == MAIN && s.idle();
+    let (state, says) = match a.running_now(now) {
+        _ if crate::refresh::unheard(s, now).is_some() => ("unheard", "can't be asked: this session runs an older agent-status".into()),
+        Some((_, began, what)) => ("busy", format!("busy: {what}, {}", crate::render::ago(now - began))),
+        None if q.told.is_some() => ("told", "has it, no post yet".into()),
+        None if idle && now - q.at > WAKES_SECS => ("asleep", "asleep: gets it with your next prompt there".into()),
+        None if idle => ("waiting", "asked, this wakes it".into()),
+        None => ("waiting", "asked, gets it at its next step".into()),
+    };
+    Some(OpenRow { id: a.id.clone(), name: name_of(a), state: state.into(), says })
+}
+
+/// The same, in words, for the agent's own row: while there is an answer to wait for.
+fn owed(s: &Session, a: &Agent, now: f64) -> Option<String> {
+    open_row(s, a, now).filter(|o| o.state != "unheard").map(|o| o.says)
+}
+
+fn name_of(a: &Agent) -> String {
+    if a.id == MAIN { "main session".into() } else { a.display_name() }
+}
+
+/// The user's last `r`: the answers so far, `of` all it asked or of one.
+fn refresh(s: &Session, of: Option<&str>, now: f64) -> Option<RefreshRow> {
+    let r = s.refresh.as_ref()?;
+    let asked: Vec<&Agent> = r.agents.iter().filter(|id| of.is_none_or(|x| x == *id)).filter_map(|id| s.agents.get(id)).collect();
+    let mut open: Vec<OpenRow> = asked.iter().filter_map(|a| open_row(s, a, now)).collect();
+    open.sort_by_key(|o| if o.id == MAIN { 0 } else { 1 + s.order.iter().position(|id| *id == o.id).unwrap_or(0) });
+    let last = asked.iter().filter_map(|a| a.asked.map_or(a.stopped, |q| q.answered)).fold(r.at, f64::max);
+    let over = match crate::refresh::unheard(s, now) {
+        Some(since) => now - since >= UNHEARD_SECS,
+        None => open.is_empty() && now - last >= ANSWERED_SECS,
+    };
+    if asked.is_empty() || over || now - r.at >= crate::refresh::ASKED_SECS {
+        return None;
+    }
+    let ended = asked.iter().filter(|a| a.asked.is_none()).count();
+    let fresh = if of.is_some() { 0 } else { r.fresh };
+    let whom = if let [a] = asked[..] { Some(name_of(a)) } else { None };
+    Some(RefreshRow { age_s: (now - r.at).max(0.0), whom, asked: asked.len(), answered: asked.len() - ended - open.len(), ended, fresh, open })
+}
+
+fn looking(s: &Session, a: &Agent, now: f64) -> Looking {
+    let main = a.id == MAIN;
+    let by = match a.parent.as_deref().filter(|p| *p != MAIN).and_then(|p| s.agents.get(p)) {
+        _ if main => String::new(),
+        Some(p) => p.display_name(),
+        None => MAIN.into(),
+    };
+    Looking {
+        id: a.id.clone(),
+        name: name_of(a),
+        by,
+        running: if main { !s.idle() } else { a.running() },
+        ended_s: a.stopped.map(|t| (now - t).max(0.0)),
+        steps: a.tool_count,
+        failed: a.failures,
+        gone: a.tool_count.saturating_sub(a.commands.len() as u64),
+        log: log_of(s, a, now),
+        message: last_message(s, &a.id, now).map(|(_, m)| m),
+    }
+}
+
+/// Why a step failed, in one line: what follows the exit code, if anything does.
+fn why(error: &str) -> Option<String> {
+    let mut lines = error.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    Some(lines.next().filter(|_| first.starts_with("Exit code")).unwrap_or(first).to_string())
+}
+
+/// All an agent did, newest first, with files read or edited one after the other as one step;
+/// what it was asked, a helper's first moment, comes last.
+fn log_of(s: &Session, a: &Agent, now: f64) -> Vec<LogRow> {
+    use crate::model::HistKind;
+    let row = |ts: f64, kind: &str, text: &str| LogRow { kind: kind.into(), text: text.to_string(), age_s: (now - ts).max(0.0), ..Default::default() };
+    let mut rows: Vec<(f64, LogRow, Option<(&str, &str)>)> = Vec::new();
+    for h in s.history.iter().filter(|h| h.agent == a.id) {
+        let (kind, text) = match h.kind {
+            HistKind::Note => ("note", h.text.as_str()),
+            HistKind::Call => ("call", h.text.as_str()),
+            HistKind::PlanDone => ("plan_done", h.text.trim_start_matches("✓ ")),
+            HistKind::Ask => ("ask", h.text.as_str()),
+            HistKind::Phase => ("phase", h.text.as_str()),
+            // a failed step is a step; the rest says nothing the page's head does not
+            _ => continue,
+        };
+        rows.push((h.ts, row(h.ts, kind, text), None));
+    }
+    for c in &a.commands {
+        let r = LogRow {
+            took_s: c.began.map(|b| (c.ts - b).max(0.0)),
+            more: c.error.as_deref().and_then(why),
+            ..row(c.ts, if c.ok { "step" } else { "failure" }, &c.summary)
+        };
+        rows.push((c.ts, r, file_of(c).filter(|_| c.ok)));
+    }
+    // a helper with no parent in the log is the main agent's
+    for h in s.helpers().filter(|h| h.parent.as_deref().unwrap_or(MAIN) == a.id) {
+        if let (Some(at), Some(r)) = (h.stopped, crate::fresh::result_of(h)) {
+            rows.push((at, row(at, "result", &format!("{}: {r}", h.display_name())), None));
+        }
+    }
+    for m in s.messages.iter().filter(|m| m.to == a.id) {
+        rows.push((m.ts, LogRow { more: Some(message_row(s, m, now).says), ..row(m.ts, "message", &m.text) }, None));
+    }
+    // newest first; at the same time, the later written first
+    rows.reverse();
+    rows.sort_by(|x, y| y.0.total_cmp(&x.0));
+    let mut out: Vec<LogRow> = Vec::new();
+    match (a.stopped, a.running_cmds.iter().rev()) {
+        (Some(at), _) => out.extend(a.report.clone().or_else(|| crate::fresh::result_of(a)).map(|r| row(at, "report", &r))),
+        (None, running) => out.extend(running.filter(|(_, ts, _)| now - ts < 3600.0).map(|(_, ts, summary)| LogRow { took_s: Some((now - ts).max(0.0)), ..row(*ts, "running", summary) })),
+    }
+    let mut files: (&str, Vec<(&str, usize)>) = ("", Vec::new());
+    for (_, r, file) in rows {
+        let (tool, name) = file.unwrap_or_default();
+        if tool.is_empty() || tool != files.0 {
+            files = (tool, Vec::new());
+            out.push(r);
+        }
+        if !tool.is_empty() {
+            count_in(&mut files.1, name);
+            out.last_mut().expect("just pushed, or the one it goes with").text = counted(tool, &files.1);
+        }
+    }
+    let first = a.started.or(a.first_ts).unwrap_or(now);
+    let gone = a.tool_count.saturating_sub(a.commands.len() as u64);
+    if gone > 0 {
+        out.push(row(first, "gone", &format!("{gone} earlier steps not kept")));
+    }
+    out.extend(a.task.as_deref().map(|t| row(first, "task", t)));
+    out
+}
+
+fn pane(s: &Session, v: &ViewState) -> ViewModel {
     let now = v.now;
     let m = s.main();
     let state = m.state();
@@ -680,13 +1201,7 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
             .map(|(a, c)| if a.id == MAIN { c.summary.clone() } else { format!("{} › {}", a.short_name(), c.summary) }),
     };
 
-    // the main agent's question first, else a running helper's
-    let asker = std::iter::once(m).chain(s.helpers().filter(|a| a.running())).find(|a| a.text("ask").is_some());
-    let ask = asker.and_then(|a| {
-        let at = a.set_at.get("ask").copied().unwrap_or(0.0);
-        let (question, guess, default) = format::ask(a.text("ask")?);
-        Some(Ask { question, guess, default, answered: s.last_prompt.is_some_and(|p| p > at), who: who(a) })
-    });
+    let ask = ask_of(s).map(|(_, a)| a);
     let retired = crate::fresh::retired(s, now, v.seen_at, &|p| cached(format!("png {p}"), || png_size(p)).map_or(0.0, |x| x.2));
     let retire_of = |id: &str| retired.iter().find(|r| r.owner == MAIN && r.id == id).map(|r| r.how);
 
@@ -707,6 +1222,9 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         .filter(|c| running.is_none() && m.text("doing").is_some() && m.last_post.is_none_or(|p| c.ts > p + 2.0) && !(s.idle() && state != State::Working))
         .map(|c| Cmd { who: String::new(), summary: c.summary.clone(), ok: c.ok, age_s: now - c.ts });
 
+    let at_work = !s.idle() && !matches!(state, State::Done | State::Failed);
+    let since = m.doing_since.filter(|_| at_work);
+
     let hint = (m.text("goal").is_none() && doing.is_none()).then(|| {
         if s.agents.values().all(|a| a.tool_count == 0) { "waiting for the agent's first status…" } else { "the agent hasn't posted a status yet" }.to_string()
     });
@@ -720,13 +1238,14 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
             return None;
         }
         let done = v.count.or(p.done)?;
-        let samples: Vec<&(f64, f64)> = m.progress_samples.iter().filter(|(ts, _)| now - ts < 600.0).collect();
-        let rate = if samples.len() >= 2 {
-            let (t0, d0) = samples[0];
-            let (t1, d1) = samples[samples.len() - 1];
-            (t1 - t0 >= 30.0).then(|| (d1 - d0) / ((t1 - t0) / 60.0))
-        } else {
-            None
+        // a minute, and how old the number it counts on from is: over the last ten minutes of
+        // posts, else the last three
+        let all = &m.progress_samples;
+        let recent = all.iter().filter(|(ts, _)| now - ts < 600.0).count();
+        let (rate, behind_s) = match all[all.len() - if recent >= 2 { recent } else { all.len().min(3) }..] {
+            _ if live => (v.pace, 0.0),
+            [(t0, d0), .., (t1, d1)] if t1 - t0 >= 30.0 => (Some((d1 - d0) / ((t1 - t0) / 60.0)), now - t1),
+            _ => (None, 0.0),
         };
         let total = p.total.filter(|t| *t > 0.0);
         let complete = total.is_some_and(|t| done >= t);
@@ -735,10 +1254,10 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         } else {
             p.eta.clone().or_else(|| {
                 let r = rate.filter(|r| *r > 0.0)?;
-                Some(format!("~{}", crate::render::ago((total? - done).max(0.0) / r * 60.0)))
+                Some((total? - done).max(0.0) / r * 60.0 - behind_s).filter(|s| *s > 0.0).map(|s| format!("~{}", crate::render::ago(s)))
             })
         };
-        let rate_text = if complete { None } else { p.rate.clone().or_else(|| rate.map(|r| format!("{} {}/min", fmt_num((r * 10.0).round() / 10.0), p.unit))) };
+        let rate_text = if complete { None } else { p.rate.clone().or_else(|| rate.filter(|r| *r > 0.0).map(|r| fmt_rate(r, p.unit.split_whitespace().next().unwrap_or("")))) };
         let stale_s = match m.set_at.get("progress") {
             Some(at) if !live && now - at > 45.0 && !complete && total.is_some() => Some(now - at),
             _ => None,
@@ -760,6 +1279,7 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
             stale_s,
             spark,
             live,
+            newest: if live && !complete { v.newest.clone() } else { Vec::new() },
             retired_stale: retire == Some(crate::fresh::Retire::Stale),
         })
     });
@@ -779,7 +1299,7 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
             .iter()
             .zip(crate::fresh::backing(s, now).into_iter().chain(std::iter::repeat(None)))
             .zip(crate::fresh::under(s))
-            .map(|((i, b), agents)| Item { mark: mark_word(i.mark).into(), text: format::plan_item_label(&i.text).0.to_string(), backing: b, agents })
+            .map(|((i, b), agents)| Item { mark: mark_word(i.mark).into(), text: format::plan_item_label(&i.text).0.to_string(), since_s: m.marked.get(&crate::model::item_key(&i.text)).filter(|_| matches!(i.mark, Mark::Done | Mark::Doing)).map(|(_, at)| (now - at).max(0.0)), backing: b, agents })
             .collect(),
         from_todos,
         drift: crate::fresh::plan_drift(s, m, now).map(|d| {
@@ -814,7 +1334,7 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
                         Mark::Failed | Mark::Blocked => "against",
                         _ => "neutral",
                     };
-                    Item { mark: mark.into(), text: i.text, backing: None, agents: Vec::new() }
+                    Item { mark: mark.into(), text: i.text, since_s: None, backing: None, agents: Vec::new() }
                 })
                 .collect(),
         })
@@ -867,10 +1387,15 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
                 took_s: a.stopped.map(|e| e - start),
                 steps_done: p.iter().filter(|i| i.mark == Mark::Done).count(),
                 steps_total: p.len(),
+                progress: a.text("progress").map(format::progress).and_then(counted_out_of),
                 failures: a.failing(),
                 timeline: (0..cells).map(|i| i >= c0 && i < c1).collect(),
                 result: a.stopped.and_then(|_| crate::fresh::result_of(a)),
                 new: a.stopped.is_some_and(|t| seen.is_none_or(|x| t > x)),
+                doing: a.text("doing").filter(|_| a.running()).map(str::to_string),
+                steps: if a.running() { steps_of(a, now) } else { Vec::new() },
+                message: None,
+                asked: None,
             }
         })
         .collect();
@@ -938,6 +1463,9 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         doing,
         running,
         latest,
+        steps: if at_work { steps_of(m, now) } else { Vec::new() },
+        doing_s: since.map(|t| (now - t).max(0.0)),
+        doing_steps: since.map_or(0, |t| m.commands.iter().filter(|c| c.ts > t).count()),
         // why it did what the plan has since moved past is no news
         why: m.text("why").filter(|_| !m.outrun("why")).map(str::to_string),
         next_old: m.text("next").is_some() && m.outrun("next"),
@@ -957,9 +1485,15 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
         plots,
         agents_earlier,
         agents_earlier_last,
-        artifacts: artifact_rows(s, &retired, seen, now),
+        // an agent's own page has them all, each by itself
+        artifacts: artifact_rows(s, &retired, seen, now, v.agent.is_none()),
         since: since_rows.0,
         older: since_rows.1,
+        looking: None,
+        everyone: Vec::new(),
+        message: None,
+        refresh: None,
+        asked: None,
         retired: {
             let mut r: Vec<RetiredRow> = retired
                 .iter()
@@ -1290,5 +1824,429 @@ mod tests {
         assert!(asked(&evs)[0].2);
         evs.push(ev(5.0, MAIN, "prompt", json!({})));
         assert!(!asked(&evs)[0].2);
+    }
+
+    /// Two helpers at work beside the main agent, each with pictures of its own.
+    fn makers() -> Vec<Event> {
+        let made = |ts: f64, agent: &str, kind: &str, target: &str, group: Option<&str>| ev(ts, agent, "artifact", json!({"kind": kind, "target": target, "group": group}));
+        vec![
+            ev(0.0, MAIN, "prompt", json!({})),
+            ev(0.1, "h1", "agent_start", json!({"label": "Check the fulls"})),
+            ev(0.2, "h2", "agent_start", json!({"label": "Graph layouts"})),
+            made(1.0, MAIN, "doc", "/w/plan.md", None),
+            made(2.0, "h1", "picture", "/tmp/s/a.png", Some("pictures in s")),
+            made(2.0, "h1", "picture", "/tmp/s/b.png", Some("pictures in s")),
+            made(2.5, MAIN, "picture", "/tmp/s/mine.png", Some("pictures in s")),
+            made(2.6, MAIN, "picture", "/tmp/s/final.png", Some("pictures in s")),
+            made(3.0, MAIN, "sent", "/tmp/s/final.png", None),
+            st(4.0, "h2", "artifact: /tmp/g/map.png — the graph so far"),
+            ev(5.0, MAIN, "artifact", json!({"kind": "commit", "name": "Icon", "target": "f00ba7"})),
+            made(6.0, "h2", "picture", "/tmp/g/try.png", None),
+            made(7.0, MAIN, "picture", "/tmp/i/four.png", None),
+            made(8.0, "h1", "doc", "/tmp/s/notes.md", None),
+        ]
+    }
+
+    #[test]
+    fn what_was_made_for_the_user_comes_first() {
+        let mut evs = makers();
+        let rows = |evs: &[Event], agent: Option<&str>| build(&Session::from_events("s", evs), &ViewState { now: 60.0, agent: agent.map(str::to_string), ..Default::default() }).artifacts;
+        let names = |rows: &[ArtifactGroupRow]| rows.iter().map(|g| g.name.clone()).collect::<Vec<_>>();
+        let got = rows(&evs, None);
+        // for them or to last, then the temporary, each newest first; the helpers' own checks fold
+        assert_eq!(names(&got), ["Icon", "map.png", "final.png", "plan.md", "notes.md", "four.png", "pictures in s", "scratch"]);
+        let last = got.last().unwrap();
+        assert!(last.scratch && last.temporary && !last.new && !last.asked, "{last:?}");
+        assert_eq!(last.who, "2 helpers");
+        assert_eq!(last.items.iter().map(|i| (i.name.as_str(), i.who.as_str())).collect::<Vec<_>>(), [("try.png", "Graph layouts"), ("b.png", "Check the fulls"), ("a.png", "Check the fulls")], "newest first");
+        assert!(got[..7].iter().all(|g| !g.scratch));
+        assert_eq!(got[6].items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["mine.png"], "the main agent's stay");
+        // one alone is a row like any other, at the end
+        let one: Vec<Event> = evs.iter().filter(|e| e.data["group"] != "pictures in s").cloned().collect();
+        assert_eq!(names(&rows(&one, None)), ["Icon", "map.png", "final.png", "plan.md", "notes.md", "four.png", "try.png"]);
+        // on its own page a helper's are all there is
+        assert_eq!(names(&rows(&evs, Some("h1"))), ["notes.md", "pictures in s"]);
+        // a set to choose from, while the question is up, before anything newer
+        evs.push(st(9.0, MAIN, "artifact pick: a=/x/a.png b=/x/b.png \"which?\"\nask: A or B?"));
+        evs.push(ev(10.0, MAIN, "artifact", json!({"kind": "commit", "name": "Later", "target": "beef"})));
+        assert_eq!(names(&rows(&evs, None))[..3], ["pick", "Later", "Icon"]);
+    }
+
+    #[test]
+    fn a_helpers_count_and_when_its_steps_were() {
+        let mut evs = vec![
+            ev(0.0, "h1", "agent_start", json!({"label": "Check"})),
+            st(2.0, "h1", "plan: [x] a; [>] b\nprogress: 57/243 tricks"),
+            ev(50.0, "h1", "command", json!({"id": "a", "tool": "Bash", "summary": "Look closer", "ok": true})),
+            ev(55.0, "h1", "command_start", json!({"id": "b", "summary": "Zoom in"})),
+        ];
+        let h = |evs: &[Event]| build(&Session::from_events("s", evs), &ViewState { now: 60.0, ..Default::default() }).agents.remove(0);
+        let p = h(&evs).progress.unwrap();
+        assert_eq!((p.done, p.total, p.unit.as_str(), p.frac.map(|f| (f * 100.0).round())), (57.0, Some(243.0), "tricks", Some(23.0)));
+        assert_eq!(h(&evs).steps.iter().map(|s| (s.text.as_str(), s.age_s)).collect::<Vec<_>>(), [("Zoom in", 0.0), ("Look closer", 10.0)]);
+        // words, or a number of nothing, are no count
+        for no in ["B1 gates, B2 ui smoke committed", "4 commits: one Chromium", "-"] {
+            evs[1] = st(2.0, "h1", &format!("progress: {no}"));
+            assert_eq!(h(&evs).progress, None, "{no}");
+        }
+    }
+
+    /// A file with a PNG's header: enough to know its size.
+    fn png(dir: &std::path::Path, name: &str) -> String {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend([0, 0, 4, 0, 0, 0, 2, 0, 8, 6, 0, 0, 0]);
+        std::fs::write(dir.join(name), b).unwrap();
+        dir.join(name).to_string_lossy().into()
+    }
+
+    #[test]
+    fn the_picture_being_worked_on() {
+        let d = tempfile::tempdir().unwrap();
+        for n in ["icon", "old", "frame", "graph", "sent", "a", "b", "map"] {
+            png(d.path(), &format!("{n}.png"));
+        }
+        let path = |n: &str| d.path().join(n).to_string_lossy().into_owned();
+        let made = |ts: f64, agent: &str, kind: &str, n: &str| ev(ts, agent, "artifact", json!({"kind": kind, "target": path(n), "temporary": true}));
+        let base = [ev(0.0, MAIN, "prompt", json!({})), ev(0.1, "h1", "agent_start", json!({"label": "Check"})), ev(0.2, "h2", "agent_start", json!({"label": "Graph"}))];
+        // what is drawn of a set to choose from is all of it
+        let at = |more: &[Event]| {
+            let vm = build(&Session::from_events("s", &[&base[..], more].concat()), &ViewState { now: 2000.0, ..Default::default() });
+            let name = |(g, k): (usize, Option<usize>)| k.map_or(vm.artifacts[g].name.clone(), |k| vm.artifacts[g].items[k].name.clone());
+            vm.pictures().into_iter().map(name).collect::<Vec<_>>()
+        };
+        assert!(at(&[]).is_empty());
+        // the main agent's from a while ago, before what a helper has just checked
+        assert_eq!(at(&[made(1600.0, MAIN, "picture", "icon.png"), made(1990.0, "h1", "picture", "frame.png")]), ["icon.png", "frame.png"]);
+        // long ago is not now: then whoever's is newest
+        assert_eq!(at(&[made(1000.0, MAIN, "picture", "old.png"), made(1900.0, "h2", "picture", "graph.png"), made(1990.0, "h1", "picture", "frame.png")]), ["frame.png", "graph.png", "old.png"]);
+        // named or sent for the user counts like the main agent's
+        assert_eq!(at(&[made(1500.0, MAIN, "picture", "icon.png"), st(1800.0, "h2", &format!("artifact: {} — the graph", path("map.png"))), made(1990.0, "h1", "picture", "frame.png")]), ["map.png", "icon.png", "frame.png"]);
+        assert_eq!(at(&[made(1500.0, MAIN, "sent", "sent.png"), made(1990.0, "h1", "picture", "frame.png")]), ["sent.png", "frame.png"]);
+        // a set is one: before anything while its question is up, however old
+        let pick = format!("artifact pick: a={} b={} \"which?\"", path("a.png"), path("b.png"));
+        assert_eq!(at(&[st(100.0, MAIN, &format!("{pick}\nask: A or B?")), made(1990.0, MAIN, "picture", "icon.png")]), ["pick", "icon.png"]);
+        assert_eq!(at(&[st(1500.0, MAIN, &pick), made(1990.0, MAIN, "picture", "icon.png")]), ["icon.png", "pick"]);
+        // of a folder's set, one picture at a time; what can't be drawn is left out
+        let folder = |n: &str, ts: f64| ev(ts, MAIN, "artifact", json!({"kind": "picture", "target": path(n), "temporary": true, "group": "pictures in x"}));
+        assert_eq!(at(&[folder("a.png", 1990.0), folder("b.png", 1990.0), folder("gone.png", 1991.0), folder("b.jpg", 1991.0)]), ["b.png", "a.png"]);
+        // drawn in a panel already
+        let vm = build(&Session::from_events("s", &[&base[..], &[st(1700.0, MAIN, &format!("panel look: image {}", path("icon.png"))), made(1990.0, MAIN, "picture", "icon.png"), made(1980.0, MAIN, "picture", "old.png")]].concat()), &ViewState { now: 2000.0, ..Default::default() });
+        assert_eq!(vm.pictures().iter().map(|(g, _)| vm.artifacts[*g].name.as_str()).collect::<Vec<_>>(), ["old.png"]);
+    }
+
+    #[test]
+    fn the_steps_show_what_it_did_since_it_last_said() {
+        let step = |ts: f64, id: &str, tool: &str, what: &str, ok: bool| ev(ts, MAIN, "command", json!({"id": id, "tool": tool, "summary": what, "ok": ok}));
+        let start = |ts: f64, id: &str, what: &str| ev(ts, MAIN, "command_start", json!({"id": id, "summary": what}));
+        let mut evs = vec![
+            ev(0.0, MAIN, "prompt", json!({})),
+            start(4.7, "a", "Map the site"),
+            step(5.0, "a", "Bash", "Map the site", true),
+            st(10.0, MAIN, "doing: Writing cues\nplan:\n- [>] Cues"),
+            start(11.0, "b", "Build it"),
+            step(48.0, "b", "Bash", "Build it", false),
+            step(50.0, "c", "Read", "Read a.rs", true),
+            step(51.0, "d", "Read", "Read b.rs", true),
+            step(52.0, "e", "ToolSearch", "ToolSearch", true),
+            step(53.0, "f", "Bash", "Look again", true),
+            step(54.0, "g", "Bash", "Look again", true),
+            start(60.0, "h", "Run the tests"),
+        ];
+        let rows = |evs: &[Event], now: f64| {
+            let vm = build(&Session::from_events("s", evs), &ViewState { now, ..Default::default() });
+            (vm.steps.into_iter().map(|r| (r.text, r.state, r.took_s, r.before)).collect::<Vec<_>>(), vm.doing_s, vm.doing_steps)
+        };
+        let row = |t: &str, st: &str, took: Option<f64>, before: bool| (t.to_string(), st.to_string(), took, before);
+        let (got, doing_s, n) = rows(&evs, 70.0);
+        assert_eq!(
+            got,
+            [
+                row("Run the tests", "running", Some(10.0), false),
+                row("Look again ×2", "ok", None, false),
+                // files read one after the other are one step; a bare tool name says nothing
+                row("Read a.rs, b.rs", "ok", None, false),
+                row("Build it", "failed", Some(37.0), false),
+                row("Map the site", "ok", None, true),
+            ]
+        );
+        assert_eq!((doing_s, n), (Some(60.0), 6), "every step counts");
+        // one just begun is not news yet: most take less than a second
+        assert_eq!(rows(&evs, 61.0).0[0].0, "Look again ×2");
+        // the turn is over: nothing is being done
+        evs.push(ev(80.0, MAIN, "turn_end", json!({})));
+        assert_eq!(rows(&evs, 90.0), (vec![], None, 0));
+    }
+
+    #[test]
+    fn a_running_helper_says_its_sentence_and_its_steps() {
+        let evs = [
+            ev(1.0, "h1", "agent_start", json!({"label": "lane"})),
+            st(5.0, "h1", "doing: Reading the corpus"),
+            ev(6.0, "h1", "command", json!({"id": "a", "tool": "Bash", "summary": "Find it", "ok": true})),
+            ev(9.0, "h1", "command_start", json!({"id": "b", "summary": "Count words"})),
+        ];
+        let a = build(&Session::from_events("s", &evs), &ViewState { now: 20.0, ..Default::default() }).agents.remove(0);
+        assert_eq!(a.doing.as_deref(), Some("Reading the corpus"));
+        assert_eq!(a.steps.iter().map(|r| (r.text.as_str(), r.state.as_str(), r.took_s)).collect::<Vec<_>>(), [("Count words", "running", Some(11.0)), ("Find it", "ok", None)]);
+    }
+
+    #[test]
+    fn a_plan_item_says_how_long_it_has_been_going() {
+        let mut s = Session::from_events("s", &[st(10.0, MAIN, "plan:\n- [>] Map\n- [ ] Cues\n- [ ] Ship")]);
+        s.apply(&st(100.0, MAIN, "done: Map\nstart: Cues"));
+        let p = build(&s, &ViewState { now: 160.0, ..Default::default() }).plan.unwrap();
+        assert_eq!(p.items.iter().map(|i| i.since_s).collect::<Vec<_>>(), [Some(60.0), Some(60.0), None], "done, going, to do");
+    }
+
+    /// Posts far apart still say how fast it goes: the user's own session, 193 then 317 of
+    /// 568, 12 minutes apart.
+    #[test]
+    fn a_finish_time_from_posts_far_apart() {
+        let mut s = Session::from_events("s", &[st(0.0, MAIN, "progress: 193/568 tricks with cues")]);
+        s.apply(&st(720.0, MAIN, "progress: 317/568 tricks with cues"));
+        let at = |now: f64| build(&s, &ViewState { now, ..Default::default() }).progress.map(|p| (p.eta, p.rate)).unwrap();
+        // 251 left at 10.3 a minute is 24 minutes from the last post
+        assert_eq!(at(720.0), (Some("~24m".into()), Some("10.3 tricks/min".into())));
+        // slower than one a minute, it is said by the hour
+        let slow: Vec<Event> = [(0.0, 73), (2400.0, 74), (4800.0, 75)].iter().map(|(t, n)| st(*t, MAIN, &format!("progress: {n}/78 runs"))).collect();
+        let p = build(&Session::from_events("s", &slow), &ViewState { now: 4800.0, ..Default::default() }).progress.unwrap();
+        assert_eq!((p.eta, p.rate), (Some("~2h00".into()), Some("1.5 runs/h".into())));
+        assert_eq!(at(1020.0).0, Some("~19m".into()), "five minutes on");
+        // past its time: it says nothing rather than something wrong
+        assert_eq!(at(2400.0).0, None);
+    }
+
+    #[test]
+    fn a_live_count_finishes_at_the_pace_its_files_are_made() {
+        let s = Session::from_events("s", &[st(0.0, MAIN, "progress: 0/563 clips | count: c/*.mp4")]);
+        let at = |pace: Option<f64>| {
+            let v = ViewState { now: 60.0, count: Some(51.0), pace, ..Default::default() };
+            build(&s, &v).progress.map(|p| (p.eta, p.rate)).unwrap()
+        };
+        assert_eq!(at(Some(42.0)), (Some("~12m".into()), Some("42 clips/min".into())));
+        assert_eq!(at(None), (None, None));
+    }
+
+    /// The main agent, a helper it started, and a helper of that one's.
+    fn team() -> Vec<Event> {
+        vec![
+            ev(0.0, MAIN, "prompt", json!({})),
+            st(1.0, MAIN, "goal: Ship it\ndoing: Coordinating\nask: Merge?\nprogress: 1/9 files\nplan:\n- [>] Search"),
+            ev(2.0, "h1", "agent_start", json!({"agent_type": "general-purpose"})),
+            ev(2.0, "h1", "agent_label", json!({"label": "search lane", "parent": MAIN, "task": "Find the corpus.\nThen index it."})),
+            st(5.0, "h1", "doing: Reading the corpus\nplan:\n- [x] Find it\n- [>] Read it"),
+            ev(10.0, "h1", "command_start", json!({"id": "a", "summary": "Fetch it"})),
+            ev(47.0, "h1", "command", json!({"id": "a", "summary": "Fetch it", "ok": true, "tool": "Bash"})),
+            ev(50.0, "h1", "command", json!({"id": "b", "summary": "Parse it", "ok": false, "error": "Exit code 1\n\nbad header", "tool": "Bash"})),
+            st(55.0, "h1", "note: 3 files"),
+            ev(56.0, "h2", "agent_start", json!({})),
+            ev(56.0, "h2", "agent_label", json!({"label": "index the corpus", "parent": "h1"})),
+            ev(60.0, "h2", "agent_stop", json!({"result": "12 shards", "report": "12 shards\nin 4 s"})),
+            ev(70.0, "h1", "command_start", json!({"id": "c", "summary": "Count words"})),
+        ]
+    }
+    fn look(evs: &[Event], id: &str, now: f64) -> ViewModel {
+        build(&Session::from_events("s", evs), &ViewState { now, agent: Some(id.into()), count: Some(5.0), ..Default::default() })
+    }
+
+    #[test]
+    fn an_agents_page_is_the_pane_as_that_agent_has_it() {
+        let vm = look(&team(), "h1", 100.0);
+        assert_eq!((vm.goal.as_deref(), vm.doing.as_ref().map(|d| d.text.as_str())), (None, Some("Reading the corpus")));
+        assert_eq!(vm.plan.as_ref().map(|p| (p.done, p.total)), Some((1, 2)));
+        assert_eq!(vm.running.as_ref().map(|c| c.summary.as_str()), Some("Count words"));
+        assert_eq!(vm.agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["index the corpus"]);
+        assert!(vm.progress.is_none(), "the live count is the main agent's");
+        assert_eq!(vm.ask.as_ref().map(|a| a.question.as_str()), Some("Merge?"), "a question shows on every page");
+        let l = vm.looking.unwrap();
+        assert_eq!((l.id.as_str(), l.name.as_str(), l.by.as_str(), l.running, l.steps, l.failed), ("h1", "search lane", "main", true, 2, 1));
+        // the main agent's page: the pane, and what the main agent itself did
+        let vm = look(&team(), MAIN, 100.0);
+        assert_eq!((vm.goal.as_deref(), vm.agents.len(), vm.progress.as_ref().map(|p| p.done)), (Some("Ship it"), 2, Some(5.0)));
+        assert!(vm.looking.unwrap().log.iter().all(|r| r.kind != "step"));
+        // no such agent: the pane as ever
+        let vm = look(&team(), "nobody", 100.0);
+        assert!(vm.looking.is_none() && vm.goal.is_some());
+    }
+
+    #[test]
+    fn an_agents_log_is_all_it_did_newest_first() {
+        let rows = |vm: ViewModel| vm.looking.unwrap().log.into_iter().map(|r| (r.kind, r.text, r.took_s, r.more)).collect::<Vec<_>>();
+        let row = |k: &str, t: &str, took: Option<f64>, more: Option<&str>| (k.to_string(), t.to_string(), took, more.map(str::to_string));
+        let started = [
+            row("result", "index the corpus: 12 shards", None, None),
+            row("note", "3 files", None, None),
+            row("failure", "Parse it", None, Some("bad header")),
+            row("step", "Fetch it", Some(37.0), None),
+            row("plan_done", "Find it", None, None),
+            row("task", "Find the corpus.\nThen index it.", None, None),
+        ];
+        assert_eq!(rows(look(&team(), "h1", 100.0)), [vec![row("running", "Count words", Some(30.0), None)], started.to_vec()].concat());
+        // finished: its whole report first
+        let mut evs = team();
+        evs.push(ev(80.0, "h1", "agent_stop", json!({"result": "All read", "report": "# Done\n\nAll read"})));
+        assert_eq!(rows(look(&evs, "h1", 100.0)), [vec![row("report", "# Done\n\nAll read", None, None)], started.to_vec()].concat());
+        // steps the model no longer keeps are counted, not passed over
+        let many: Vec<Event> = (0..450).map(|i| ev(i as f64, MAIN, "command", json!({"summary": format!("s{i}"), "ok": true}))).collect();
+        let log = rows(look(&many, MAIN, 500.0));
+        assert_eq!((log.len(), &log[0].1[..], &log[400].0[..], &log[400].1[..]), (401, "s449", "gone", "50 earlier steps not kept"));
+    }
+
+    #[test]
+    fn files_read_one_after_the_other_are_one_row_of_the_log() {
+        let cmd = |ts: f64, tool: &str, what: &str, ok: bool| ev(ts, MAIN, "command", json!({"summary": what, "ok": ok, "tool": tool}));
+        let evs = [
+            cmd(1.0, "Read", "Read a.rs", true),
+            cmd(2.0, "Read", "Read b.rs", true),
+            cmd(3.0, "Read", "Read a.rs", true),
+            cmd(4.0, "Edit", "Edit a.rs", true),
+            // what a command is described as is no tool's name
+            cmd(5.0, "Bash", "Read the glossary", true),
+            cmd(6.0, "Read", "Read c.rs", true),
+            ev(7.0, MAIN, "status", serde_json::to_value(crate::format::parse("note: halfway")).unwrap()),
+            cmd(8.0, "Read", "Read d.rs", true),
+            cmd(9.0, "Read", "Read e.rs", false),
+        ];
+        let log = look(&evs, MAIN, 10.0).looking.unwrap().log;
+        let rows: Vec<(&str, f64)> = log.iter().map(|r| (r.text.as_str(), r.age_s)).collect();
+        assert_eq!(rows, [("Read e.rs", 1.0), ("Read d.rs", 2.0), ("halfway", 3.0), ("Read c.rs", 4.0), ("Read the glossary", 5.0), ("Edit a.rs", 6.0), ("Read b.rs, a.rs ×2", 7.0)]);
+    }
+
+    /// Clicks and the cursor name an agent by its place here, so the place must last.
+    #[test]
+    fn everyone_keeps_the_place_they_came_in() {
+        let names = |evs: &[Event]| look(evs, "h1", 100.0).everyone.into_iter().map(|w| (w.name, w.running)).collect::<Vec<_>>();
+        let mut evs = team();
+        let name = |n: &str, r: bool| (n.to_string(), r);
+        assert_eq!(names(&evs), [name("main session", true), name("search lane", true), name("index the corpus", false)]);
+        evs.push(ev(80.0, "h1", "agent_stop", json!({})));
+        evs.push(ev(90.0, "h3", "agent_start", json!({"agent_type": "Explore"})));
+        assert_eq!(names(&evs), [name("main session", true), name("search lane", false), name("index the corpus", false), name("Explore", true)]);
+    }
+
+    #[test]
+    fn the_pages_go_from_those_at_work_to_those_long_finished() {
+        let mut evs = team();
+        let start = |ts: f64, id: &str| ev(ts, id, "agent_start", json!({"agent_type": id}));
+        // h4 came after h3 and finished before it; `side` is one of Claude Code's own
+        evs.extend([start(61.0, "h3"), start(62.0, "h4"), start(63.0, "h5"), ev(64.0, "h4", "agent_stop", json!({})), ev(65.0, "h3", "agent_stop", json!({})), ev(66.0, "side", "agent_stop", json!({}))]);
+        let vm = look(&evs, "h4", 100.0);
+        let order: Vec<&str> = vm.pages().into_iter().map(|i| vm.everyone[i].id.as_str()).collect();
+        assert_eq!(order, ["main", "h1", "h5", "h3", "h4", "h2"]);
+    }
+
+    #[test]
+    fn a_message_says_where_it_is() {
+        let says = |more: &[Event], to: &str, now: f64| {
+            let evs = [team(), more.to_vec()].concat();
+            let m = look(&evs, to, now).looking.unwrap().message.unwrap();
+            (m.state, m.says)
+        };
+        let is = |state: &str, says: &str| (state.to_string(), says.to_string());
+        let sent = |ts: f64, to: &str| ev(ts, to, "message", json!({"id": "m", "text": "Skip it"}));
+        let read = |ts: f64, by: &str| ev(ts, by, "message_read", json!({"id": "m"}));
+        assert_eq!(says(&[sent(80.0, "h1")], "h1", 90.0), is("waiting", "waiting for its next step"));
+        assert_eq!(says(&[sent(80.0, "h1"), read(85.0, "h1")], "h1", 90.0), is("picked_up", "picked up 5s ago"));
+        assert_eq!(says(&[sent(80.0, "h1"), ev(81.0, "h1", "agent_stop", json!({}))], "h1", 90.0), is("unread", "not read: it finished first"));
+        // it took steps and no hook gave it the message: the hooks are from before messages
+        let step = |ts: f64, who: &str| ev(ts, who, "command", json!({"summary": "x", "ok": true}));
+        assert_eq!(says(&[sent(80.0, "h1"), step(80.5, "h1"), step(83.0, "h1")], "h1", 90.0).0, "waiting", "one may have been under way");
+        assert_eq!(says(&[sent(80.0, "h1"), step(82.0, "h1"), step(83.0, "h1")], "h1", 90.0), is("unheard", "not picked up in 2 steps: this session runs an older agent-status"));
+        // to the main agent, idle
+        assert_eq!(says(&[ev(75.0, MAIN, "turn_end", json!({})), sent(80.0, MAIN)], MAIN, 90.0), is("waiting", "waiting: it is idle, and this wakes it"));
+        // through the main agent, to a helper that finished
+        let pass = ev(80.0, MAIN, "message", json!({"id": "m", "text": "Skip it", "pass_to": {"id": "h2", "name": "index the corpus"}}));
+        assert_eq!(says(std::slice::from_ref(&pass), "h2", 90.0), is("waiting", "waiting for the main agent, which passes it on"));
+        assert_eq!(says(&[pass.clone(), read(82.0, MAIN)], "h2", 90.0), is("with_main", "the main agent has it, to pass on"));
+        assert_eq!(says(&[pass, read(82.0, MAIN), ev(84.0, "h2", "agent_start", json!({}))], "h2", 90.0), is("passed_on", "passed on: it started again 6s ago"));
+    }
+
+    /// `r` at 100, with two helpers at work: how many have answered, and what keeps the rest.
+    #[test]
+    fn r_counts_the_answers_and_says_what_keeps_the_others() {
+        let at = |more: &[Event], page: Option<&str>, now: f64| {
+            let mut evs = team();
+            evs.push(ev(80.0, "h3", "agent_start", json!({"label": "Player"})));
+            evs.push(ev(90.0, "h1", "command_start", json!({"id": "b", "summary": "Build the app"})));
+            evs.push(ev(100.0, MAIN, "refresh", json!({"asked": ["main", "h1", "h3"], "open": [], "fresh": 1})));
+            evs.extend(more.to_vec());
+            build(&Session::from_events("s", &evs), &ViewState { now, agent: page.map(str::to_string), ..Default::default() })
+        };
+        let count = |vm: &ViewModel| vm.refresh.as_ref().map(|r| (r.asked, r.answered, r.ended, r.fresh, r.open.iter().map(|o| o.name.clone()).collect::<Vec<_>>()));
+        let of = |vm: &ViewModel, id: &str| vm.refresh.as_ref().unwrap().open.iter().find(|o| o.id == id).map(|o| (o.state.clone(), o.says.clone()));
+        let is = |state: &str, says: &str| Some((state.to_string(), says.to_string()));
+        let names = |n: &[&str]| n.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        let vm = at(&[], None, 130.0);
+        assert_eq!(count(&vm), Some((3, 0, 0, 1, names(&["main session", "search lane", "Player"]))));
+        assert_eq!(of(&vm, "h1"), is("busy", "busy: Build the app, 40s"));
+        assert_eq!(of(&vm, "h3"), is("waiting", "asked, gets it at its next step"));
+        // each one's own row says it too
+        let row = |vm: &ViewModel, id: &str| vm.agents.iter().find(|a| a.id == id).unwrap().asked.clone();
+        assert_eq!((row(&vm, "h1"), row(&vm, "h3"), vm.asked.clone()), (Some("busy: Build the app, 40s".into()), Some("asked, gets it at its next step".into()), Some("asked, gets it at its next step".into())));
+
+        let told = ev(131.0, "h3", "refresh_read", json!({}));
+        assert_eq!(of(&at(std::slice::from_ref(&told), None, 132.0), "h3"), is("told", "has it, no post yet"));
+        // a step ended since and no hook handed it over: the hooks are from before `r`
+        let step = |ts: f64| ev(ts, "h3", "command", json!({"summary": "x", "ok": true}));
+        assert_eq!(of(&at(&[step(100.5)], None, 110.0), "h3").unwrap().0, "waiting", "it may have been under way");
+        assert_eq!(of(&at(&[step(105.0)], None, 105.5), "h3").unwrap().0, "waiting", "its hook may not be done");
+        // one agent's step tells it of all: they share the session's hooks
+        let vm = at(&[step(105.0)], None, 110.0);
+        for id in [MAIN, "h1", "h3"] {
+            assert_eq!(of(&vm, id), is("unheard", "can't be asked: this session runs an older agent-status"));
+        }
+        assert_eq!((row(&vm, "h1"), row(&vm, "h3"), vm.asked), (None, None, None), "nothing to wait for");
+        assert_eq!(count(&at(&[step(105.0)], None, 105.0 + UNHEARD_SECS)), None);
+        // unless one of them has heard, or it stepped after it answered by itself
+        assert_eq!(of(&at(&[ev(102.0, "h1", "refresh_read", json!({})), step(105.0)], None, 110.0), "h3").unwrap().0, "waiting");
+        assert_eq!(of(&at(&[st(102.0, "h3", "doing: x"), step(105.0)], None, 110.0), "h1").unwrap().0, "busy");
+
+        // answers come in; one that ends has said its last
+        let post = |ts: f64, id: &str| st(ts, id, "doing: x");
+        let mut in_turn = vec![told, post(140.0, "h3")];
+        assert_eq!(count(&at(&in_turn, None, 141.0)), Some((3, 1, 0, 1, names(&["main session", "search lane"]))));
+        in_turn.push(ev(145.0, "h1", "agent_stop", json!({})));
+        let vm = at(&in_turn, None, 146.0);
+        assert_eq!(count(&vm), Some((3, 1, 1, 1, names(&["main session"]))));
+        assert_eq!((row(&vm, "h1"), row(&vm, "h3")), (None, None));
+        in_turn.push(post(150.0, MAIN));
+        assert_eq!(count(&at(&in_turn, None, 151.0)), Some((3, 2, 1, 1, vec![])));
+        // all in: gone after a while, and a later post brings it back no more
+        assert_eq!(count(&at(&in_turn, None, 151.0 + ANSWERED_SECS)), None);
+        in_turn.push(post(300.0, "h3"));
+        assert_eq!(count(&at(&in_turn, None, 301.0)), None);
+        // nobody waits for an answer for ever
+        let long = 101.0 + crate::refresh::ASKED_SECS;
+        assert_eq!((count(&at(&[], None, long)), row(&at(&[], None, long), "h3")), (None, None));
+
+        // an agent's page has its own request alone
+        assert_eq!(count(&at(&[], Some("h3"), 130.0)), Some((1, 0, 0, 0, names(&["Player"]))));
+        assert_eq!(count(&at(&[], Some("h2"), 130.0)), None);
+    }
+
+    #[test]
+    fn an_idle_main_agent_is_woken_for_r() {
+        let says = |now: f64| {
+            let evs = [team(), vec![ev(95.0, MAIN, "turn_end", json!({})), ev(100.0, MAIN, "refresh", json!({"asked": ["main"], "open": [], "fresh": 0}))]].concat();
+            build(&Session::from_events("s", &evs), &ViewState { now, ..Default::default() }).asked
+        };
+        assert_eq!(says(102.0).as_deref(), Some("asked, this wakes it"));
+        assert_eq!(says(101.0 + WAKES_SECS).as_deref(), Some("asleep: gets it with your next prompt there"));
+    }
+
+    #[test]
+    fn the_pane_marks_a_message_until_a_while_after_it_arrived() {
+        let marks = |more: &[Event], now: f64| {
+            let s = Session::from_events("s", &[team(), more.to_vec()].concat());
+            let vm = build(&s, &ViewState { now, ..Default::default() });
+            let h1 = vm.agents.iter().find(|a| a.id == "h1").unwrap().message.as_ref().map(|m| m.state.clone());
+            (vm.message.map(|m| m.state), h1)
+        };
+        let m = |ts: f64, to: &str, id: &str| ev(ts, to, "message", json!({"id": id, "text": "x"}));
+        assert_eq!(marks(&[], 90.0), (None, None));
+        let both = [m(80.0, "h1", "a"), m(80.0, MAIN, "b"), ev(82.0, "h1", "message_read", json!({"id": "a"}))];
+        assert_eq!(marks(&both, 90.0), (Some("waiting".into()), Some("picked_up".into())));
+        assert_eq!(marks(&both, 500.0), (Some("waiting".into()), None), "read and done with; the other still waits");
     }
 }

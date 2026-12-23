@@ -265,9 +265,7 @@ pub fn maybe_ask(store: &Store, env: Env, session: &str, flag: Option<bool>) -> 
     }
     let m = Map::from_iter([("asked_at".to_string(), json!(t)), ("ask_pending".to_string(), json!(true))]);
     store.update_meta(session, m).ok()?;
-    let woken = meta.get("ask_watch").and_then(Value::as_bool).unwrap_or(false)
-        && hooks::ask_file(store, session).is_some_and(|f| std::fs::write(f, format!("{t}\n")).is_ok());
-    Some(if woken { "asked the session for a status" } else { "the session will be asked at its next step" }.to_string())
+    Some(if hooks::ring(store, session, t) { "asked the session for a status" } else { "the session will be asked at its next step" }.to_string())
 }
 
 fn with_ask(msg: String, ask: Option<String>) -> String {
@@ -322,7 +320,7 @@ pub fn open(store: &Store, env: Env, ask: Option<bool>) -> (i32, String) {
 }
 
 /// The `FileChanged` hook: what to wake the session with, if anything.
-fn wake(store: &Store, env: Env, stdin: &str) -> Option<&'static str> {
+fn wake(store: &Store, env: Env, stdin: &str) -> Option<String> {
     let payload: Value = serde_json::from_str(stdin).ok()?;
     hooks::wake(&payload, &hooks::Ctx { store, env, now: now() })
 }

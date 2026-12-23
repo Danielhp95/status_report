@@ -138,6 +138,18 @@ fn bar_item(l: &str) -> (String, Option<f64>, String) {
     }
 }
 
+/// A thin bar, `f` (0 to 1) of its `width` cells filled.
+pub(super) fn bar(f: f64, width: usize, t: &Theme) -> Vec<Span<'static>> {
+    let filled = (width as f64 * f).round() as usize;
+    (0..width)
+        .map(|k| match k < filled {
+            true if f >= 1.0 => Span::styled("━", st(t.sage)),
+            true => Span::styled("━", st(mix(t.accent, t.gold, k as f64 / width.max(1) as f64))),
+            false => Span::styled("─", st(mix(t.dim, t.bg, 0.5))),
+        })
+        .collect()
+}
+
 fn bars_lines(p: &crate::viewmodel::Panel, iw: usize, t: &Theme) -> Vec<Line<'static>> {
     let items: Vec<(String, Option<f64>, String)> = split_items(&p.lines).iter().map(|l| bar_item(l)).collect();
     let nw = items.iter().map(|(n, _, _)| w(n)).max().unwrap_or(0).min(iw / 3);
@@ -147,18 +159,9 @@ fn bars_lines(p: &crate::viewmodel::Panel, iw: usize, t: &Theme) -> Vec<Line<'st
         .into_iter()
         .map(|(name, frac, val)| {
             let Some(f) = frac else { return Line::from(Span::styled(name, st(t.fg))) };
-            let filled = ((bw as f64) * f).round() as usize;
             let mut spans = vec![Span::styled(format!("{:<nw$} ", fit(Line::from(name), nw).spans.iter().map(|s| s.content.to_string()).collect::<String>()), st(t.fg))];
-            let done = f >= 1.0;
-            for k in 0..bw {
-                if k < filled {
-                    let c = if done { t.sage } else { mix(t.accent, t.gold, k as f64 / bw.max(1) as f64) };
-                    spans.push(Span::styled("━", st(c)));
-                } else {
-                    spans.push(Span::styled("─", st(mix(t.dim, t.bg, 0.5))));
-                }
-            }
-            spans.push(Span::styled(format!(" {val:>vw$}"), st(if done { t.sage } else { t.dim })));
+            spans.extend(bar(f, bw, t));
+            spans.push(Span::styled(format!(" {val:>vw$}"), st(if f >= 1.0 { t.sage } else { t.dim })));
             Line::from(spans)
         })
         .collect()
@@ -303,6 +306,6 @@ pub(super) fn panel(p: &crate::viewmodel::Panel, width: usize, cx: &Cx, out: &mu
     let lines = section(&p.title.to_uppercase(), &format!("{} ago", ago(p.age_s)), body, width, t);
     // a picture is never cut; other panels keep their first lines
     let n = if p.kind == Kind::Image { lines.len() } else { lines.len().min(6) };
-    Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 220, fill: false, shed: None, tree: None, hits: Vec::new() }
+    Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 220, ..Default::default() }
 }
 

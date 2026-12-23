@@ -121,8 +121,24 @@ pub struct ViewState {
     pub watch: Option<WatchTail>,
     /// The live count of files for `progress: … | count: <glob>`.
     pub count: Option<f64>,
+    /// The last of those files made, newest first, by name.
+    pub newest: Vec<String>,
+    /// How many of them are made a minute, by their own times.
+    pub pace: Option<f64>,
+    /// The agent whose page is open, by id.
+    pub agent: Option<String>,
     /// The user's lasting layout (`show:` / `hide:` lines from ~/.config/agent-status/layout).
     pub prefs: Option<String>,
+}
+
+impl ViewState {
+    /// The same, with what a live count found.
+    pub fn with_count(self, c: Option<crate::show::Counted>) -> ViewState {
+        match c {
+            Some(c) => ViewState { count: Some(c.n), newest: c.newest, pace: c.pace, ..self },
+            None => self,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

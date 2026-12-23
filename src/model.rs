@@ -17,6 +17,24 @@ pub struct Command {
     pub tool: String,
     /// The tool call's id; empty in old logs.
     pub id: String,
+    /// When it began, if the log says (Bash commands).
+    pub began: Option<f64>,
+    /// Why it failed.
+    pub error: Option<String>,
+}
+
+/// What the user typed in the pane for one agent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub id: String,
+    pub ts: f64,
+    /// The agent it is for.
+    pub to: String,
+    pub text: String,
+    /// It goes to the main agent, to pass on: `to` had finished.
+    pub through_main: bool,
+    /// When a hook handed it over (to the main agent, when it goes through it).
+    pub read: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,9 +76,31 @@ pub struct Agent {
     pub plan_moved: Option<f64>,
     /// A helper's own report as it finished: its handback's or last message's first line.
     pub result: Option<String>,
+    /// Since when it has said what it is doing in these words.
+    pub doing_since: Option<f64>,
+    /// Since when each item of its plan has the mark it has, by the item's words.
+    pub marked: BTreeMap<String, (Mark, f64)>,
+    /// The whole of that report, and what the helper was asked to do.
+    pub report: Option<String>,
+    pub task: Option<String>,
+    /// The user's last request for a fresh status, until it ends without an answer.
+    pub asked: Option<Asked>,
+}
+
+/// A request for a fresh status: when it was made, when a hook told the agent, and when
+/// the agent posted next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Asked {
+    pub at: f64,
+    pub told: Option<f64>,
+    pub answered: Option<f64>,
 }
 
 impl Agent {
+    /// The request for a fresh status it has not answered with a post.
+    pub fn owes(&self) -> Option<&Asked> {
+        self.asked.as_ref().filter(|q| q.answered.is_none())
+    }
     pub fn text(&self, key: &str) -> Option<&str> {
         self.fields.get(key).and_then(Field::text).filter(|s| !s.is_empty())
     }
@@ -90,6 +130,20 @@ impl Agent {
             (Some(moved), Some(set)) => moved > *set,
             _ => false,
         }
+    }
+    /// Take down what mark each item has, from `ts` where it changed.
+    fn note_marks(&mut self, ts: f64) {
+        let was = std::mem::take(&mut self.marked);
+        self.marked = self
+            .plan()
+            .0
+            .iter()
+            .map(|i| {
+                let key = item_key(&i.text);
+                let at = was.get(&key).filter(|(m, _)| *m == i.mark).map_or(ts, |(_, at)| *at);
+                (key, (i.mark, at))
+            })
+            .collect();
     }
     /// Steps that failed since the last one that worked.
     pub fn failing(&self) -> u64 {
@@ -174,6 +228,18 @@ pub struct Session {
     pub artifacts: Vec<crate::artifacts::Artifact>,
     /// Titles of posted artifact sets (`artifact NAME: … "title"`).
     pub artifact_titles: BTreeMap<String, String>,
+    /// What the user typed in the pane, oldest first.
+    pub messages: Vec<Message>,
+    /// The last time the user asked for fresh statuses.
+    pub refresh: Option<Refresh>,
+}
+
+/// One press of `r`: whom it asked or found still asked, and how many had just posted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refresh {
+    pub at: f64,
+    pub agents: Vec<String>,
+    pub fresh: usize,
 }
 
 /// Whether an item was ticked or started between two readings of a plan.
@@ -182,6 +248,11 @@ fn moved_on(old: &[PlanItem], new: &[PlanItem]) -> bool {
     new.iter()
         .filter(|i| matches!(i.mark, Mark::Done | Mark::Doing))
         .any(|i| old.iter().any(|o| o.mark != i.mark && label(o) == label(i)))
+}
+
+/// An item's key in `Agent::marked`.
+pub fn item_key(text: &str) -> String {
+    format::plan_item_label(text).0.trim().to_lowercase()
 }
 
 /// A parallel call's start can trail its siblings' by this much.
@@ -272,6 +343,8 @@ impl Session {
             "command" => {
                 let d = &e.data;
                 let id = d.get("id").map(text_of).unwrap_or_default();
+                let error = d.get("error").map(text_of).filter(|e| !e.trim().is_empty());
+                let mut started = None;
                 {
                     let summary = d.get("summary").map(text_of).unwrap_or_default();
                     let a = self.agent_mut(agent_id);
@@ -282,6 +355,7 @@ impl Session {
                     };
                     if let Some(p) = pos {
                         let (_, began, _) = a.running_cmds.remove(p);
+                        started = Some(began);
                         // a denied call never ends: an older start that can't be this one's
                         // parallel sibling, or the same command before its retry, is over
                         a.running_cmds.retain(|(_, t, s)| *t >= began || (began - t <= PARALLEL_SECS && *s != summary));
@@ -300,6 +374,7 @@ impl Session {
                         return;
                     }
                     c.ok = false;
+                    c.error = error;
                     a.failures += 1;
                     self.failed(ts, agent_id, &summary, d);
                     return;
@@ -311,7 +386,7 @@ impl Session {
                 if !ok {
                     a.failures += 1;
                 }
-                a.commands.push_back(Command { ts, summary: summary.clone(), ok, tool, id });
+                a.commands.push_back(Command { ts, summary: summary.clone(), ok, tool, id, began: started, error });
                 while a.commands.len() > KEEP_COMMANDS {
                     a.commands.pop_front();
                 }
@@ -342,6 +417,7 @@ impl Session {
                 if moved_on(&was, &a.plan().0) {
                     a.plan_moved = Some(ts);
                 }
+                a.note_marks(ts);
                 a.last_activity = Some(ts);
                 let newly: Vec<String> =
                     a.todos.iter().filter(|t| t.status == "completed" && !before.contains(&t.content)).map(|t| t.content.clone()).collect();
@@ -355,6 +431,8 @@ impl Session {
                 let a = self.agent_mut(agent_id);
                 a.started = Some(ts);
                 a.stopped = None;
+                // started again: it will report again
+                (a.result, a.report) = (None, None);
                 a.agent_type = typ.or(a.agent_type.take());
                 if label.is_some() {
                     a.label = label;
@@ -365,7 +443,9 @@ impl Session {
             }
             "agent_result" => {
                 if let Some(r) = e.data.get("text").map(text_of).filter(|s| !s.trim().is_empty()) {
-                    self.agent_mut(agent_id).result = Some(r);
+                    let a = self.agent_mut(agent_id);
+                    a.result = Some(r);
+                    a.report = e.data.get("report").map(text_of);
                 }
             }
             "agent_stop" => {
@@ -379,8 +459,12 @@ impl Session {
                 a.stopped = Some(ts);
                 if a.result.is_none() {
                     a.result = result;
+                    a.report = e.data.get("report").map(text_of);
                 }
                 a.running_cmds.clear();
+                if a.owes().is_some() {
+                    a.asked = None;
+                }
                 if label.is_some() {
                     a.label = label;
                 }
@@ -390,7 +474,7 @@ impl Session {
             "artifact" => {
                 if let Some(a) = crate::artifacts::from_event(ts, agent_id, &e.data) {
                     // made again: it keeps its place and label in the set it was posted in
-                    if let Some(old) = self.artifacts.iter_mut().find(|o| o.group.is_some() && !a.target.is_empty() && o.target == a.target) {
+                    if let Some(old) = self.artifacts.iter_mut().find(|o| o.group.is_some() && !a.target.is_empty() && o.target == a.target && (o.given || !a.given)) {
                         old.ts = ts;
                         return;
                     }
@@ -403,6 +487,46 @@ impl Session {
                 }
                 if let Some(p) = e.data.get("parent").map(text_of).filter(|p| !p.is_empty() && p != agent_id) {
                     self.agent_mut(agent_id).parent = Some(p);
+                }
+                if let Some(t) = e.data.get("task").map(text_of).filter(|t| !t.trim().is_empty()) {
+                    self.agent_mut(agent_id).task = Some(t);
+                }
+            }
+            "message" => {
+                let get = |v: &Value, k: &str| v.get(k).map(text_of).unwrap_or_default();
+                let pass_to = e.data.get("pass_to").map(|p| get(p, "id"));
+                self.messages.push(Message {
+                    id: get(&e.data, "id"),
+                    ts,
+                    text: get(&e.data, "text"),
+                    through_main: pass_to.is_some(),
+                    to: pass_to.unwrap_or_else(|| agent_id.to_string()),
+                    read: None,
+                });
+            }
+            "message_read" => {
+                let id = e.data.get("id").map(text_of).unwrap_or_default();
+                let Some(m) = self.messages.iter_mut().find(|m| m.id == id) else { return };
+                m.read = Some(ts);
+                // the user's words, as a prompt is: they start the main agent's turn
+                if m.to == MAIN {
+                    self.last_prompt = Some(ts);
+                }
+            }
+            "refresh" => {
+                let ids = |k: &str| -> Vec<String> { e.data.get(k).and_then(Value::as_array).map(|v| v.iter().map(text_of).collect()).unwrap_or_default() };
+                let asked = ids("asked");
+                for id in &asked {
+                    if let Some(a) = self.agents.get_mut(id) {
+                        a.asked = Some(Asked { at: ts, told: None, answered: None });
+                    }
+                }
+                let fresh = e.data.get("fresh").and_then(Value::as_u64).unwrap_or(0) as usize;
+                self.refresh = Some(Refresh { at: ts, agents: [asked, ids("open")].concat(), fresh });
+            }
+            "refresh_read" => {
+                if let Some(q) = self.agents.get_mut(agent_id).and_then(|a| a.asked.as_mut()) {
+                    q.told = Some(ts);
                 }
             }
             "turn_end" if agent_id == MAIN => {
@@ -418,8 +542,10 @@ impl Session {
     fn apply_patch(&mut self, agent_id: &str, ts: f64, mut patch: Patch) {
         for k in &patch.clear {
             if let Some(name) = k.strip_prefix("artifact.") {
-                self.artifacts.retain(|a| a.group.as_deref() != Some(name));
-                self.artifact_titles.remove(name);
+                // a key has no spaces and no capitals; a set the hooks named, or a file, may
+                let said = |n: &str| n.to_ascii_lowercase().replace(' ', "_") == name;
+                self.artifacts.retain(|a| !said(a.group.as_deref().unwrap_or(&a.name)));
+                self.artifact_titles.retain(|n, _| !said(n));
             }
         }
         // a set posted again replaces what that agent posted in it before
@@ -443,11 +569,16 @@ impl Session {
         let old_state = a.state();
         let old_phase = a.text("phase").map(format::phase).and_then(|(s, i)| i.and_then(|i| s.get(i).cloned()));
         let old_ask = a.text("ask").map(str::to_string);
+        let old_doing = a.text("doing").map(str::to_string);
+        let old_unit = a.text("progress").map(|p| format::progress(p).unit);
         let old_plan = a.plan().0;
         let old_done: Vec<String> = old_plan.iter().filter(|i| i.mark == Mark::Done).map(|i| i.text.clone()).collect();
         let old_calls: Vec<String> = a.list("calls").to_vec();
         a.first_ts.get_or_insert(ts);
         a.last_post = Some(ts);
+        if let Some(q) = a.asked.as_mut().filter(|q| ts > q.at) {
+            q.answered.get_or_insert(ts);
+        }
         a.last_activity = Some(ts);
         for k in &patch.clear {
             a.fields.remove(k);
@@ -519,6 +650,10 @@ impl Session {
             a.fields.insert("plan".into(), Field::List(items.iter().map(format::plan_line).collect()));
             a.set_at.insert("plan".into(), ts);
         }
+        // another unit: something else is counted now
+        if a.text("progress").map(|p| format::progress(p).unit) != old_unit {
+            a.progress_samples.clear();
+        }
         if let Some(p) = a.text("progress").map(format::progress)
             && let Some(done) = p.done
             && a.progress_samples.last().is_none_or(|(_, d)| *d != done)
@@ -530,6 +665,10 @@ impl Session {
         }
         if moved_on(&old_plan, &a.plan().0) {
             a.plan_moved = Some(ts);
+        }
+        a.note_marks(ts);
+        if a.text("doing") != old_doing.as_deref() {
+            a.doing_since = a.text("doing").is_some().then_some(ts);
         }
         let new_state = a.state();
         let new_phase = a.text("phase").map(format::phase).and_then(|(s, i)| i.and_then(|i| s.get(i).cloned()));
@@ -602,6 +741,46 @@ impl Session {
             s.apply(e);
         }
         s
+    }
+
+    /// The session as one agent has it: that agent in the main one's place, with the helpers
+    /// it started, what they did and what they made. None for an agent nobody knows.
+    pub fn of(&self, id: &str) -> Option<Session> {
+        let subject = self.agents.get(id)?;
+        if id == MAIN {
+            return Some(self.clone());
+        }
+        // as many steps up as there are agents: a loop in the log ends
+        let under = |a: &str| {
+            let mut at = self.agents.get(a).and_then(|a| a.parent.as_deref());
+            (0..self.agents.len()).any(|_| {
+                let here = at == Some(id);
+                at = at.and_then(|p| self.agents.get(p)).and_then(|a| a.parent.as_deref());
+                here
+            })
+        };
+        let mut out = Session {
+            // what is new to the user stays so
+            last_prompt: self.last_prompt,
+            first_ts: subject.started.or(subject.first_ts),
+            last_ts: self.last_ts,
+            artifact_titles: self.artifact_titles.clone(),
+            ..Session::new(&self.id)
+        };
+        out.agents.insert(MAIN.into(), Agent { id: MAIN.into(), parent: None, ..subject.clone() });
+        for h in self.order.iter().filter(|h| *h != id && under(h)) {
+            let mut a = self.agents[h].clone();
+            if a.parent.as_deref() == Some(id) {
+                a.parent = Some(MAIN.into());
+            }
+            out.order.push(h.clone());
+            out.agents.insert(h.clone(), a);
+        }
+        let here = |a: &str| if a == id { Some(MAIN.to_string()) } else { Some(a.to_string()).filter(|a| a != MAIN && out.agents.contains_key(a)) };
+        let history = self.history.iter().filter_map(|h| Some(HistItem { agent: here(&h.agent)?, ..h.clone() })).collect();
+        let artifacts = self.artifacts.iter().filter_map(|a| Some(crate::artifacts::Artifact { agent: here(&a.agent)?, ..a.clone() })).collect();
+        (out.history, out.artifacts) = (history, artifacts);
+        Some(out)
     }
 
     /// The main agent finished its turn and waits for the user's next prompt.
@@ -857,5 +1036,139 @@ mod tests {
         let s = Session::from_events("s", &[status(1.0, MAIN, "artifact pick: a=/p/a.png b=/p/b.png \"which?\""), again]);
         let got: Vec<_> = s.artifacts.iter().map(|a| (a.name.as_str(), a.group.as_deref(), a.ts)).collect();
         assert_eq!(got, [("a", Some("pick"), 2.0), ("b", Some("pick"), 1.0)]);
+    }
+
+    /// A set is taken back by the name it shows, spaces and all, and so is one alone.
+    #[test]
+    fn what_is_listed_can_be_taken_back() {
+        let made = |ts: f64, name: &str, group: Option<&str>| ev(ts, MAIN, "artifact", json!({"kind": "picture", "name": name, "target": format!("/p/{name}"), "group": group}));
+        let evs = [made(1.0, "a.png", Some("pictures in p")), made(1.0, "b.png", Some("pictures in p")), made(2.0, "C one.png", None), made(3.0, "d.png", None)];
+        let after = |post: &str| {
+            let s = Session::from_events("s", &[&evs[..], &[status(4.0, MAIN, post)]].concat());
+            s.artifacts.iter().map(|a| a.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(after("artifact pictures in p: -"), ["C one.png", "d.png"]);
+        assert_eq!(after("artifact C one.png: -"), ["a.png", "b.png", "d.png"]);
+        assert_eq!(after("artifact nothing: -").len(), 4);
+        // only taking back reads any name: a line of prose is still no key
+        assert_eq!(after("artifact C one.png: is the one I mean"), after("note: x"));
+    }
+
+    #[test]
+    fn saying_the_same_again_does_not_start_it_again() {
+        let mut s = Session::from_events("s", &[status(1.0, MAIN, "doing: Writing cues\nplan:\n- [x] Map\n- [>] Cues\n- [ ] Ship")]);
+        s.apply(&status(9.0, MAIN, "doing: Writing cues\nplan:\n- [x] Map\n- [>] Cues\n- [ ] Ship it"));
+        assert_eq!(s.main().doing_since, Some(1.0));
+        assert_eq!(s.main().marked.get("cues"), Some(&(Mark::Doing, 1.0)));
+        s.apply(&status(20.0, MAIN, "doing: Shipping\ndone: Cues\nstart: Ship"));
+        let m = s.main();
+        assert_eq!((m.doing_since, m.marked["cues"], m.marked["ship it"], m.marked["map"]), (Some(20.0), (Mark::Done, 20.0), (Mark::Doing, 20.0), (Mark::Done, 1.0)));
+        assert!(!m.marked.contains_key("ship"), "an item no longer there");
+        // Claude Code's own todo list is a plan too
+        let todo = |ts: f64, st: &str| ev(ts, "h1", "todo", json!({"todos": [{"content": "Read", "status": st}]}));
+        s.apply(&todo(30.0, "in_progress"));
+        s.apply(&todo(35.0, "in_progress"));
+        s.apply(&todo(50.0, "completed"));
+        assert_eq!(s.agents["h1"].marked["read"], (Mark::Done, 50.0));
+    }
+
+    /// 193 of 568 tricks after 563 of 563 clips is not 370 tricks lost.
+    #[test]
+    fn counting_something_else_starts_the_samples_again() {
+        let mut s = Session::from_events("s", &[status(1.0, MAIN, "progress: 0/563 clips | count: c/*.mp4"), status(50.0, MAIN, "progress: 563/563 clips")]);
+        s.apply(&status(100.0, MAIN, "progress: 193/568 tricks"));
+        s.apply(&status(800.0, MAIN, "progress: 317/568 tricks"));
+        assert_eq!(s.main().progress_samples, [(100.0, 193.0), (800.0, 317.0)]);
+    }
+
+    #[test]
+    fn one_agents_session_is_its_own_work_and_its_helpers() {
+        let mut s = Session::from_events(
+            "s",
+            &[
+                ev(1.0, MAIN, "prompt", json!({})),
+                status(2.0, MAIN, "doing: Coordinating\nplan:\n- [>] Search\nnote: main's note"),
+                ev(3.0, "h1", "agent_start", json!({})),
+                ev(3.0, "h1", "agent_label", json!({"label": "search lane", "parent": MAIN})),
+                ev(3.0, "h2", "agent_start", json!({})),
+                ev(3.0, "h2", "agent_label", json!({"label": "other lane", "parent": MAIN})),
+                ev(4.0, "h3", "agent_start", json!({})),
+                ev(4.0, "h3", "agent_label", json!({"label": "index the corpus", "parent": "h1"})),
+                status(5.0, "h1", "doing: Reading the corpus\nplan:\n- [x] Find it\n- [>] Read it\nnote: 3 files\nartifact: /p/found.md"),
+                status(5.0, "h2", "artifact: /p/other.md\nnote: not this one"),
+                ev(6.0, "h3", "command", json!({"summary": "wc", "ok": false, "error": "boom"})),
+            ],
+        );
+        assert!(s.of("nobody").is_none());
+        let h = s.of("h1").unwrap();
+        assert_eq!(h.main().text("doing"), Some("Reading the corpus"));
+        assert_eq!(h.main().plan().0.len(), 2);
+        let helpers: Vec<(&str, Option<&str>)> = h.helpers().map(|a| (a.id.as_str(), a.parent.as_deref())).collect();
+        assert_eq!(helpers, [("h3", Some(MAIN))], "the one it started, under it");
+        let said: Vec<(&str, &str)> = h.history.iter().filter(|x| matches!(x.kind, HistKind::Note | HistKind::Failure)).map(|x| (x.agent.as_str(), x.text.as_str())).collect();
+        assert_eq!(said, [(MAIN, "3 files"), ("h3", "failed: wc (boom)")]);
+        assert_eq!(h.artifacts.iter().map(|a| (a.agent.as_str(), a.target.as_str())).collect::<Vec<_>>(), [(MAIN, "/p/found.md")]);
+        // it works until it stops, whatever the main agent's turn does
+        s.apply(&ev(7.0, MAIN, "turn_end", json!({})));
+        let h = s.of("h1").unwrap();
+        assert!(!h.idle() && h.main().state() == State::Working && h.first_ts == Some(3.0));
+        s.apply(&ev(8.0, "h1", "agent_stop", json!({})));
+        assert_eq!(s.of("h1").unwrap().main().state(), State::Done);
+        // the main agent's is the session
+        assert_eq!(s.of(MAIN).unwrap().helpers().count(), 3);
+    }
+
+    #[test]
+    fn a_message_waits_until_a_hook_hands_it_over() {
+        let mut s = Session::from_events("s", &[ev(1.0, MAIN, "prompt", json!({})), ev(2.0, MAIN, "turn_end", json!({}))]);
+        s.apply(&ev(3.0, "h1", "message", json!({"id": "a", "text": "to the helper"})));
+        s.apply(&ev(4.0, MAIN, "message", json!({"id": "b", "text": "for one that finished", "pass_to": {"id": "h2", "name": "lane"}})));
+        s.apply(&ev(5.0, MAIN, "message", json!({"id": "c", "text": "to main"})));
+        let m = |i: usize, s: &Session| { let m = &s.messages[i]; (m.to.clone(), m.through_main, m.read) };
+        assert_eq!((m(0, &s), m(1, &s), m(2, &s)), (("h1".into(), false, None), ("h2".into(), true, None), (MAIN.into(), false, None)));
+        s.apply(&ev(6.0, "h1", "message_read", json!({"id": "a"})));
+        assert_eq!((m(0, &s).2, s.last_prompt), (Some(6.0), Some(1.0)), "a helper's is no word to the main agent");
+        assert!(s.idle());
+        // the user's words to the main agent start its turn, as a prompt does
+        s.apply(&ev(7.0, MAIN, "message_read", json!({"id": "c"})));
+        assert_eq!((m(2, &s).2, s.last_prompt), (Some(7.0), Some(7.0)));
+        assert!(!s.idle());
+        // neither makes an agent of one that did nothing
+        assert!(!s.agents.contains_key("h2"));
+    }
+
+    #[test]
+    fn a_step_keeps_how_long_it_took_and_why_it_failed() {
+        let s = Session::from_events(
+            "s",
+            &[
+                ev(1.0, MAIN, "command_start", json!({"id": "x", "summary": "make"})),
+                ev(38.0, MAIN, "command", json!({"id": "x", "summary": "make", "ok": false, "error": "Exit code 2\nno rule"})),
+                ev(40.0, MAIN, "command", json!({"id": "y", "summary": "Read a.rs", "ok": true})),
+                // reported as finished first, then as failed
+                ev(41.0, MAIN, "command", json!({"id": "z", "summary": "ls", "ok": true})),
+                ev(41.0, MAIN, "command", json!({"id": "z", "summary": "ls", "ok": false, "error": "no such file"})),
+            ],
+        );
+        let c: Vec<_> = s.main().commands.iter().map(|c| (c.began, c.ok, c.error.as_deref())).collect();
+        assert_eq!(c, [(Some(1.0), false, Some("Exit code 2\nno rule")), (None, true, None), (None, false, Some("no such file"))]);
+    }
+
+    /// A message starts a finished helper again: what it reports then is what counts.
+    #[test]
+    fn a_helper_that_runs_again_reports_again() {
+        let mut s = Session::from_events(
+            "s",
+            &[
+                ev(1.0, "h1", "agent_start", json!({"label": "lane"})),
+                ev(5.0, "h1", "agent_stop", json!({"result": "3 found", "report": "3 found\nall old"})),
+                ev(9.0, "h1", "agent_start", json!({})),
+            ],
+        );
+        let h = &s.agents["h1"];
+        assert!(h.running() && h.result.is_none() && h.report.is_none());
+        s.apply(&ev(12.0, "h1", "agent_stop", json!({"result": "4 found", "report": "4 found\none new"})));
+        let h = &s.agents["h1"];
+        assert_eq!((h.result.as_deref(), h.report.as_deref(), h.label.as_deref()), (Some("4 found"), Some("4 found\none new"), Some("lane")));
     }
 }

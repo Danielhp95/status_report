@@ -6,6 +6,7 @@
 use crate::model::Session;
 use serde::Serialize;
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -29,6 +30,8 @@ pub struct Artifact {
     pub what: Option<String>,
     pub group: Option<String>,
     pub temporary: bool,
+    /// Handed to the user, or named for them by an agent: not only seen by a hook.
+    pub given: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -221,36 +224,110 @@ fn pictures(paths: Vec<String>, set: String) -> Vec<Value> {
     paths.into_iter().map(|p| event(ArtKind::Picture, basename(&p), p, None, group.clone())).collect()
 }
 
-/// A picture a command names, written this lately, is one it made.
-const JUST_MADE: std::time::Duration = std::time::Duration::from_secs(60);
+/// What a picture can be a picture of: other pictures, videos, pages.
+const SHOWN: &[&str] = &["png", "jpg", "jpeg", "svg", "webp", "gif", "mp4", "webm", "mkv", "mov", "html", "htm", "pdf"];
+/// Commands that name files and make none.
+const ONLY_NAMES: &[&str] = &["ls", "rm", "file", "stat", "du", "wc", "identify", "test", "["];
+/// From a command's end until its hook looks at the files it wrote: the hook's time limit.
+const HOOK_SECS: f64 = 5.0;
+/// How lately a picture was written that a command made, when nothing says how long it ran.
+const JUST_MADE_SECS: f64 = 60.0;
 
-/// The pictures a shell command names and has just written (`magick a.svg out.png`).
-/// One whose name only its script knows is not seen.
-fn pictures_made(cmd: &str, cwd: Option<&str>) -> Vec<Value> {
-    let mut dir = std::path::PathBuf::from(cwd.unwrap_or("/"));
-    let mut found: Vec<String> = Vec::new();
-    for seg in cmd.split(['\n', ';', '|', '&']) {
+/// What a script in quotes comes after: `bash -c '…'`, `nix-shell --run "…"`.
+const RUNS: &[&str] = &["-c", "-lc", "-ic", "--run", "--command", "eval"];
+
+/// The commands of a shell line, or of several: cut where the shell would, in a script in
+/// quotes too, but not in any other quotes. A quote closes with its line at the latest, so
+/// that an apostrophe in a text costs no more than that line.
+fn commands(cmd: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for line in cmd.split('\n') {
+        let (mut from, mut quote, mut escaped) = (0, None, false);
+        let mut scripts: Vec<char> = Vec::new();
+        for (i, c) in line.char_indices() {
+            match (quote, c) {
+                _ if escaped => escaped = false,
+                (Some('"') | None, '\\') => escaped = true,
+                (Some(q), c) if c == q => quote = None,
+                (None, c) if scripts.last() == Some(&c) => {
+                    scripts.pop();
+                }
+                (None, '"' | '\'') => {
+                    if line[..i].split_whitespace().last().is_some_and(|w| RUNS.contains(&w)) { scripts.push(c) } else { quote = Some(c) }
+                }
+                (None, ';' | '|' | '&') => {
+                    out.push(&line[from..i]);
+                    from = i + 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(&line[from..]);
+    }
+    out
+}
+
+/// Whether a command that has just ended after `took` seconds wrote this file.
+fn written(file: &Path, took: Option<f64>) -> bool {
+    let since = std::time::Duration::from_secs_f64(took.map_or(JUST_MADE_SECS, |t| t.max(0.0) + HOOK_SECS));
+    std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|e| e < since)))
+}
+
+/// The pictures a shell command names and has `written` (`magick a.svg out.png`), but for
+/// looks at another project. One whose name only its script knows is not seen.
+fn pictures_made(cmd: &str, cwd: Option<&str>, written: &dyn Fn(&Path) -> bool) -> Vec<Value> {
+    let own = PathBuf::from(cwd.unwrap_or("/"));
+    let mut dir = own.clone();
+    // for each command of the line: whether it can make a file, and the files it shows or makes
+    let mut parts: Vec<(bool, Vec<PathBuf>)> = Vec::new();
+    for seg in commands(cmd) {
         let words: Vec<&str> = seg.split([' ', '\t', '=', '>', '"', '\'', '(', ')', ',']).filter(|w| !w.is_empty()).collect();
         if let ["cd", d, ..] = words.as_slice() {
             dir = dir.join(crate::panel::expand_home(d));
             continue;
         }
-        for w in words.iter().filter(|w| is_picture(w) && !w.contains("://")) {
-            let path = dir.join(crate::panel::expand_home(w));
-            let fresh = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|e| e < JUST_MADE)));
-            let path = path.to_string_lossy().into_owned();
-            if fresh && !found.contains(&path) {
-                found.push(path);
-            }
-        }
+        let files = words.iter().map(|w| w.strip_prefix("file://").unwrap_or(w)).filter(|w| SHOWN.contains(&ext(w).as_str()) && !w.contains("://"));
+        parts.push((!words.first().is_some_and(|w| ONLY_NAMES.contains(w)), files.map(|w| dir.join(crate::panel::expand_home(w))).collect()));
     }
-    let folder = found.first().and_then(|p| std::path::Path::new(p).parent()).map(|d| basename(&d.to_string_lossy())).unwrap_or_default();
+    let (mut made, mut looks): (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
+    for p in parts.iter().flat_map(|(_, files)| files) {
+        if made.contains(p) || looks.contains(p) || !is_picture(&p.to_string_lossy()) || !written(p) {
+            continue;
+        }
+        // the first command that names it and can have made it, and what else that one names
+        let from = parts.iter().find(|(makes, files)| *makes && files.contains(p)).map_or(&[][..], |(_, files)| files);
+        let (seen, from): (Vec<_>, Vec<_>) = from.iter().filter(|f| *f != p).cloned().partition(|f| looks.contains(f));
+        let look = if from.is_empty() { !seen.is_empty() } else { is_look(p, &from, &own) };
+        if look { &mut looks } else { &mut made }.push(p.clone());
+    }
+    let found: Vec<String> = made.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    let folder = made.first().and_then(|p| p.parent()).map(|d| basename(&d.to_string_lossy())).unwrap_or_default();
     pictures(found, format!("pictures in {folder}"))
 }
 
-/// The `artifact` events a finished tool call makes, if any. `git(dir, args)` runs git
-/// (only for a shell command that commits, merges or pushes).
-pub fn from_tool(tool: &str, input: &Value, response: &Value, cwd: Option<&str>, git: &dyn Fn(&str, &[&str]) -> Option<String>) -> Vec<Value> {
+/// A temporary picture made only from what another project has to show is a look at that
+/// project, not something this one (at `own`) made.
+fn is_look(made: &Path, from: &[PathBuf], own: &Path) -> bool {
+    temporary(&made.to_string_lossy()) && !from.is_empty() && from.iter().all(|f| elsewhere(f, own))
+}
+
+fn elsewhere(file: &Path, own: &Path) -> bool {
+    let theirs = file.parent().and_then(project_of);
+    theirs.is_some_and(|t| !file.starts_with(own) && !own.starts_with(&t) && project_of(own) != Some(t))
+}
+
+/// The folder of the git project `dir` is in: the main one, for a linked working copy.
+fn project_of(dir: &Path) -> Option<PathBuf> {
+    let root = dir.ancestors().find(|d| d.join(".git").exists())?;
+    // a linked copy's `.git` is a file that names its place in the main one's
+    let main = std::fs::read_to_string(root.join(".git")).ok().and_then(|t| Some(t.strip_prefix("gitdir:")?.trim().split_once("/.git/worktrees/")?.0.into()));
+    Some(main.unwrap_or_else(|| root.to_path_buf()))
+}
+
+/// The `artifact` events a finished tool call makes, if any. `took` is how long it ran, when
+/// Claude Code says; `git(dir, args)` runs git (only for a shell command that commits, merges
+/// or pushes).
+pub fn from_tool(tool: &str, input: &Value, response: &Value, took: Option<f64>, cwd: Option<&str>, git: &dyn Fn(&str, &[&str]) -> Option<String>) -> Vec<Value> {
     match tool {
         "SendUserFile" => {
             let files: Vec<&str> = input.get("files").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
@@ -276,7 +353,7 @@ pub fn from_tool(tool: &str, input: &Value, response: &Value, cwd: Option<&str>,
         }
         "Bash" => {
             let Some(c) = s(input, "command") else { return Vec::new() };
-            commit(c, cwd, git).into_iter().chain(pictures_made(c, cwd)).collect()
+            commit(c, cwd, git).into_iter().chain(pictures_made(c, cwd, &|p| written(p, took))).collect()
         }
         // pictures sent to a page: the local files
         t if t.ends_with("__upload_asset") => {
@@ -326,6 +403,7 @@ pub fn from_event(ts: f64, agent: &str, d: &Value) -> Option<Artifact> {
         target,
         what: s(d, "what").map(str::to_string),
         group: s(d, "group").map(str::to_string),
+        given: kind == ArtKind::Sent,
     })
 }
 
@@ -352,6 +430,7 @@ pub fn from_post(ts: f64, agent: &str, p: &crate::format::PostedArtifact) -> (Ve
         what,
         group: p.group.clone(),
         temporary: temporary(target),
+        given: true,
     };
     let set = p.group.is_some() && (text.contains('"') || text.split_whitespace().filter(|w| w.contains('=')).count() >= 1);
     if set {
@@ -388,9 +467,11 @@ pub fn add(list: &mut Vec<Artifact>, mut a: Artifact) {
         if a.what.is_none() {
             a.what = old.what;
         }
-        if a.group.is_none() {
+        // a file handed over leaves the set its folder's pictures are in
+        if a.group.is_none() && (old.given || !a.given) {
             a.group = old.group;
         }
+        a.given |= old.given;
     }
     list.push(a);
 }
@@ -427,6 +508,7 @@ pub fn groups(s: &Session) -> Vec<Group> {
                     target: path,
                     what: None,
                     group: Some(id.clone()),
+                    given: true,
                 })
                 .collect();
             out.push(Group { name: id, title: spec.title.clone(), items, pinned: spec.pin });
@@ -456,27 +538,41 @@ mod tests {
         ev(ts, agent, "status", serde_json::to_value(crate::format::parse(text)).unwrap())
     }
 
+    /// What a tool call made, with no word on how long it ran.
+    fn made(tool: &str, input: &Value, response: &Value, cwd: Option<&str>, git: &dyn Fn(&str, &[&str]) -> Option<String>) -> Vec<Value> {
+        from_tool(tool, input, response, None, cwd, git)
+    }
+    fn names(v: &[Value]) -> Vec<String> {
+        v.iter().map(|x| x["name"].as_str().unwrap().to_string()).collect()
+    }
+    fn written(path: &std::path::Path, secs_ago: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "x").unwrap();
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(secs_ago);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+    }
+
     #[test]
     fn sent_files_become_one_group_named_by_caption() {
-        let ev = from_tool("SendUserFile", &json!({"files": ["/tmp/a.png", "/w/b.png"], "caption": "header options"}), &json!(null), Some("/w"), &no_git);
+        let ev = made("SendUserFile", &json!({"files": ["/tmp/a.png", "/w/b.png"], "caption": "header options"}), &json!(null), Some("/w"), &no_git);
         assert_eq!(ev.len(), 2);
         assert_eq!(ev[0]["kind"], "sent");
         assert_eq!(ev[0]["group"], "header options");
         assert_eq!(ev[0]["temporary"], true);
         assert_eq!(ev[1]["temporary"], false);
-        let one = from_tool("SendUserFile", &json!({"files": ["/w/r.pdf"], "caption": "the report"}), &json!(null), Some("/w"), &no_git);
+        let one = made("SendUserFile", &json!({"files": ["/w/r.pdf"], "caption": "the report"}), &json!(null), Some("/w"), &no_git);
         assert_eq!((one[0]["name"].as_str(), one[0]["what"].as_str(), one[0].get("group")), (Some("r.pdf"), Some("the report"), None));
     }
 
     #[test]
     fn a_published_page_keeps_its_link() {
         let resp = json!([{"type":"text","text":"{\"url\":\"https://claude.ai/artifact/abc\",\"title\":\"Sheet density\"}"}]);
-        let ev = from_tool("mcp__claude-artifacts__publish_version", &json!({"title": "Sheet density"}), &resp, None, &no_git);
+        let ev = made("mcp__claude-artifacts__publish_version", &json!({"title": "Sheet density"}), &resp, None, &no_git);
         assert_eq!((ev[0]["kind"].as_str(), ev[0]["target"].as_str()), (Some("page"), Some("https://claude.ai/artifact/abc")));
         assert_eq!(ev[0]["name"], "Sheet density");
         // a republish of files: no title in the input, the slug in the result
         let resp = json!([{"type":"text","text":"{\"authorship_notice\":\"x\",\"slug\":\"29e858c7-03de\",\"url\":\"https://claude.ai/artifact/6B9T\"}"}]);
-        let ev = from_tool("mcp__claude-artifacts__publish_files", &json!({"slug": "29e858c7-03de", "files": []}), &resp, None, &no_git);
+        let ev = made("mcp__claude-artifacts__publish_files", &json!({"slug": "29e858c7-03de", "files": []}), &resp, None, &no_git);
         assert_eq!((ev[0]["target"].as_str(), ev[0]["name"].as_str()), (Some("https://claude.ai/artifact/6B9T"), Some("page 29e858c7")));
     }
 
@@ -494,7 +590,7 @@ mod tests {
             ("/home/u/.claude/projects/p/memory/x.md", None),
             ("/w/skill/SKILL.md", None),
         ] {
-            let ev = from_tool("Write", &json!({"file_path": p}), &json!({}), Some("/w"), &no_git);
+            let ev = made("Write", &json!({"file_path": p}), &json!({}), Some("/w"), &no_git);
             assert_eq!(ev.first().map(|e| e["kind"].as_str().unwrap()), k, "{p}");
         }
     }
@@ -502,13 +598,13 @@ mod tests {
     #[test]
     fn commits_and_merges_only_on_the_main_branch() {
         let git = |_: &str, args: &[&str]| Some(match args[0] { "rev-parse" => "main".into(), _ => "45d97ae\tMerge branch 'size-phone'".into() });
-        let ev = from_tool("Bash", &json!({"command": "git merge size-phone"}), &json!({"stdout": ""}), Some("/w"), &git);
+        let ev = made("Bash", &json!({"command": "git merge size-phone"}), &json!({"stdout": ""}), Some("/w"), &git);
         assert_eq!((ev[0]["kind"].as_str(), ev[0]["target"].as_str()), (Some("merge"), Some("45d97ae")));
         let on_branch = |_: &str, args: &[&str]| Some(if args[0] == "rev-parse" { "fix-x".into() } else { "1\tx".into() });
-        assert!(from_tool("Bash", &json!({"command": "git commit -m x"}), &json!({}), Some("/w"), &on_branch).is_empty());
+        assert!(made("Bash", &json!({"command": "git commit -m x"}), &json!({}), Some("/w"), &on_branch).is_empty());
         // ordinary commands never ask git
         let never = |_: &str, _: &[&str]| -> Option<String> { panic!("asked git") };
-        assert!(from_tool("Bash", &json!({"command": "cargo test && git status"}), &json!({}), Some("/w"), &never).is_empty());
+        assert!(made("Bash", &json!({"command": "cargo test && git status"}), &json!({}), Some("/w"), &never).is_empty());
     }
 
     #[test]
@@ -518,11 +614,11 @@ mod tests {
             seen.borrow_mut().push(dir.to_string());
             Some(if args[0] == "rev-parse" { "main".into() } else { "abc1234\tfix: x".into() })
         };
-        from_tool("Bash", &json!({"command": "cd /repo/wt && git commit -qm x && git push"}), &json!({}), Some("/w"), &git);
-        from_tool("Bash", &json!({"command": "git -C /other merge b"}), &json!({}), Some("/w"), &git);
+        made("Bash", &json!({"command": "cd /repo/wt && git commit -qm x && git push"}), &json!({}), Some("/w"), &git);
+        made("Bash", &json!({"command": "git -C /other merge b"}), &json!({}), Some("/w"), &git);
         assert_eq!(seen.borrow()[0], "/repo/wt");
         assert_eq!(seen.borrow()[2], "/other");
-        let ev = from_tool("Bash", &json!({"command": "git commit -m y && git push origin main"}), &json!({}), Some("/w"), &git);
+        let ev = made("Bash", &json!({"command": "git commit -m y && git push origin main"}), &json!({}), Some("/w"), &git);
         assert_eq!((ev.len(), ev[0]["kind"].as_str(), ev[0]["what"].as_str()), (1, Some("commit"), Some("pushed")));
     }
 
@@ -573,15 +669,100 @@ mod tests {
         }
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
         std::fs::File::options().write(true).open(d.path().join("old.png")).unwrap().set_modified(old).unwrap();
-        let names = |v: &[Value]| v.iter().map(|x| x["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        let up = from_tool("mcp__claude-artifacts__upload_asset", &json!({"slug": "365f17fa-ebab", "files": [{"name": "n", "path": "/s/a.png"}, {"path": "/s/b.png"}, {"path": "/s/x.css"}]}), &Value::Null, None, &no_git);
+        let up = made("mcp__claude-artifacts__upload_asset", &json!({"slug": "365f17fa-ebab", "files": [{"name": "n", "path": "/s/a.png"}, {"path": "/s/b.png"}, {"path": "/s/x.css"}]}), &Value::Null, None, &no_git);
         assert_eq!(names(&up), ["a.png", "b.png"]);
         assert_eq!(up[0]["group"], "uploaded to page 365f17fa");
-        let bash = |c: &str| from_tool("Bash", &json!({"command": c}), &Value::Null, Some(cwd), &no_git);
+        let bash = |c: &str| made("Bash", &json!({"command": c}), &Value::Null, Some(cwd), &no_git);
         // named and new; not one from before, not one that isn't there
         assert_eq!(names(&bash("magick old.png a.png && shot --out=b.png; ls gone.png")), ["a.png", "b.png"]);
         let one = bash("shot > a.png");
         assert_eq!((one.len(), one[0].get("group")), (1, None));
         assert!(bash("python3 draw.py").is_empty());
+    }
+
+    /// A sheet of another project's screenshots, made to look at them, is nothing the
+    /// session made; what it really made stays, whatever it made it from.
+    #[test]
+    fn a_look_at_another_projects_pictures_is_not_recorded() {
+        let d = tempfile::tempdir().unwrap();
+        let at = |p: &str| d.path().join(p);
+        for p in ["other/.git", "mine/.git", "scratch"] {
+            std::fs::create_dir_all(at(p)).unwrap();
+        }
+        for p in ["other/shots/phone.png", "other/shots/card.png", "other/demo.mp4", "mine/docs/own.png", "loose/photo.png"] {
+            written(&at(p), 9000);
+        }
+        // a second working copy of this project, beside it
+        written(&at("copy/shot.png"), 9000);
+        std::fs::write(at("copy/.git"), format!("gitdir: {}\n", at("mine/.git/worktrees/copy").display())).unwrap();
+        let run = |c: &str, out: &[&str]| {
+            for o in out {
+                written(&at("scratch").join(o), 0);
+            }
+            let c = c.replace("@", &format!("{}/", d.path().display()));
+            let made = from_tool("Bash", &json!({"command": format!("cd {}; {c}", at("scratch").display())}), &Value::Null, Some(1.0), at("mine").to_str(), &no_git);
+            names(&made)
+        };
+        // as it happened: two of its screenshots side by side, one made smaller, and then listed
+        let sheets = "ffmpeg -v error -y -i @other/shots/phone.png -i @other/shots/card.png -filter_complex \"[0]scale=-1:1100[a];[1]scale=-1:1100[b];[a][b]hstack\" car1.png; ffmpeg -i @other/shots/card.png -vf scale=1200:-1 car2.png; ls -la car1.png car2.png";
+        assert!(run(sheets, &["car1.png", "car2.png"]).is_empty());
+        for (c, out) in [
+            ("cp @other/shots/card.png a.png", "a.png"),
+            ("montage @other/shots/*.png -tile 4x sheet.png", "sheet.png"),
+            ("for n in phone card; do magick @other/shots/$n.png +append row.png; done", "row.png"),
+            ("ffmpeg -i @other/demo.mp4 -frames 1 frame.png", "frame.png"),
+            ("chrome --headless --screenshot=page.png file://@other/index.html", "page.png"),
+            ("rm -f a.png; cp @other/shots/card.png a.png", "a.png"),
+        ] {
+            assert!(run(c, &[out]).is_empty(), "{c}");
+        }
+        assert!(run("magick @other/shots/card.png a.png && magick a.png -resize 50% b.png", &["a.png", "b.png"]).is_empty(), "a look at a look");
+        for (c, out) in [
+            ("magick @mine/docs/own.png small.png", "small.png"),
+            ("magick @copy/shot.png small.png", "small.png"),
+            ("magick @loose/photo.png crop.png", "crop.png"),
+            ("magick @mine/docs/own.png @other/shots/card.png +append both.png", "both.png"),
+            ("python3 @other/tools/draw.py --out drawn.png", "drawn.png"),
+            ("shot > a.png", "a.png"),
+            ("python3 @other/tools/draw.py; ls -la drawn.png", "drawn.png"),
+            ("omnibin-shell bash -c 'cd @mine; magick docs/own.png @scratch/small.png' 2>&1 | grep -v omnibin", "small.png"),
+            // a quote left open is a word with an apostrophe, and ends with its line
+            ("echo it isn't long\nshot > a.png", "a.png"),
+        ] {
+            assert_eq!(run(c, &[out]), [out], "{c}");
+        }
+        assert_eq!(run("cp @other/shots/card.png a.png; shot > mine.png", &["a.png", "mine.png"]), ["mine.png"], "each command by itself");
+        assert_eq!(run("cp @other/shots/card.png a.png; shot > mine.png; ls a.png mine.png", &["a.png", "mine.png"]), ["mine.png"], "naming the two together says nothing");
+        // saved to last, it is something made
+        let from = [at("other/shots/card.png")];
+        assert!(is_look(std::path::Path::new("/tmp/x/a.png"), &from, &at("mine")));
+        assert!(!is_look(std::path::Path::new("/home/u/site/a.png"), &from, &at("mine")));
+        // with no project of its own, the folder it runs in is its own
+        assert!(!is_look(std::path::Path::new("/tmp/x/a.png"), &from, d.path()));
+    }
+
+    #[test]
+    fn a_line_is_cut_where_its_shell_would_cut_it() {
+        for (line, parts) in [
+            ("a; b && c | d", vec!["a", "b", "", "c", "d"]),
+            (r#"ffmpeg -i x -filter_complex "[0]s[a];[1]s[b]" y; ls"#, vec![r#"ffmpeg -i x -filter_complex "[0]s[a];[1]s[b]" y"#, "ls"]),
+            // a script in quotes is commands too, and ends with them
+            ("omni bash -c 'cd /x; magick a b' 2>&1 | grep z", vec!["omni bash -c 'cd /x", "magick a b' 2>", "1", "grep z"]),
+            (r#"nix-shell --run "ff -f 'p;q' o; cd y"; z"#, vec![r#"nix-shell --run "ff -f 'p;q' o"#, r#"cd y""#, "z"]),
+            ("echo it isn't; b\nc; d", vec!["echo it isn't; b", "c", "d"]),
+            (r#"echo \"a; b"#, vec![r#"echo \"a"#, "b"]),
+        ] {
+            assert_eq!(commands(line).iter().map(|c| c.trim()).collect::<Vec<_>>(), parts, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_picture_is_its_makers_not_whoever_names_it_next() {
+        let d = tempfile::tempdir().unwrap();
+        let run = |c: &str, took: Option<f64>| names(&from_tool("Bash", &json!({"command": c}), &Value::Null, took, d.path().to_str(), &no_git));
+        written(&d.path().join("a.png"), 20);
+        assert!(run("ls -la a.png", Some(0.1)).is_empty(), "written by someone else, 20 s before");
+        assert_eq!(run("sleep 20; shot a.png; sleep 20", Some(40.0)), ["a.png"]);
+        assert_eq!(run("shot a.png", None), ["a.png"], "an older Claude Code doesn't say how long it ran");
     }
 }
