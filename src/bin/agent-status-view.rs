@@ -1,14 +1,20 @@
-//! The live status pane: redraws when the session's files change (inotify), and
-//! while something animates. A click on an artifact opens it, a right-click previews
-//! it, a click on an agent opens its page; `agent_status::keys` lists every key.
+//! The live status pane: redraws when the session's files change (inotify), and as often as
+//! what it shows counts on (`agent_status::rhythm`). A click on an artifact opens it, a
+//! right-click previews it, a click on an agent opens its page; `agent_status::keys` lists
+//! every key.
 
 use agent_status::model::Session;
+use agent_status::gloss::{self, Hit, HitTarget};
+use agent_status::input::{self, Controller, Live, Outcome};
 use agent_status::render::{self, FLASH_SECS, Theme, ViewState};
+use agent_status::rhythm::{Due, Rhythm};
 use agent_status::store::{Store, Tail, now, safe_name};
+use agent_status::viewmodel::{self, ViewModel};
 use notify_debouncer_full::{DebounceEventResult, new_debouncer, notify::RecursiveMode};
-use agent_status::input::{Controller, Live, Outcome};
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{self, DisableFocusChange, EnableFocusChange, Event as TermEvent};
 use ratatui::crossterm::execute;
+use ratatui::text::Line;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -74,6 +80,32 @@ impl Watched {
 
     fn next(&self) -> Option<String> {
         self.meta.get("next").and_then(Value::as_str).filter(|n| safe_name(n) && *n != self.id).map(str::to_string)
+    }
+}
+
+/// The pane as last worked out: what is on screen, and what a click or a key acts on.
+#[derive(Default)]
+struct Drawn {
+    vm: ViewModel,
+    lines: Vec<Line<'static>>,
+    placements: Vec<agent_status::graphics::Placement>,
+    hits: Vec<Hit>,
+    cursor: Option<HitTarget>,
+    /// The window with the keys lies over it: nothing under it answers.
+    covered: bool,
+}
+
+impl Drawn {
+    fn put(&self, buf: &mut Buffer, hostname: &str) {
+        let area = buf.area;
+        for (y, line) in (area.y..area.bottom()).zip(&self.lines) {
+            buf.set_line(area.x, y, line, area.width);
+        }
+        if !self.covered {
+            gloss::mark_cursor(buf, &self.hits, self.cursor);
+            // shift+click opens a file or page through the terminal too (kitty, under tmux)
+            input::link_cells(buf, &self.hits, &|t| input::link_for(&self.vm, t, hostname));
+        }
     }
 }
 
@@ -172,21 +204,20 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     let mut ctl = Controller::new();
     let mut fx = Live { desk: agent_status::open::Desktop::new(), exe: agent_status::cli::sibling("agent-status") };
     let hostname = agent_status::open::hostname();
-    // what the last frame drew: the targets a click or a key acts on
-    let mut last_vm = agent_status::viewmodel::ViewModel::default();
-    let mut hits: Vec<agent_status::gloss::Hit> = Vec::new();
+    let mut last = Drawn::default();
     // where the pane lives, and how pictures reach the terminal from there
     let env = |k: &str| std::env::var(k).ok();
     let host = agent_status::host::Host::detect(&env);
     let mut pictures = agent_status::graphics::detect(&env, &host);
-    let mut placements: Vec<agent_status::graphics::Placement> = Vec::new();
     let mut w = Watched::open(&store, &id);
     let mut scroll = 0usize;
     let mut frame = 0usize;
     let mut last_beat = Instant::now() - Duration::from_secs(10);
     let mut seen_at = w.meta.get("seen_at").and_then(Value::as_f64);
-    let mut dirty = true;
-    let mut last_draw = Instant::now();
+    let mut rhythm = Rhythm { asked: true, ..Default::default() };
+    let (mut last_whole, mut last_draw) = (Instant::now(), Instant::now());
+    // events came in that nobody has looked through for a message left unread
+    let mut news = true;
     let mut last_fs = Instant::now() - Duration::from_secs(10);
     let mut fs_cache: (Option<agent_status::render::WatchTail>, agent_status::show::Counts) = Default::default();
     let mut prefs: Option<String> = None;
@@ -196,7 +227,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     let mut last_ring = Instant::now();
 
     let result = loop {
-        if dirty {
+        if std::mem::take(&mut news) {
             agent_status::inbox::pass_on_ended(&store, &w.session, now());
         }
         if last_ring.elapsed().as_secs_f64() >= agent_status::hooks::RING_AGAIN {
@@ -216,87 +247,102 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
             w = Watched::open(&store, &next);
             seen_at = w.meta.get("seen_at").and_then(Value::as_f64);
             scroll = 0;
-            dirty = true;
+            (rhythm.asked, news) = (true, true);
         }
-        let t = now();
-        let animating = w.session.history.iter().rev().take(8).any(|h| t - h.ts < FLASH_SECS)
-            || w.session.agents.values().filter_map(|a| a.last_activity).any(|a| t - a < 60.0);
-        if dirty || last_draw.elapsed() >= Duration::from_millis(if animating { 100 } else { 1000 }) {
+        if let Ok(due) = rhythm.due(last_whole.elapsed(), last_draw.elapsed()) {
             frame = frame.wrapping_add(1);
-            // the file-system reads (a watched log, a counted glob) at most once a second
-            if last_fs.elapsed() >= Duration::from_secs(1) || dirty {
-                fs_cache = (agent_status::show::watch_for(&w.session, &w.meta, t), agent_status::show::counts(&w.session, &w.meta, t));
-                prefs = agent_status::show::read_prefs();
-                last_fs = Instant::now();
-            }
-            let v = ViewState {
-                now: t,
-                scroll,
-                frame,
-                seen_at,
-                title: w.title.clone(),
-                previous: w.previous.clone(),
-                watch: fs_cache.0.clone(),
-                prefs: prefs.clone(),
-                agent: ctl.page().map(str::to_string),
-                ..Default::default()
-            }
-            .with_counts(fs_cache.1.clone());
-            if let Err(e) = terminal.draw(|f| {
-                let area = f.area();
+            // the classic look has more than a wheel that moves
+            let whole = due == Due::Whole || classic;
+            let mut classic_view = None;
+            if whole {
+                let t = now();
+                // the file-system reads (a watched log, a counted glob) once a second, or for a new post
+                if last_fs.elapsed() >= Duration::from_secs(1) || rhythm.changed {
+                    fs_cache = (agent_status::show::watch_for(&w.session, &w.meta, t), agent_status::show::counts(&w.session, &w.meta, t));
+                    prefs = agent_status::show::read_prefs();
+                    last_fs = Instant::now();
+                }
+                let v = ViewState {
+                    now: t,
+                    scroll,
+                    frame,
+                    seen_at,
+                    title: w.title.clone(),
+                    previous: w.previous.clone(),
+                    watch: fs_cache.0.clone(),
+                    prefs: prefs.clone(),
+                    agent: ctl.page().map(str::to_string),
+                    ..Default::default()
+                }
+                .with_counts(fs_cache.1.clone());
+                let vm = viewmodel::build(&w.session, &v);
+                scroll_len = gloss::since_len(&vm);
+                let at_work = w.session.agents.values().filter_map(|a| a.last_activity).any(|a| t - a < 60.0);
                 if classic {
-                    scroll_len = agent_status::gloss::since_len(&agent_status::viewmodel::build(&w.session, &v));
-                    render::draw(f.buffer_mut(), area, &w.session, &v, &theme);
+                    let flash = w.session.history.iter().rev().take(8).any(|h| t - h.ts < FLASH_SECS);
+                    rhythm = Rhythm { counting: true, wheel: at_work || flash, ..Default::default() };
                     ctl.popped(None);
+                    classic_view = Some(v);
                 } else {
-                    let vm = agent_status::viewmodel::build(&w.session, &v);
-                    scroll_len = agent_status::gloss::since_len(&vm);
                     let ui = ctl.ui(Instant::now());
-                    let fr = agent_status::gloss::frame(&vm, &ui, scroll, frame, area.width as usize, area.height as usize, &theme, pictures.graphics.as_ref());
-                    let buf = f.buffer_mut();
-                    for (i, line) in fr.lines.iter().enumerate() {
-                        buf.set_line(area.x, area.y + i as u16, line, area.width);
-                    }
-                    // under the window with the keys nothing answers
-                    if fr.popup.is_none() {
-                        agent_status::gloss::mark_cursor(buf, &fr.hits, ui.cursor);
-                        // shift+click opens a file or page through the terminal too (kitty, under tmux)
-                        agent_status::input::link_cells(buf, &fr.hits, &|t| agent_status::input::link_for(&vm, t, &hostname));
-                    }
-                    placements = fr.placements;
-                    hits = fr.hits;
+                    let size = match terminal.size() {
+                        Ok(s) => s,
+                        Err(e) => break Err(e),
+                    };
+                    let mut fr = gloss::frame(&vm, &ui, scroll, frame, size.width as usize, size.height as usize, &theme, pictures.graphics.as_ref());
+                    let awaited = vm.refresh.is_some() || vm.message.is_some() || vm.agents.iter().any(|a| a.message.is_some());
+                    let said = ui.focused || ui.footer.is_some() || ui.notice.is_some();
+                    rhythm = Rhythm {
+                        counting: at_work || said || awaited || fs_cache.0.is_some() || !fs_cache.1.is_empty(),
+                        wheel: gloss::spin(&mut fr.lines, frame),
+                        ..Default::default()
+                    };
                     ctl.drew(fr.page);
                     ctl.popped(fr.popup);
-                    last_vm = vm;
+                    last = Drawn { vm, lines: fr.lines, placements: fr.placements, hits: fr.hits, cursor: ui.cursor, covered: fr.popup.is_some() };
                 }
-            }) {
+                last_whole = Instant::now();
+            } else {
+                gloss::spin(&mut last.lines, frame);
+            }
+            let drawn = terminal.draw(|f| {
+                let area = f.area();
+                match &classic_view {
+                    Some(v) => render::draw(f.buffer_mut(), area, &w.session, v, &theme),
+                    None => last.put(f.buffer_mut(), &hostname),
+                }
+            });
+            if let Err(e) = drawn {
                 break Err(e);
             }
-            pictures.sink.frame(&placements);
-            dirty = false;
+            if whole {
+                pictures.sink.frame(&last.placements);
+            }
             last_draw = Instant::now();
         }
-        let timeout = if animating { Duration::from_millis(100) } else { Duration::from_millis(1000) };
+        // until something is due, but the polls below are due every second
+        let timeout = rhythm.due(last_whole.elapsed(), last_draw.elapsed()).err().unwrap_or_default().min(Duration::from_secs(1));
         match rx.recv_timeout(timeout) {
             Ok(Msg::Files) => {
                 while let Ok(Msg::Files) = rx.try_recv() {}
-                dirty |= w.update();
+                news |= w.update();
+                rhythm.changed |= news;
             }
             Ok(Msg::Term(ev @ (TermEvent::Key(_) | TermEvent::Mouse(_) | TermEvent::FocusLost))) => {
                 if ev == TermEvent::FocusLost && ctl.ui(Instant::now()).focused {
                     // what was new stayed marked while the user looked
                     seen_at = Some(seen(&store, &w.id));
                 }
-                match ctl.handle(&ev, &last_vm, &hits, Instant::now(), &mut fx) {
+                match ctl.handle(&ev, &last.vm, &last.hits, Instant::now(), &mut fx) {
                     Outcome::Quit => break Ok(()),
                     Outcome::Scroll(n) => {
                         // since you looked, then the older rows and the earlier conversation's
                         scroll = agent_status::gloss::since_scroll(scroll, n, scroll_len);
-                        dirty = true;
+                        rhythm.asked = true;
                     }
                     Outcome::Top => {
                         scroll = 0;
-                        dirty = true;
+                        rhythm.asked = true;
                     }
                     Outcome::Refresh => {
                         let cur = w.id.clone();
@@ -304,31 +350,32 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                         if let Err(why) = agent_status::refresh::press(&store, &w.session, ctl.page(), now()) {
                             ctl.notice(why, Instant::now());
                         }
-                        dirty = true;
+                        rhythm.asked = true;
                     }
-                    Outcome::Redraw => dirty = true,
+                    Outcome::Redraw => rhythm.asked = true,
                     Outcome::Nothing => {}
                 }
             }
             Ok(Msg::Term(TermEvent::FocusGained)) => {
-                ctl.handle(&TermEvent::FocusGained, &last_vm, &hits, Instant::now(), &mut fx);
+                ctl.handle(&TermEvent::FocusGained, &last.vm, &last.hits, Instant::now(), &mut fx);
                 // another terminal window may be showing this pane now: send the pictures again
                 pictures.sink.forget();
                 // on record in case the pane is closed from here; drawn as seen once it is left
                 seen(&store, &w.id);
-                dirty = true;
+                rhythm.asked = true;
             }
             Ok(Msg::Term(TermEvent::Resize(..))) => {
                 // the cell size may have changed (font size, another client)
                 pictures.sink.forget();
                 pictures = agent_status::graphics::detect(&env, &host);
-                dirty = true;
+                rhythm.asked = true;
             }
             Ok(Msg::Term(_)) => {}
             // a safety net for missed inotify events, once a second
             Err(RecvTimeoutError::Timeout) if last_poll.elapsed() >= Duration::from_secs(1) => {
                 last_poll = Instant::now();
-                dirty |= w.update();
+                news |= w.update();
+                rhythm.changed |= news;
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break Ok(()),

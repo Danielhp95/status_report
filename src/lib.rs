@@ -25,6 +25,7 @@ pub mod panel;
 pub mod preview;
 pub mod refresh;
 pub mod render;
+pub mod rhythm;
 pub mod show;
 pub mod store;
 pub mod viewmodel;

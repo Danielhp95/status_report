@@ -312,6 +312,15 @@ fn step_lines(lead: Span<'static>, r: &crate::viewmodel::StepRow, width: usize, 
         .collect()
 }
 
+/// Turn the header's wheel in lines drawn before, if it is there: all of a frame that changes
+/// between two seconds.
+pub fn spin(lines: &mut [Line<'static>], frame: usize) -> bool {
+    let Some(pill) = lines.first_mut().and_then(|l| l.spans.first_mut()) else { return false };
+    let Some(icon) = SPINNER.iter().find(|s| pill.content.strip_prefix(' ').is_some_and(|p| p.starts_with(**s))) else { return false };
+    pill.content = pill.content.replacen(icon, SPINNER[frame % SPINNER.len()], 1).into();
+    true
+}
+
 fn header(vm: &ViewModel, frame: usize, width: usize, t: &Theme) -> Block {
     let h = &vm.header;
     let (icon, word, bg) = match h.state.as_str() {
@@ -2159,6 +2168,29 @@ mod tests {
             let steps = text.iter().position(|l| l.starts_with("▌ EARLIER STEPS")).map_or(0..0, |r| r + 1..text.len());
             assert!(rows.iter().filter(|r| !steps.contains(r)).copied().eq(top..=end), "{height}: {rows:?} {text:#?}");
         }
+    }
+
+    /// Between two frames only the wheel turns: the kept lines are then what a new frame
+    /// would be.
+    #[test]
+    fn the_wheel_turns_in_the_lines_it_was_drawn_in() {
+        let mut vm = busy();
+        (vm.header.state, vm.header.alive) = ("working".into(), true);
+        let at = |vm: &ViewModel, ui: &Ui, n: usize| frame(vm, ui, 0, n, 100, 40, &Theme::default(), &TextOnly).lines;
+        for ui in [Ui::default(), Ui { help: Some(0), ..Default::default() }] {
+            let mut kept = at(&vm, &ui, 0);
+            for n in [1, 7, 10, 23] {
+                assert!(spin(&mut kept, n));
+                assert_eq!(kept, at(&vm, &ui, n), "{n}");
+            }
+        }
+        // no wheel: nothing to turn, whatever stands there
+        for (state, alive) in [("working", false), ("done", true), ("your_turn", true)] {
+            (vm.header.state, vm.header.alive) = (state.into(), alive);
+            let mut kept = at(&vm, &Ui::default(), 0);
+            assert!(!spin(&mut kept, 3) && kept == at(&vm, &Ui::default(), 0), "{state}");
+        }
+        assert!(!spin(&mut [], 1));
     }
 
     /// The blank line under the header says how to list the keys, while they work, and takes
