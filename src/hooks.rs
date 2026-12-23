@@ -237,7 +237,7 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
             let _ = store.append(session, agent, "agent_stop", Value::Object(data), Some(ctx.now));
         }
         "Stop" => {
-            if let Some(said) = from_the_pane(store, session, agent, ctx.now) {
+            if let Some(said) = from_the_pane(store, session, agent, false, ctx.now) {
                 return Some(added(event, &said));
             }
             let _ = store.append(session, agent, "turn_end", json!({}), Some(ctx.now));
@@ -252,7 +252,7 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
         "UserPromptSubmit" => {
             let data = if s(payload, "prompt").is_some_and(not_the_user) { json!({"auto": true}) } else { json!({}) };
             let _ = store.append(session, agent, "prompt", data, Some(ctx.now));
-            return from_the_pane(store, session, agent, ctx.now)
+            return from_the_pane(store, session, agent, false, ctx.now)
                 .or_else(|| pending_ask(store, session, agent, &meta, ctx.now).map(str::to_string))
                 .or_else(|| drift_request(session, agent, &meta, ctx, crate::drift::Moment::Prompt))
                 .map(|text| added(event, &text));
@@ -354,15 +354,16 @@ fn post_tool(session: &str, agent: &str, payload: &Value, meta: &Map<String, Val
         }
     }
     // handing back ends a helper's run: a note given with that call is never read
-    let said = (tool != "SubagentHandback").then(|| from_the_pane(store, session, agent, ctx.now)).flatten();
+    let said = (tool != "SubagentHandback").then(|| from_the_pane(store, session, agent, false, ctx.now)).flatten();
     said.or_else(|| pending_ask(store, session, agent, meta, ctx.now).map(str::to_string))
         .or_else(|| drift_request(session, agent, meta, ctx, crate::drift::Moment::Step))
         .map(|text| added(event, &text))
 }
 
-/// What the user sent this agent from the pane: their words, then `r`'s request for its status.
-fn from_the_pane(store: &Store, session: &str, agent: &str, now: f64) -> Option<String> {
-    let said = [crate::inbox::take(store, session, agent, now), crate::refresh::take(store, session, agent, now)];
+/// What the user sent this agent from the pane: their words, then `r`'s request for its
+/// status. `woke`: it starts a turn.
+fn from_the_pane(store: &Store, session: &str, agent: &str, woke: bool, now: f64) -> Option<String> {
+    let said = [crate::inbox::take(store, session, agent, now), crate::refresh::take(store, session, agent, woke, now)];
     said.into_iter().flatten().reduce(|a, b| format!("{a}\n\n{b}"))
 }
 
@@ -396,10 +397,14 @@ fn hold(session: &str, agent: &str, payload: &Value, ctx: &Ctx) -> Option<String
         return None;
     }
     let pref = crate::show::turn_end_pref(ctx.env);
-    if pref == TurnEnd::Never || !store.claim(session, "held_at", ctx.now, HOLD_CLAIM) {
+    if pref == TurnEnd::Never {
         return None;
     }
     let (s, _) = crate::model::Session::from_log(session, store.events_path(session)?);
+    // one that `r` started was for the post it has just made
+    if s.ran_for_status() || !store.claim(session, "held_at", ctx.now, HOLD_CLAIM) {
+        return None;
+    }
     match crate::drift::detect(&s, agent, ctx.now, crate::drift::Moment::TurnEnd) {
         Some(r) => {
             let _ = store.update_meta(session, obj(&[("drift_at_main", json!(ctx.now))]));
@@ -459,7 +464,7 @@ pub fn wake(payload: &Value, ctx: &Ctx) -> Option<String> {
         return None;
     }
     // no view_alive check: the view may still be starting
-    from_the_pane(ctx.store, session, crate::model::MAIN, ctx.now).or_else(|| claim_ask(ctx.store, session, ctx.now).map(str::to_string))
+    from_the_pane(ctx.store, session, crate::model::MAIN, true, ctx.now).or_else(|| claim_ask(ctx.store, session, ctx.now).map(str::to_string))
 }
 
 /// The main agent is in a turn and did something lately. An interrupted turn logs no end,
@@ -1142,6 +1147,42 @@ mod tests {
         assert!(!kinds(&t).contains(&"main:turn_end".to_string()), "not over yet");
         assert_eq!(end(105.0), None);
         assert!(kinds(&t).contains(&"main:turn_end".to_string()));
+    }
+
+    /// The post it asks for is the one answer: the turn that `r` started is not held for
+    /// another.
+    #[test]
+    fn a_turn_that_r_started_ends_with_its_post() {
+        let now = crate::store::now();
+        let woken = || {
+            let t = t();
+            let file = ask_file(&t.store, "s1").unwrap();
+            run(&t, "UserPromptSubmit", now - 90.0, json!({"prompt": "hi"}));
+            run(&t, "Stop", now - 80.0, json!({"stop_hook_active": true}));
+            let s = Session::from_events("s1", &t.store.read_events("s1"));
+            assert_eq!(crate::refresh::press(&t.store, &s, None, now), Ok(1));
+            let said = wake(&json!({"session_id": "s1", "file_path": file, "event": "change"}), &Ctx { store: &t.store, env: &env, now: now + 0.5 }).unwrap();
+            run(&t, "UserPromptSubmit", now + 0.6, json!({"prompt": said}));
+            t.store.touch_heartbeat("s1");
+            t
+        };
+        let post = |t: &T, at: f64| {
+            t.store.append("s1", "main", "status", json!({"set": {"goal": "g", "doing": "still x"}}), Some(at)).unwrap();
+            t.store.update_meta("s1", obj(&[("last_post_main", json!(at))])).unwrap();
+        };
+        let end = |t: &T, at: f64| run(t, "Stop", at, json!({}));
+        let t = woken();
+        post(&t, now + 2.0);
+        assert_eq!(end(&t, now + 3.0), None);
+        // the next turn is held as ever
+        run(&t, "UserPromptSubmit", now + 10.0, json!({"prompt": "go on"}));
+        assert!(end(&t, now + 20.0).is_some());
+        // so is one that has not posted, and one the user has joined
+        assert!(end(&woken(), now + 3.0).is_some());
+        let t = woken();
+        run(&t, "UserPromptSubmit", now + 1.0, json!({"prompt": "and fix the tests"}));
+        post(&t, now + 2.0);
+        assert!(end(&t, now + 300.0).is_some());
     }
 
     #[test]

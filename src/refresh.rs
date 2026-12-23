@@ -78,8 +78,9 @@ pub fn press(store: &Store, s: &Session, only: Option<&str>, now: f64) -> Result
 }
 
 /// The request that waits for `agent`, for its hook to hand over; nothing when it posted
-/// since, or nobody waits any more. Of several hooks at once, one gets it.
-pub fn take(store: &Store, session: &str, agent: &str, now: f64) -> Option<String> {
+/// since, or nobody waits any more. Of several hooks at once, one gets it. `woke`: it starts
+/// a turn of the main agent, which was idle.
+pub fn take(store: &Store, session: &str, agent: &str, woke: bool, now: f64) -> Option<String> {
     let file = file(store, session, agent)?;
     let asked: Option<f64> = std::fs::read_to_string(&file).ok()?.trim().parse().ok();
     std::fs::remove_file(&file).ok()?;
@@ -87,7 +88,7 @@ pub fn take(store: &Store, session: &str, agent: &str, now: f64) -> Option<Strin
     if asked.is_none_or(|at| now - at >= ASKED_SECS || posted.is_some_and(|p| p > at)) {
         return None;
     }
-    let _ = store.append(session, agent, "refresh_read", json!({}), Some(now));
+    let _ = store.append(session, agent, "refresh_read", if woke { json!({"woke": true}) } else { json!({}) }, Some(now));
     // the pane's own request about a stale line can wait
     let _ = store.update_meta(session, Map::from_iter([(format!("drift_at_{agent}"), json!(now))]));
     Some(words(agent == MAIN))
@@ -118,6 +119,10 @@ mod tests {
     use crate::model::{MAIN, Session};
     use crate::store::Store;
     use serde_json::{Map, Value, json};
+
+    fn take(store: &Store, session: &str, agent: &str, now: f64) -> Option<String> {
+        super::take(store, session, agent, false, now)
+    }
 
     /// The main agent, two helpers at work and one that has finished; last posts long ago.
     fn at_work() -> (tempfile::TempDir, Store) {

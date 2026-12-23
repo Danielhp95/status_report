@@ -220,6 +220,8 @@ pub struct Session {
     pub last_prompt: Option<f64>,
     /// The last turn that began without the user: a helper's finished notice, the pane's request.
     pub last_wake: Option<f64>,
+    /// When the last turn began, if the user's `r` alone began it.
+    pub for_status: Option<f64>,
     /// The main agent's last turn end; the agent is idle when it's after the last prompt.
     pub last_turn_end: Option<f64>,
     pub first_ts: Option<f64>,
@@ -311,9 +313,14 @@ impl Session {
             "prompt" => {
                 // not the user's words: it starts a turn, and answers and reads nothing
                 if e.data.get("auto").and_then(Value::as_bool).unwrap_or(false) {
+                    // in a turn that `r` began it is `r`'s own request
+                    if self.idle() {
+                        self.for_status = None;
+                    }
                     self.last_wake = Some(ts);
                 } else {
                     self.last_prompt = Some(ts);
+                    self.for_status = None;
                 }
                 // a command still "running" from the last turn was interrupted or denied
                 if let Some(m) = self.agents.get_mut(MAIN) {
@@ -511,6 +518,7 @@ impl Session {
                 // the user's words, as a prompt is: they start the main agent's turn
                 if m.to == MAIN {
                     self.last_prompt = Some(ts);
+                    self.for_status = None;
                 }
             }
             "refresh" => {
@@ -527,6 +535,10 @@ impl Session {
             "refresh_read" => {
                 if let Some(q) = self.agents.get_mut(agent_id).and_then(|a| a.asked.as_mut()) {
                     q.told = Some(ts);
+                }
+                // with the user's words in the same note, the turn is theirs
+                if e.data.get("woke").and_then(Value::as_bool).unwrap_or(false) && self.last_prompt != Some(ts) {
+                    (self.last_wake, self.for_status) = (Some(ts), Some(ts));
                 }
             }
             "turn_end" if agent_id == MAIN => {
@@ -786,6 +798,14 @@ impl Session {
     /// The main agent finished its turn and waits for the user's next prompt.
     pub fn idle(&self) -> bool {
         self.last_turn_end.is_some_and(|t| [self.last_prompt, self.last_wake].into_iter().flatten().all(|p| t >= p))
+    }
+
+    /// The last turn was only for a fresh status: `r` began it, the main agent posted, and
+    /// did nothing after that.
+    pub fn ran_for_status(&self) -> bool {
+        let m = self.main();
+        let posted = self.for_status.and_then(|t| m.last_post.filter(|p| *p > t));
+        posted.is_some_and(|p| m.commands.back().is_none_or(|c| c.ts <= p))
     }
 
     /// When the user last engaged: their last prompt, or the view gaining focus.
