@@ -36,6 +36,8 @@ pub struct ViewModel {
     pub latest: Option<Cmd>,
     /// The main agent's last steps, newest first, while its turn runs.
     pub steps: Vec<StepRow>,
+    /// Those before them; once the turn is over, the last ones too.
+    pub earlier: Vec<StepRow>,
     /// How long it has said it is doing this, and how many steps it took meanwhile.
     pub doing_s: Option<f64>,
     pub doing_steps: usize,
@@ -883,8 +885,9 @@ fn counted_out_of(p: format::Progress) -> Option<Progress> {
     Some(Progress { done, total: Some(total), unit: p.unit, frac: Some((done / total).clamp(0.0, 1.0)), ..Default::default() })
 }
 
-/// Steps kept for an agent's row.
+/// Steps kept for an agent's row, and of the main agent's for the rows that nothing needs.
 const STEPS: usize = 5;
+const EARLIER: usize = 60;
 
 /// The tool and the file of a step that reads or edits one.
 fn file_of(c: &crate::model::Command) -> Option<(&str, &str)> {
@@ -908,7 +911,7 @@ fn counted(tool: &str, names: &[(&str, usize)]) -> String {
 /// An agent's last steps, newest first: those running for 2 s or more (most take less than
 /// one), then the finished ones. Files read or edited one after the other are one step, as is
 /// the same step again; a tool that says nothing but its name is left out.
-fn steps_of(a: &Agent, now: f64) -> Vec<StepRow> {
+fn steps_of(a: &Agent, most: usize, now: f64) -> Vec<StepRow> {
     let said = a.doing_since.unwrap_or(f64::NEG_INFINITY);
     let mut out: Vec<StepRow> = a
         .running_cmds
@@ -929,7 +932,7 @@ fn steps_of(a: &Agent, now: f64) -> Vec<StepRow> {
             && group.0 == tool
             && (!tool.is_empty() || group.1[0].0 == what);
         if !same {
-            if out.len() >= STEPS {
+            if out.len() >= most {
                 break;
             }
             group = (tool, Vec::new());
@@ -940,7 +943,7 @@ fn steps_of(a: &Agent, now: f64) -> Vec<StepRow> {
             r.text = counted(group.0, &group.1);
         }
     }
-    out.truncate(STEPS);
+    out.truncate(most);
     out
 }
 
@@ -1401,7 +1404,7 @@ fn pane(s: &Session, v: &ViewState) -> ViewModel {
                 result: a.stopped.and_then(|_| crate::fresh::result_of(a)),
                 new: a.stopped.is_some_and(|t| seen.is_none_or(|x| t > x)),
                 doing: a.text("doing").filter(|_| a.running()).map(str::to_string),
-                steps: if a.running() { steps_of(a, now) } else { Vec::new() },
+                steps: if a.running() { steps_of(a, STEPS, now) } else { Vec::new() },
                 message: None,
                 asked: None,
             }
@@ -1460,6 +1463,7 @@ fn pane(s: &Session, v: &ViewState) -> ViewModel {
         })
         .collect();
 
+    let mut steps = steps_of(m, STEPS + EARLIER, now);
     ViewModel {
         v: VERSION,
         now,
@@ -1471,7 +1475,8 @@ fn pane(s: &Session, v: &ViewState) -> ViewModel {
         doing,
         running,
         latest,
-        steps: if at_work { steps_of(m, now) } else { Vec::new() },
+        earlier: steps.split_off(if at_work { STEPS.min(steps.len()) } else { 0 }),
+        steps,
         doing_s: since.map(|t| (now - t).max(0.0)),
         doing_steps: since.map_or(0, |t| m.commands.iter().filter(|c| c.ts > t).count()),
         // why it did what the plan has since moved past is no news

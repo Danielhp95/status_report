@@ -22,6 +22,8 @@ pub(super) struct Spare<'a> {
     steps: bool,
     /// The set whose pictures it drew.
     pub(super) drew: Option<usize>,
+    /// The rows free at the pane's foot, while a column is filled.
+    pub(super) foot: usize,
 }
 
 /// The pictures worth showing there, first the one being worked on; a set that the user
@@ -37,7 +39,7 @@ impl<'a> Spare<'a> {
         let drawable = |p: &Picture| cx.gfx.draw(p, "spare", 1, 1).is_some();
         let one = |&(g, k): &(usize, Option<usize>)| vm.artifacts[g].items[k.unwrap_or(0)].picture.as_ref();
         let pictures = pictures(vm, cx.ui).filter(|p| shows("picture") && !drawn_open(&vm.artifacts[p.0], p.0, cx) && one(p).is_some_and(drawable)).collect();
-        Spare { vm, cx, pictures, bars: shows("bars"), steps: shows("spare"), drew: None }
+        Spare { vm, cx, pictures, bars: shows("bars"), steps: shows("spare"), drew: None, foot: 0 }
     }
 
     /// As much of it as `rows` rows of `width` cells hold: a picture, the largest that leaves
@@ -180,19 +182,22 @@ impl<'a> Spare<'a> {
         Some((section("HOW FAR EACH HELPER IS", "", body, width, t), hits))
     }
 
-    /// The last steps of all that are at work, but for those whose own row shows them.
+    /// The steps that no other row shows: the main agent's and those of the helpers at work,
+    /// after what the card and their own rows have of them.
     fn steps(&self, width: usize, rows: usize) -> Option<Rows> {
         let t = self.cx.t;
+        let (main, helper) = (self.cx.steps.main, self.cx.steps.helper);
+        let at_work = || self.vm.agents.iter().filter(|a| a.running);
         let mut all: Vec<(&str, &str, &StepRow)> = Vec::new();
-        if self.cx.steps.main == 0 {
-            all.extend(self.vm.steps.iter().map(|s| (crate::model::MAIN, "", s)));
-        }
-        if self.cx.steps.helper == 0 {
-            all.extend(self.vm.agents.iter().filter(|a| a.running).flat_map(|a| a.steps.iter().map(|s| (a.id.as_str(), a.name.as_str(), s))));
-        }
+        all.extend(self.vm.steps.iter().skip(main).chain(&self.vm.earlier).map(|s| (crate::model::MAIN, "", s)));
+        all.extend(at_work().flat_map(|a| a.steps.iter().skip(helper).map(|s| (a.id.as_str(), a.name.as_str(), s))));
         // one that runs is there in its agent's row already
         all.retain(|s| s.2.state != "running");
         if !self.steps || all.is_empty() || rows < 3 {
+            return None;
+        }
+        // cut here, it is better off at the foot, if nothing else wants that
+        if all.len() >= rows && self.foot > rows && self.pictures.is_empty() {
             return None;
         }
         all.sort_by(|a, b| a.2.age_s.total_cmp(&b.2.age_s));
@@ -203,8 +208,11 @@ impl<'a> Spare<'a> {
             flush(vec![Span::styled(glyph, gs), Span::styled(who, st(t.dim)), Span::styled(clean(&s.text), st(t.fg))], vec![Span::styled(format!("{:>4} ago", ago(s.age_s)), st(t.dim))], iw)
         };
         let shown = &all[..all.len().min(rows - 1)];
+        // each goes on from steps that are drawn above
+        let goes_on = |id: &str| if id == crate::model::MAIN { main > 0 && !self.vm.steps.is_empty() } else { helper > 0 };
+        let title = if shown.iter().all(|s| goes_on(s.0)) { "EARLIER STEPS" } else { "LATEST STEPS" };
         let hits = shown.iter().enumerate().filter_map(|(r, s)| Some((r + 1, 0..width, self.agent(s.0)?))).collect();
-        Some((section("LATEST STEPS", "", shown.iter().map(line).collect(), width, t), hits))
+        Some((section(title, "", shown.iter().map(line).collect(), width, t), hits))
     }
 }
 
@@ -480,6 +488,57 @@ mod tests {
         }
         let keys = |f: &Frame| f.hits.iter().filter(|h| !h.again).cloned().collect::<Vec<Hit>>();
         assert_eq!(keys(&f), keys(&bare));
+    }
+
+    /// Beside a column that goes on past the pane's end, only the rows on screen are free: a
+    /// picture put in the others is cut, which nothing drawn unasked may be.
+    #[test]
+    fn beside_a_column_longer_than_the_pane_only_rows_on_screen_are_free() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let [icon, map, sheet] = ["icon", "map", "sheet"].map(|n| png(dir.path(), &format!("{n}.png"), 900, 700));
+        let evs = [&crew(4)[..], &[post(995.0, MAIN, &format!("panel a: image {icon}\npanel b: image {map}")), picture(996.0, MAIN, &sheet)]].concat();
+        let vm = at(&evs);
+        let mut drawn = 0;
+        for h in 24..90 {
+            let (t, f) = draw(&vm, 211, h);
+            if t.iter().any(|l| l.contains("LATEST PICTURE")) {
+                assert!(f.placements.iter().any(|p| p.path == sheet), "{h}: {t:#?}");
+                drawn += 1;
+            }
+        }
+        assert!(drawn > 20, "{drawn}");
+    }
+
+    /// A session with no helpers and no pictures: its earlier steps go on where the card's end.
+    #[test]
+    fn a_session_alone_fills_its_pane_with_its_steps() {
+        let mut evs = vec![ev(0.0, MAIN, "prompt", json!({})), post(1.0, MAIN, "goal: Ship it\ndoing: Two lanes at once\nnext: merge them\nplan:\n- [x] Map\n- [>] Search\n- [ ] Merge")];
+        evs.extend((0..14).map(|i| ev(500.0 + 30.0 * i as f64, MAIN, "command", json!({"id": format!("q{i}"), "tool": "Bash", "summary": format!("Step {i} of it"), "ok": i != 3}))));
+        let steps = |t: &[String]| t.iter().filter_map(|l| l.split("Step ").nth(1)?.split(' ').next()?.parse::<usize>().ok()).collect::<Vec<_>>();
+        let (t, _) = draw(&at(&evs), 100, 44);
+        assert_eq!(steps(&t), (0..14).rev().collect::<Vec<_>>(), "each once, newest first: {t:#?}");
+        let title = row(&t, "▌ EARLIER STEPS");
+        assert!(row(&t, "Step 9 of it") < title && t[title + 1].contains("✓ Step 8 of it") && t[title + 1].contains("4m ago"), "{t:#?}");
+        assert!(t[title + 6].contains("✗ Step 3 of it"), "{t:#?}");
+        // as many as there are rows for, the newest of them
+        let (t, _) = draw(&at(&evs), 100, 28);
+        assert_eq!(steps(&t), (14 - steps(&t).len()..14).rev().collect::<Vec<_>>(), "{t:#?}");
+        // in a wide pane, whole at the foot sooner than cut in the gap beside the card
+        let (t, _) = draw(&at(&evs), 200, 44);
+        assert_eq!((steps(&t), t.concat().matches("EARLIER STEPS").count()), ((0..14).rev().collect::<Vec<_>>(), 1), "{t:#?}");
+        // and in the gap where there is no foot
+        let (t, _) = draw(&at(&evs), 200, 17);
+        assert!(steps(&t).len() > 5, "{t:#?}");
+        // the turn is over: the card has none, so they begin here
+        evs.push(ev(950.0, MAIN, "turn_end", json!({})));
+        let (t, _) = draw(&at(&evs), 100, 44);
+        assert_eq!(steps(&t), (0..14).rev().collect::<Vec<_>>(), "{t:#?}");
+        assert!(t[row(&t, "▌ LATEST STEPS") + 1].contains("Step 13 of it"), "{t:#?}");
+        // a long day's, too: a tall pane is full
+        evs.pop();
+        evs.extend((0..300).map(|i| ev(920.0 + 0.1 * i as f64, MAIN, "command", json!({"id": format!("r{i}"), "tool": "Bash", "summary": format!("Step {} of it", 14 + i), "ok": true}))));
+        let (t, _) = draw(&at(&evs), 100, 70);
+        assert!(t.iter().rev().take(20).all(|l| l.contains("Step ")), "{t:#?}");
     }
 
     /// One that may be another project's is listed, and not drawn: neither here nor by a set

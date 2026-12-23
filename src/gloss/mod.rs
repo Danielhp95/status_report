@@ -1262,7 +1262,16 @@ fn shrink(blocks: &mut [Block], height: usize, t: &Theme) {
 fn fitted(mut blocks: Vec<Block>, mut placements: Vec<Placement>, width: usize, cx: &Cx, spare: &mut spare::Spare) -> Frame {
     let (height, t, gfx) = (cx.height, cx.t, cx.gfx);
     shrink(&mut blocks, height, t);
-    for b in blocks.iter_mut().filter(|b| !b.cols.is_empty() && !b.lines.is_empty()) {
+    let foot = height.saturating_sub(blocks.iter().map(|b| b.lines.len()).sum::<usize>() + 1);
+    spare.foot = foot;
+    let mut left = height;
+    for b in blocks.iter_mut() {
+        // the rows of it that are on screen
+        let seen = left.min(b.lines.len());
+        left -= seen;
+        if b.cols.is_empty() || b.lines.is_empty() {
+            continue;
+        }
         let blank = usize::from(b.lines.last().is_some_and(|l| line_width(l) == 0));
         let rows = b.lines.len() - blank;
         let mut drawn: Vec<Rows> = b.cols.iter().map(|c| c.drawn(rows, t)).collect();
@@ -1270,7 +1279,7 @@ fn fitted(mut blocks: Vec<Block>, mut placements: Vec<Placement>, width: usize, 
         for (c, (lines, _)) in b.cols.iter().zip(&mut drawn) {
             // a blank row under what the column has
             let at = lines.len() + 1;
-            let (more, hits) = spare.fill(c.width, rows.saturating_sub(at), &mut placements);
+            let (more, hits) = spare.fill(c.width, rows.min(seen).saturating_sub(at), &mut placements);
             if !more.is_empty() {
                 lines.push(Line::default());
                 lines.extend(more);
@@ -1281,8 +1290,8 @@ fn fitted(mut blocks: Vec<Block>, mut placements: Vec<Placement>, width: usize, 
         (b.lines, b.hits) = beside(&b.cols, drawn);
         b.lines.resize(rows + blank, Line::default());
     }
-    let used: usize = blocks.iter().map(|b| b.lines.len()).sum();
-    let (more, hits) = spare.fill(width, height.saturating_sub(used + 1), &mut placements);
+    spare.foot = 0;
+    let (more, hits) = spare.fill(width, foot, &mut placements);
     if !more.is_empty() {
         let hits = hits.into_iter().map(|(r, c, h)| (r + 1, c, h)).collect();
         blocks.push(Block { lines: [vec![Line::default()], more].concat(), spare: hits, ..Default::default() });
@@ -2146,7 +2155,9 @@ mod tests {
             let rows: Vec<usize> = f.hits.iter().filter(|h| h.target == HitTarget::Agent(0)).map(|h| h.row as usize).collect();
             let top = text.iter().position(|l| l.starts_with("╭─ now")).unwrap();
             let end = top + text[top..].iter().position(|l| l.starts_with('╰')).unwrap();
-            assert_eq!(rows, (top..=end).collect::<Vec<_>>(), "{height}: {text:#?}");
+            // and its earlier steps, where free rows show them
+            let steps = text.iter().position(|l| l.starts_with("▌ EARLIER STEPS")).map_or(0..0, |r| r + 1..text.len());
+            assert!(rows.iter().filter(|r| !steps.contains(r)).copied().eq(top..=end), "{height}: {rows:?} {text:#?}");
         }
     }
 
