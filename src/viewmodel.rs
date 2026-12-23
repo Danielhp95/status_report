@@ -104,7 +104,7 @@ pub struct RefreshRow {
 pub struct OpenRow {
     pub id: String,
     pub name: String,
-    /// busy | waiting | told | asleep | unheard
+    /// busy | waiting | told | asleep
     pub state: String,
     /// The same, in words.
     pub says: String,
@@ -198,7 +198,7 @@ impl ViewModel {
 pub struct MessageRow {
     pub text: String,
     pub age_s: f64,
-    /// waiting | picked_up | with_main | passed_on | unread | unheard
+    /// waiting | picked_up | with_main | passed_on | unread
     pub state: String,
     /// The same, in words.
     pub says: String,
@@ -1010,13 +1010,9 @@ fn message_row(s: &Session, m: &crate::model::Message, now: f64) -> MessageRow {
         },
         Some(t) => ("picked_up", format!("picked up {} ago", ago(t))),
         None => {
-            // a step that ended as it was sent may have been past its hook
             let by = if m.through_main { MAIN } else { m.to.as_str() };
-            let steps = s.agents.get(by).map_or(0, |a| a.commands.iter().filter(|c| c.ts > m.ts + 1.0).count());
             let idle = by == MAIN && s.idle();
-            if steps >= 2 {
-                ("unheard", format!("not picked up in {steps} steps: this session runs an older agent-status"))
-            } else if idle && now - m.ts > WAKES_SECS {
+            if idle && now - m.queued > WAKES_SECS {
                 ("waiting", "it is idle and did not wake: it gets this with your next prompt there".into())
             } else if m.through_main {
                 ("waiting", "waiting for the main agent, which passes it on".into())
@@ -1032,17 +1028,14 @@ fn message_row(s: &Session, m: &crate::model::Message, now: f64) -> MessageRow {
     MessageRow { text: m.text.clone(), age_s: (now - m.ts).max(0.0), state: state.into(), says }
 }
 
-/// How long the count of answers to `r` stays once the last is in, or once it is plain that
-/// none will come.
+/// How long the count of answers to `r` stays once the last is in.
 const ANSWERED_SECS: f64 = 15.0;
-const UNHEARD_SECS: f64 = 60.0;
 
 /// Why an agent has not answered `r` yet; None when it owes no answer.
 fn open_row(s: &Session, a: &Agent, now: f64) -> Option<OpenRow> {
     let q = crate::refresh::open(a, now)?;
     let idle = a.id == MAIN && s.idle();
     let (state, says) = match a.running_now(now) {
-        _ if crate::refresh::unheard(s, now).is_some() => ("unheard", "can't be asked: this session runs an older agent-status".into()),
         Some((_, began, what)) => ("busy", format!("busy: {what}, {}", crate::render::ago(now - began))),
         None if q.told.is_some() => ("told", "has it, no post yet".into()),
         None if idle && now - q.at > WAKES_SECS => ("asleep", "asleep: gets it with your next prompt there".into()),
@@ -1054,7 +1047,7 @@ fn open_row(s: &Session, a: &Agent, now: f64) -> Option<OpenRow> {
 
 /// The same, in words, for the agent's own row: while there is an answer to wait for.
 fn owed(s: &Session, a: &Agent, now: f64) -> Option<String> {
-    open_row(s, a, now).filter(|o| o.state != "unheard").map(|o| o.says)
+    open_row(s, a, now).map(|o| o.says)
 }
 
 fn name_of(a: &Agent) -> String {
@@ -1068,11 +1061,7 @@ fn refresh(s: &Session, of: Option<&str>, now: f64) -> Option<RefreshRow> {
     let mut open: Vec<OpenRow> = asked.iter().filter_map(|a| open_row(s, a, now)).collect();
     open.sort_by_key(|o| if o.id == MAIN { 0 } else { 1 + s.order.iter().position(|id| *id == o.id).unwrap_or(0) });
     let last = asked.iter().filter_map(|a| a.asked.map_or(a.stopped, |q| q.answered)).fold(r.at, f64::max);
-    let over = match crate::refresh::unheard(s, now) {
-        Some(since) => now - since >= UNHEARD_SECS,
-        None => open.is_empty() && now - last >= ANSWERED_SECS,
-    };
-    if asked.is_empty() || over || now - r.at >= crate::refresh::ASKED_SECS {
+    if asked.is_empty() || (open.is_empty() && now - last >= ANSWERED_SECS) || now - r.at >= crate::refresh::ASKED_SECS {
         return None;
     }
     let ended = asked.iter().filter(|a| a.asked.is_none()).count();
@@ -2150,10 +2139,6 @@ mod tests {
         assert_eq!(says(&[sent(80.0, "h1")], "h1", 90.0), is("waiting", "waiting for its next step"));
         assert_eq!(says(&[sent(80.0, "h1"), read(85.0, "h1")], "h1", 90.0), is("picked_up", "picked up 5s ago"));
         assert_eq!(says(&[sent(80.0, "h1"), ev(81.0, "h1", "agent_stop", json!({}))], "h1", 90.0), is("unread", "not read: it finished first"));
-        // it took steps and no hook gave it the message: the hooks are from before messages
-        let step = |ts: f64, who: &str| ev(ts, who, "command", json!({"summary": "x", "ok": true}));
-        assert_eq!(says(&[sent(80.0, "h1"), step(80.5, "h1"), step(83.0, "h1")], "h1", 90.0).0, "waiting", "one may have been under way");
-        assert_eq!(says(&[sent(80.0, "h1"), step(82.0, "h1"), step(83.0, "h1")], "h1", 90.0), is("unheard", "not picked up in 2 steps: this session runs an older agent-status"));
         // to the main agent, idle
         assert_eq!(says(&[ev(75.0, MAIN, "turn_end", json!({})), sent(80.0, MAIN)], MAIN, 90.0), is("waiting", "waiting: it is idle, and this wakes it"));
         // through the main agent, to a helper that finished
@@ -2161,6 +2146,9 @@ mod tests {
         assert_eq!(says(std::slice::from_ref(&pass), "h2", 90.0), is("waiting", "waiting for the main agent, which passes it on"));
         assert_eq!(says(&[pass.clone(), read(82.0, MAIN)], "h2", 90.0), is("with_main", "the main agent has it, to pass on"));
         assert_eq!(says(&[pass, read(82.0, MAIN), ev(84.0, "h2", "agent_start", json!({}))], "h2", 90.0), is("passed_on", "passed on: it started again 6s ago"));
+        // one that its helper did not read in time, typed long before the main agent has it
+        let late = [sent(65.0, "h1"), ev(85.0, "h1", "agent_stop", json!({})), ev(86.0, MAIN, "turn_end", json!({})), ev(85.0, MAIN, "message", json!({"id": "m", "text": "Skip it", "pass_to": {"id": "h1", "name": "search lane"}}))];
+        assert_eq!(says(&late, "h1", 90.0), is("waiting", "waiting for the main agent, which passes it on"));
     }
 
     /// `r` at 100, with two helpers at work: how many have answered, and what keeps the rest.
@@ -2189,21 +2177,6 @@ mod tests {
 
         let told = ev(131.0, "h3", "refresh_read", json!({}));
         assert_eq!(of(&at(std::slice::from_ref(&told), None, 132.0), "h3"), is("told", "has it, no post yet"));
-        // a step ended since and no hook handed it over: the hooks are from before `r`
-        let step = |ts: f64| ev(ts, "h3", "command", json!({"summary": "x", "ok": true}));
-        assert_eq!(of(&at(&[step(100.5)], None, 110.0), "h3").unwrap().0, "waiting", "it may have been under way");
-        assert_eq!(of(&at(&[step(105.0)], None, 105.5), "h3").unwrap().0, "waiting", "its hook may not be done");
-        // one agent's step tells it of all: they share the session's hooks
-        let vm = at(&[step(105.0)], None, 110.0);
-        for id in [MAIN, "h1", "h3"] {
-            assert_eq!(of(&vm, id), is("unheard", "can't be asked: this session runs an older agent-status"));
-        }
-        assert_eq!((row(&vm, "h1"), row(&vm, "h3"), vm.asked), (None, None, None), "nothing to wait for");
-        assert_eq!(count(&at(&[step(105.0)], None, 105.0 + UNHEARD_SECS)), None);
-        // unless one of them has heard, or it stepped after it answered by itself
-        assert_eq!(of(&at(&[ev(102.0, "h1", "refresh_read", json!({})), step(105.0)], None, 110.0), "h3").unwrap().0, "waiting");
-        assert_eq!(of(&at(&[st(102.0, "h3", "doing: x"), step(105.0)], None, 110.0), "h1").unwrap().0, "busy");
-
         // answers come in; one that ends has said its last
         let post = |ts: f64, id: &str| st(ts, id, "doing: x");
         let mut in_turn = vec![told, post(140.0, "h3")];

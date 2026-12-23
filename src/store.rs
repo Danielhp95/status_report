@@ -156,6 +156,12 @@ impl Store {
         }
     }
 
+    /// Whether the session's hooks hand over what the user sends from the pane: those of an
+    /// older version leave no word that they do.
+    pub fn hears(&self, session: &str) -> bool {
+        self.read_meta(session).contains_key("hears")
+    }
+
     /// Whether the Claude Code that ran the session is gone, by the hooks' index of
     /// processes; false when that knows none.
     pub fn ended(&self, session: &str) -> bool {

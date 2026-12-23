@@ -19,19 +19,6 @@ pub fn open(a: &Agent, now: f64) -> Option<&Asked> {
     a.owes().filter(|q| now - q.at < ASKED_SECS)
 }
 
-/// Since when it is plain that the session's hooks, older ones, hand no request over: an
-/// agent that was asked has ended a step, and none of them has heard.
-pub fn unheard(s: &Session, now: f64) -> Option<f64> {
-    let asked: Vec<&Agent> = s.refresh.as_ref()?.agents.iter().filter_map(|id| s.agents.get(id)).collect();
-    if asked.iter().any(|a| a.asked.is_some_and(|q| q.told.is_some())) {
-        return None;
-    }
-    // a step that ended as it was asked may have been past its hook; one that ends now may
-    // be before it
-    let passed = |a: &&Agent| open(a, now).and_then(|q| a.commands.iter().map(|c| c.ts).find(|t| *t > q.at + 1.0 && now - t > 1.0));
-    asked.iter().filter_map(passed).reduce(f64::min)
-}
-
 fn file(store: &Store, session: &str, agent: &str) -> Option<PathBuf> {
     crate::inbox::dir(store, session, agent).map(|d| d.join("refresh"))
 }
@@ -43,13 +30,15 @@ pub fn press(store: &Store, s: &Session, only: Option<&str>, now: f64) -> Result
     if store.ended(&s.id) {
         return Err("this session has ended: nobody is there to ask".into());
     }
+    if !store.hears(&s.id) {
+        return Err(format!("can't ask: {}", crate::inbox::DEAF));
+    }
     if let Some(a) = only.and_then(|id| s.agents.get(id)).filter(|a| a.id != MAIN && !a.running()) {
         return Err(format!("{} has finished: it can't be asked", a.display_name()));
     }
-    let unheard = unheard(s, now).is_some();
     let (mut asked, mut waiting, mut fresh) = (Vec::new(), Vec::new(), 0);
     for a in std::iter::once(s.main()).chain(s.helpers().filter(|a| a.running())).filter(|a| only.is_none_or(|id| id == a.id)) {
-        if !unheard && a.owes().is_some_and(|q| q.told.map_or(now - q.at < ASKED_SECS, |t| now - t < TOLD_SECS)) {
+        if a.owes().is_some_and(|q| q.told.map_or(now - q.at < ASKED_SECS, |t| now - t < TOLD_SECS)) {
             waiting.push(a.id.as_str());
         } else if a.last_post.is_some_and(|p| now - p < FRESH_SECS) {
             fresh += 1;
@@ -137,6 +126,7 @@ mod tests {
         for id in [MAIN, "h1", "h2"] {
             post(&store, id, 10.0);
         }
+        store.update_meta("s1", Map::from_iter([("hears".to_string(), json!(true))])).unwrap();
         (d, store)
     }
     fn post(store: &Store, agent: &str, ts: f64) {
@@ -216,17 +206,13 @@ mod tests {
         assert_eq!(owe(&store), ["h2", "main"]);
     }
 
-    /// The hooks of an older version hand nothing over: another press asks again, in case
-    /// they were replaced meanwhile.
+    /// The hooks of an older version hand nothing over: that is said at once.
     #[test]
-    fn unheard_it_is_asked_again() {
+    fn a_session_with_older_hooks_cant_be_asked() {
         let (_d, store) = at_work();
-        press_at(&store, 100.0).unwrap();
-        store.append("s1", "h1", "command", json!({"summary": "x", "ok": true}), Some(105.0)).unwrap();
-        assert_eq!(press_at(&store, 105.5), Ok(0), "its hook may not be done");
-        assert_eq!(press_at(&store, 110.0), Ok(3));
-        assert!(take(&store, "s1", "h1", 111.0).is_some());
-        assert_eq!(press_at(&store, 120.0), Ok(0));
+        store.update_meta("s1", Map::from_iter([("hears".to_string(), Value::Null)])).unwrap();
+        assert_eq!(press_at(&store, 100.0), Err("can't ask: this session's hooks are from an older agent-status".into()));
+        assert!(rounds(&store).is_empty());
     }
 
     /// Nobody waits any more for what was asked that long ago.

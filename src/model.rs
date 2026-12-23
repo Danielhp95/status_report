@@ -28,6 +28,8 @@ pub struct Command {
 pub struct Message {
     pub id: String,
     pub ts: f64,
+    /// Since when it waits for the agent whose hook is to hand it over.
+    pub queued: f64,
     /// The agent it is for.
     pub to: String,
     pub text: String,
@@ -502,9 +504,16 @@ impl Session {
             "message" => {
                 let get = |v: &Value, k: &str| v.get(k).map(text_of).unwrap_or_default();
                 let pass_to = e.data.get("pass_to").map(|p| get(p, "id"));
+                let id = get(&e.data, "id");
+                // its helper ended before it read it: the main agent is to pass it on
+                if let Some(m) = self.messages.iter_mut().find(|m| m.id == id) {
+                    (m.through_main, m.queued) = (pass_to.is_some(), ts);
+                    return;
+                }
                 self.messages.push(Message {
-                    id: get(&e.data, "id"),
+                    id,
                     ts,
+                    queued: ts,
                     text: get(&e.data, "text"),
                     through_main: pass_to.is_some(),
                     to: pass_to.unwrap_or_else(|| agent_id.to_string()),

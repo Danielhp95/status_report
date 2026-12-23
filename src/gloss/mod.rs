@@ -1021,10 +1021,6 @@ fn asked_line(vm: &ViewModel, ui: &Ui, width: usize, t: &Theme) -> Option<Line<'
         line.extend([Span::styled(name, fg), Span::styled(says_in(said, room), dim)]);
         return Some(fit(Line::from(line), width));
     }
-    if r.open.iter().any(|o| o.state == "unheard") {
-        line.push(Span::styled("can't reach the agents: this session runs an older agent-status", dim));
-        return Some(fit(Line::from(line), width));
-    }
     let ended = if r.ended > 0 { format!(", {} finished", r.ended) } else { String::new() };
     let count = if r.open.is_empty() && r.ended == 0 { "all answered".into() } else { format!("{} answered{ended}", r.answered) };
     let said = format!("asked {} agents, {count}", r.asked);
@@ -1688,14 +1684,6 @@ mod tests {
         assert_eq!(drawn(&asked(&all, None, 642.0), 88, 49)[1], "  ✓ asked 3 agents, all answered");
         // and the line is blank again
         assert_eq!(drawn(&asked(&all, None, 700.0), 88, 49)[1], "");
-    }
-
-    #[test]
-    fn r_says_when_the_agents_cannot_be_reached() {
-        let step = |id: &str| ev(610.0, id, "command", json!({"summary": "x", "ok": true}));
-        let line = |more: &[Event], page| text(&view_lines(&asked(more, page, 628.0), 0, 0, 100, 40, &Theme::default()))[if page.is_some() { 2 } else { 1 }].trim_end().to_string();
-        assert_eq!(line(&[step("h1")], None), "  ↻ can't reach the agents: this session runs an older agent-status");
-        assert_eq!(line(&[step("h1")], Some("h1")), "  ↻ can't be asked: this session runs an older agent-status");
     }
 
     #[test]

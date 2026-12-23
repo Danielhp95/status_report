@@ -196,6 +196,9 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     let mut last_ring = Instant::now();
 
     let result = loop {
+        if dirty {
+            agent_status::inbox::pass_on_ended(&store, &w.session, now());
+        }
         if last_ring.elapsed().as_secs_f64() >= agent_status::hooks::RING_AGAIN {
             agent_status::hooks::ring_again(&store, &w.session, now());
             last_ring = Instant::now();

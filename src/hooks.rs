@@ -219,11 +219,10 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
             let _ = store.append(session, agent, "agent_start", Value::Object(data), Some(ctx.now));
         }
         "SubagentStop" => {
-            // the user's words, before it goes: it reads them and works on
-            if let Some(said) = crate::inbox::take(store, session, agent, ctx.now) {
-                return Some(added(event, &said));
-            }
-            // not a request for its status: the last it says is its report
+            // the user's words that it has not read: once its report is out, nothing said
+            // here reaches it, so they go to the main agent to pass on
+            let name = || crate::model::Session::from_log(session, store.events_path(session).unwrap_or_default()).0.agents.get(agent).map_or(agent.to_string(), |a| a.display_name());
+            crate::inbox::pass_on(store, session, agent, name, ctx.now);
             crate::refresh::forget(store, session, agent);
             let mut data = Map::new();
             if let Some(l) = subagent_label(s(payload, "transcript_path"), s(payload, "agent_transcript_path"), agent) {
@@ -291,6 +290,9 @@ fn ensure_meta(store: &Store, session: &str, payload: &Value, ctx: &Ctx) -> Map<
         {
             missing.insert(key.into(), json!(v));
         }
+    }
+    if !meta.contains_key("hears") {
+        missing.insert("hears".into(), json!(true));
     }
     if missing.is_empty() { meta } else { store.update_meta(session, missing).unwrap_or(meta) }
 }
@@ -1040,34 +1042,55 @@ mod tests {
         assert_eq!(log.iter().filter(|k| k.contains("message")).collect::<Vec<_>>(), ["a1:message", "a1:message_read", "main:message", "main:message", "main:message_read", "main:message_read"]);
     }
 
-    /// The last chance before an agent stops: it reads the message and goes on, so nothing
-    /// is logged as finished yet.
+    /// The last chance before the main agent stops: it reads the message and goes on, so
+    /// nothing is logged as finished yet.
     #[test]
-    fn a_message_that_waits_at_the_end_keeps_the_agent_going() {
+    fn a_message_that_waits_at_the_end_keeps_the_main_agent_going() {
         let t = t();
-        run(&t, "SubagentStart", 1.0, json!({"agent_id": "a1", "agent_type": "general-purpose"}));
         run(&t, "UserPromptSubmit", 1.0, json!({"prompt": "go"}));
-        for (event, id, over) in [("SubagentStop", "a1", "a1:agent_stop"), ("Stop", "main", "main:turn_end")] {
-            send(&t, id, "One more thing", 2.0);
-            // even when a hook already kept it going once
-            let end = |now: f64| run(&t, event, now, helper(id, json!({"stop_hook_active": true})));
-            let out = end(3.0).unwrap_or_else(|| panic!("{event}"));
-            assert_eq!(out["hookSpecificOutput"]["hookEventName"], event);
-            assert!(context(Some(out)).unwrap().contains("One more thing"));
-            assert!(!kinds(&t).contains(&over.to_string()), "{event}: not over yet");
-            end(4.0);
-            assert!(kinds(&t).contains(&over.to_string()), "{event}");
-        }
+        send(&t, "main", "One more thing", 2.0);
+        // even when a hook already kept it going once
+        let end = |now: f64| run(&t, "Stop", now, json!({"stop_hook_active": true}));
+        let out = end(3.0).unwrap();
+        assert_eq!(out["hookSpecificOutput"]["hookEventName"], "Stop");
+        assert!(context(Some(out)).unwrap().contains("One more thing"));
+        assert!(!kinds(&t).contains(&"main:turn_end".to_string()), "not over yet");
+        end(4.0);
+        assert!(kinds(&t).contains(&"main:turn_end".to_string()));
     }
 
-    /// The call that hands a helper's report back ends its run: a note given with it is
-    /// never read, so the message waits for the helper's `SubagentStop`.
+    /// Nothing reaches a helper any more once it hands its report back: that call runs its
+    /// `SubagentStop`, and ends it. What it has not read goes to the main agent.
     #[test]
-    fn the_call_that_hands_back_takes_no_message() {
+    fn what_a_helper_has_not_read_at_its_end_goes_to_the_main_agent() {
         let t = t();
-        send(&t, "a1", "Wait", 1.0);
-        assert_eq!(context(run(&t, "PostToolUse", 2.0, helper("a1", json!({"tool_name": "SubagentHandback", "tool_input": {"message": "All done"}})))), None);
-        assert!(context(run(&t, "SubagentStop", 3.0, json!({"agent_id": "a1"}))).unwrap().contains("Wait"));
+        run(&t, "UserPromptSubmit", 1.0, json!({"prompt": "go"}));
+        run(&t, "PostToolUse", 1.0, json!({"tool_name": "Agent", "tool_input": {"description": "Research tricks", "prompt": "p"}, "tool_response": {"agentId": "a1"}}));
+        run(&t, "SubagentStart", 1.0, json!({"agent_id": "a1", "agent_type": "general-purpose"}));
+        send(&t, "a1", "Add the cork", 2.0);
+        send(&t, "a1", "And the raiz", 3.0);
+        // in the order they come
+        assert_eq!(run(&t, "SubagentStop", 4.0, json!({"agent_id": "a1"})), None);
+        let hand_back = json!({"tool_name": "SubagentHandback", "tool_input": {"message": "All done"}});
+        assert_eq!(context(run(&t, "PostToolUse", 4.1, helper("a1", hand_back))), None);
+        assert!(kinds(&t).contains(&"a1:agent_stop".to_string()), "it has finished");
+        // with the notice that it has finished
+        let got = context(run(&t, "UserPromptSubmit", 5.0, json!({"prompt": "<task-notification>x</task-notification>"}))).unwrap();
+        assert!(got.contains("agent a1, which has finished") && got.contains("\"Research tricks\"") && got.contains("Add the cork\n---\nAnd the raiz") && got.contains("SendMessage"), "{got}");
+        assert_eq!(context(run(&t, "PostToolUse", 6.0, bash("ls"))), None, "once");
+        // two messages still, each where it is now
+        let s = Session::from_events("s1", &t.store.read_events("s1"));
+        let where_now: Vec<_> = s.messages.iter().map(|m| (m.to.as_str(), m.through_main, m.ts, m.read)).collect();
+        assert_eq!(where_now, [("a1", true, 2.0, Some(5.0)), ("a1", true, 3.0, Some(5.0))]);
+    }
+
+    /// The pane has to know whether there is anybody to hand things over.
+    #[test]
+    fn a_session_whose_hooks_run_can_be_reached() {
+        let t = t();
+        assert!(!t.store.hears("s1"));
+        run(&t, "PostToolUse", 1.0, bash("ls"));
+        assert!(t.store.hears("s1"));
     }
 
     #[test]
