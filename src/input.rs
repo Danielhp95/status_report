@@ -214,8 +214,9 @@ impl Controller {
         }
     }
 
-    /// Where the window with the keys stood in the frame just drawn.
+    /// Where the window with the keys stood in the frame just drawn; None when there was none.
     pub fn popped(&mut self, place: Option<Place>) {
+        self.help = self.help.filter(|_| place.is_some());
         self.window = place.unwrap_or_default();
     }
 
@@ -880,6 +881,16 @@ mod tests {
             let no_such_row = name.parse::<usize>().is_ok_and(|n| n > vm.artifacts.len());
             assert!(not_a_key || no_such_row || works.contains(name), "{name} is listed and does nothing");
         }
+    }
+
+    /// The classic look draws no window: `?` must not take the next key for one.
+    #[test]
+    fn a_window_that_was_not_drawn_takes_no_keys() {
+        let (_d, vm, hits) = team();
+        let (t0, mut fx, mut c) = (Instant::now(), Rec::default(), Controller::new());
+        c.handle(&key(KeyCode::Char('?')), &vm, &hits, t0, &mut fx);
+        c.popped(None);
+        assert_eq!(c.handle(&key(KeyCode::Char('q')), &vm, &hits, t0, &mut fx), Outcome::Quit);
     }
 
     #[test]
