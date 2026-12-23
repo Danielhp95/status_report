@@ -963,7 +963,7 @@ pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize,
 #[allow(clippy::too_many_arguments)]
 fn overview(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize, height: usize, t: &Theme, gfx: &dyn Graphics) -> Frame {
     // the picture being worked on goes where rows are free, and in the row of its set if none are
-    let first = vm.pictures().first().map(|p| p.0);
+    let first = spare::pictures(vm, ui).next().map(|p| p.0);
     let (mut f, drew) = whole(vm, scroll, frame, width, Cx { t, ui, gfx, height, steps: STEPS[0], elsewhere: first });
     if drew != first {
         f = whole(vm, scroll, frame, width, Cx { t, ui, gfx, height, steps: STEPS[0], elsewhere: None }).0;

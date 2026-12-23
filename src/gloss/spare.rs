@@ -24,13 +24,19 @@ pub(super) struct Spare<'a> {
     pub(super) drew: Option<usize>,
 }
 
+/// The pictures worth showing there, first the one being worked on; a set that the user
+/// closed is not among them.
+pub(super) fn pictures(vm: &ViewModel, ui: &Ui) -> impl Iterator<Item = (usize, Option<usize>)> {
+    vm.pictures().into_iter().filter(|p| !ui.closed.contains(&vm.artifacts[p.0].name))
+}
+
 impl<'a> Spare<'a> {
     pub(super) fn new(vm: &'a ViewModel, cx: &'a Cx<'a>) -> Spare<'a> {
         let shows = |n: &str| !vm.layout.hide.iter().any(|h| h == n || h == "spare");
         // a terminal without pictures would show their names, which the artifacts have
         let drawable = |p: &Picture| cx.gfx.draw(p, "spare", 1, 1).is_some();
         let one = |&(g, k): &(usize, Option<usize>)| vm.artifacts[g].items[k.unwrap_or(0)].picture.as_ref();
-        let pictures = vm.pictures().into_iter().filter(|p| shows("picture") && !drawn_open(&vm.artifacts[p.0], p.0, cx) && one(p).is_some_and(drawable)).collect();
+        let pictures = pictures(vm, cx.ui).filter(|p| shows("picture") && !drawn_open(&vm.artifacts[p.0], p.0, cx) && one(p).is_some_and(drawable)).collect();
         Spare { vm, cx, pictures, bars: shows("bars"), steps: shows("steps"), drew: None }
     }
 
@@ -474,6 +480,25 @@ mod tests {
         }
         let keys = |f: &Frame| f.hits.iter().filter(|h| !h.again).cloned().collect::<Vec<Hit>>();
         assert_eq!(keys(&f), keys(&bare));
+    }
+
+    /// A set folded by hand stays folded: it doesn't come back, larger, where rows are free.
+    #[test]
+    fn a_set_closed_by_hand_stays_out_of_the_free_rows() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (png(d.path(), "a.png", 600, 300), png(d.path(), "b.png", 600, 300));
+        let mut evs = crew(2);
+        evs.push(picture(600.0, MAIN, &png(d.path(), "icon.png", 1200, 400)));
+        evs.push(post(990.0, MAIN, &format!("artifact pick: a={a} b={b} \"which header?\"")));
+        let vm = at(&evs);
+        let titles = |ui: &Ui| -> Vec<String> {
+            let f = frame(&vm, ui, 0, 0, 211, 48, &Theme::default(), &Kitty::new(Some(2.0), 1));
+            let rows = f.lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>());
+            rows.filter(|l| l.contains("LATEST PICTURE")).map(|l| l.chars().take(60).collect()).collect()
+        };
+        assert!(titles(&Ui::default())[0].contains("which header?"), "{:?}", titles(&Ui::default()));
+        let closed = titles(&Ui { closed: vec!["pick".into()], ..Default::default() });
+        assert!(closed.len() == 1 && closed[0].contains("icon.png"), "{closed:?}");
     }
 
     /// Short of rows, a column folds its work as the whole pane does.

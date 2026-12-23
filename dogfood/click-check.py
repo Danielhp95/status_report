@@ -21,7 +21,10 @@ its arguments. Then, typed into the client as kitty would send them:
 7. "since you looked", all of it seen by now, is one line; the wheel over it opens the
    older entries without taking focus, and folds them; a click into the pane moves nothing,
    `j` opens them there, and leaving the pane folds them. What came while away is counted
-   and shown, stays new while the pane has the focus, and is seen once it is left.
+   and shown, stays new while the pane has the focus, and is seen once it is left;
+8. `?` in the focused pane opens the window with every key and closes it; `→` opens an
+   agent's page and `esc` leaves it; `r` leaves the session and its running helper one
+   request each, a second `r` no more of them, and the count goes up as they post.
 
 usage: nix develop -c cargo build && python3 -I dogfood/click-check.py
 Touches nothing outside a temporary folder and its own tmux server.
@@ -257,7 +260,9 @@ try:
     def since():
         rows = screen()
         at = next((i for i, l in enumerate(rows) if "SINCE YOU LOOKED" in l), len(rows))
-        return at, [l for l in rows[at:] if l.strip()]
+        # what fills free rows comes after it
+        end = next((i for i, l in enumerate(rows) if i > at and l.startswith("▌")), len(rows))
+        return at, [l for l in rows[at:end] if l.strip()]
 
     def folded(earlier=3):
         rows = since()[1]
@@ -294,6 +299,48 @@ try:
     check("7. it stays new while the pane has the focus", active() == view[0] and one_new(), "\n".join(screen()))
     t("select-pane", "-t", left[0])
     check("7. and is seen once the pane is left", until(lambda: folded(4)), "\n".join(screen()))
+
+    def shown(*words):
+        return lambda: all(any(w in l for l in screen()) for w in words)
+
+    def said_by(agent, text):
+        subprocess.run([os.path.join(BIN, "agent-status")], input=text, text=True, env={**env, "AGENT_STATUS_AGENT": agent}, check=True, capture_output=True)
+
+    def requests():
+        box = os.path.join(store, "check", "inbox")
+        return sorted(a for a in os.listdir(box) if os.path.exists(os.path.join(box, a, "refresh"))) if os.path.isdir(box) else []
+
+    # a helper that has been at work for a while, and a main session that posted long ago
+    with open(events, "r+") as f:
+        old = [json.loads(l) for l in f]
+        for e in old:
+            e["ts"] -= 600
+        started = {"v": 2, "ts": now - 500, "session": "check", "agent": "h1", "kind": "agent_start", "data": {"type": "general-purpose", "task": "Fetch the lessons"}}
+        f.seek(0)
+        f.truncate()
+        f.write("".join(json.dumps(e) + "\n" for e in [*old, started]))
+    t("respawn-pane", "-k", "-t", view[0])
+    until(shown("Fetch the lessons"))
+    press(0, 12, since()[0])
+    until(lambda: active() == view[0])
+    check("8. the focused pane says where its keys are, in one place", until(shown("? keys")) and "".join(screen()).count("? keys") == 1, "\n".join(screen()))
+    os.write(fd, b"?")
+    check("8. ? lists the keys over the pane", until(shown("MOVING AROUND", "THE PANE", "ask the agents for a fresh status")), "\n".join(screen()))
+    os.write(fd, b"?")
+    check("8. ? again closes it", until(lambda: not shown("MOVING AROUND")()), "\n".join(screen()))
+    os.write(fd, b"\x1b[C\x1b[C")
+    check("8. the arrows open an agent's page", until(shown("2 of 2", "esc back")), "\n".join(screen()))
+    os.write(fd, b"\x1b")
+    check("8. esc goes back", until(lambda: not shown("esc back")()), "\n".join(screen()))
+    os.write(fd, b"r")
+    check("8. r asks the session and its helper", until(shown("asked 2 agents, 0 answered")) and requests() == ["h1", "main"], f"{requests()} " + "\n".join(screen()))
+    os.write(fd, b"r")
+    time.sleep(0.8)
+    check("8. r again adds no request", requests() == ["h1", "main"] and shown("asked 2 agents, 0 answered")(), f"{requests()} " + "\n".join(screen()))
+    said_by("h1", "doing: fetching lesson 4")
+    check("8. one post counts as one answer", until(shown("asked 2 agents, 1 answered", "not yet: main")), "\n".join(screen()))
+    said_by("main", "doing: still checking")
+    check("8. and the last one as all", until(shown("asked 2 agents, all answered")), "\n".join(screen()))
 finally:
     subprocess.run(["tmux", "-L", SOCK, "kill-server"], capture_output=True, env={**os.environ, "TMUX_TMPDIR": tmp})
     try:
