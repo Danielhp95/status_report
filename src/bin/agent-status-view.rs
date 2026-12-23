@@ -1,7 +1,6 @@
 //! The live status pane: redraws when the session's files change (inotify), and
 //! while something animates. A click on an artifact opens it, a right-click previews
-//! it, a click on an agent opens its page; keys in `agent_status::input` (j/k scroll, g
-//! top, r reload, q quit, arrows the agents' pages, Tab the artifacts, ? the keys).
+//! it, a click on an agent opens its page; `agent_status::keys` lists every key.
 
 use agent_status::model::Session;
 use agent_status::render::{self, FLASH_SECS, Theme, ViewState};
@@ -92,10 +91,8 @@ fn main() {
     let arg = std::env::args().nth(1);
     if matches!(arg.as_deref(), Some("-h") | Some("--help")) {
         println!(
-            "usage: agent-status-view [SESSION]   (the latest session when omitted)\n\
-             click an artifact: open it · right-click: preview it\n\
-             keys: j/k scroll, g top, r reload, q quit · Tab the artifacts, then j/k move,\n\
-             Enter/o open, p preview, y copy, Esc leave · o the newest · 1-9 a row · za a set · ? the keys"
+            "usage: agent-status-view [SESSION]   (the latest session when omitted)\n\n{}",
+            agent_status::keys::text().trim_end()
         );
         return;
     }
@@ -256,12 +253,16 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                     for (i, line) in fr.lines.iter().enumerate() {
                         buf.set_line(area.x, area.y + i as u16, line, area.width);
                     }
-                    agent_status::gloss::mark_cursor(buf, &fr.hits, ui.cursor);
-                    // shift+click opens a file or page through the terminal too (kitty, under tmux)
-                    agent_status::input::link_cells(buf, &fr.hits, &|t| agent_status::input::link_for(&vm, t, &hostname));
+                    // under the window with the keys nothing answers
+                    if fr.popup.is_none() {
+                        agent_status::gloss::mark_cursor(buf, &fr.hits, ui.cursor);
+                        // shift+click opens a file or page through the terminal too (kitty, under tmux)
+                        agent_status::input::link_cells(buf, &fr.hits, &|t| agent_status::input::link_for(&vm, t, &hostname));
+                    }
                     placements = fr.placements;
                     hits = fr.hits;
                     ctl.drew(fr.page);
+                    ctl.popped(fr.popup);
                     last_vm = vm;
                 }
             }) {

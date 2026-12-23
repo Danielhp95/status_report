@@ -53,7 +53,7 @@ pub(super) fn frame(vm: &ViewModel, l: &Looking, ui: &Ui, frame_no: usize, width
     out.resize(height.saturating_sub(foot.len()).max(1), Line::default());
     out.extend(foot);
     out.resize(height, Line::default());
-    Frame { lines: out.into_iter().map(|l| fit(l, width)).collect(), placements, hits, page: Some(place) }
+    Frame { lines: out.into_iter().map(|l| fit(l, width)).collect(), placements, hits, page: Some(place), popup: None }
 }
 
 /// What stays in sight: the agent and its state, whose pages are next to its own, and a
@@ -109,7 +109,7 @@ fn foot(l: &Looking, ui: &Ui, width: usize, t: &Theme) -> Vec<Line<'static>> {
     if let Some(f) = &ui.footer {
         out.push(fit(Line::from(Span::styled(format!("  {}", clean(f)), st(t.gold))), width));
     } else if ui.focused {
-        out.push(fit(Line::from(Span::styled("  j/k scroll · ←/→ other agents · esc back", st(t.dim))), width));
+        out.push(fit(Line::from(Span::styled("  esc back · ? keys", st(t.dim))), width));
     }
     if let Some(m) = &l.message {
         out.push(flush(vec![Span::styled("  ✉ ", st(t.accent)), Span::styled(clean(&m.text), st(t.fg))], vec![Span::styled(m.says.clone(), st(t.dim))], width));
@@ -125,11 +125,12 @@ fn document(vm: &ViewModel, l: &Looking, width: usize, cx: &Cx, out: &mut Vec<Pl
         let r = l.log.iter().find(|r| r.kind == kind)?;
         Some(rows_block(section(title, "", prose(&r.text, width.saturating_sub(2), st(t.fg)), width, t)))
     };
-    let mut parts: Vec<Option<Block>> = Vec::new();
-    parts.push(ask(vm, width, t).filter(|_| vm.ask.as_ref().is_some_and(|a| a.who.is_empty())));
-    parts.push(Some(now_card(vm, width, cx)));
-    parts.push(Some(rows_block(Vec::new())));
-    parts.push(text("report", "REPORT"));
+    let mut parts: Vec<Option<Block>> = vec![
+        ask(vm, width, t).filter(|_| vm.ask.as_ref().is_some_and(|a| a.who.is_empty())),
+        Some(now_card(vm, width, cx)),
+        Some(rows_block(Vec::new())),
+        text("report", "REPORT"),
+    ];
     if !l.by.is_empty() {
         parts.push(progress(vm, width, t));
         parts.extend(vm.panels.iter().map(|p| Some(panel(p, width, cx, out))));
@@ -337,7 +338,6 @@ mod tests {
             assert!(!out[row].contains("main"), "{}", out[row]);
             assert!(hit_at(&f.hits, 20, row as u16).is_some_and(|t| t.group().is_some()), "{i}");
         }
-        assert!(out[at(&out, "▌ ARTIFACTS")].contains("tab ⏎ open"), "enter alone is not for them here: {out:#?}");
     }
 
     /// The head and the foot stay; between them every row can be reached.

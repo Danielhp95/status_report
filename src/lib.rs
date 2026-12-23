@@ -15,6 +15,7 @@ pub mod hooks;
 pub mod inbox;
 pub mod input;
 pub mod host;
+pub mod keys;
 pub mod kitty;
 pub mod menu;
 pub mod model;

@@ -824,7 +824,7 @@ fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f6
             let ts = g.ts();
             ArtifactGroupRow {
                 kind: newest.as_ref().map_or("", |a| a.kind.name()).into(),
-                who: match newest.as_ref().map(&maker).unwrap_or_default() {
+                who: match newest.as_ref().map(maker).unwrap_or_default() {
                     _ if scratch && g.items.iter().any(|a| a.agent != g.items[0].agent) => {
                         let makers: std::collections::HashSet<&str> = g.items.iter().map(|a| a.agent.as_str()).collect();
                         format!("{} helpers", makers.len())
@@ -1114,7 +1114,9 @@ fn why(error: &str) -> Option<String> {
 fn log_of(s: &Session, a: &Agent, now: f64) -> Vec<LogRow> {
     use crate::model::HistKind;
     let row = |ts: f64, kind: &str, text: &str| LogRow { kind: kind.into(), text: text.to_string(), age_s: (now - ts).max(0.0), ..Default::default() };
-    let mut rows: Vec<(f64, LogRow, Option<(&str, &str)>)> = Vec::new();
+    // when, the row, and of a file step the verb and the name
+    type Step<'a> = (f64, LogRow, Option<(&'a str, &'a str)>);
+    let mut rows: Vec<Step> = Vec::new();
     for h in s.history.iter().filter(|h| h.agent == a.id) {
         let (kind, text) = match h.kind {
             HistKind::Note => ("note", h.text.as_str()),

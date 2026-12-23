@@ -468,9 +468,9 @@ mod tests {
         let pic = row(&left, "▌ LATEST PICTURE");
         assert_eq!((hit(pic), hit(pic + 3)), (Some(HitTarget::Artifact { group: icon, item: Some(0) }), Some(HitTarget::Artifact { group: icon, item: Some(0) })));
         let bars = row(&left, "▌ HOW FAR EACH HELPER IS");
-        for r in bars + 1..bars + 1 + NAMES.len() {
-            let Some(HitTarget::Agent(i)) = hit(r) else { panic!("{:?} at {}", hit(r), left[r]) };
-            assert!(left[r].contains(&vm.everyone[i].name), "{} opens {}", left[r], vm.everyone[i].name);
+        for (r, bar) in left.iter().enumerate().skip(bars + 1).take(NAMES.len()) {
+            let Some(HitTarget::Agent(i)) = hit(r) else { panic!("{:?} at {bar}", hit(r)) };
+            assert!(bar.contains(&vm.everyone[i].name), "{bar} opens {}", vm.everyone[i].name);
         }
         let keys = |f: &Frame| f.hits.iter().filter(|h| !h.again).cloned().collect::<Vec<Hit>>();
         assert_eq!(keys(&f), keys(&bare));

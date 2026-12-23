@@ -5,6 +5,7 @@
 use crate::render::{Theme, ago, clean, fit, line_width, sparkline, w, wrap};
 mod page;
 mod panels;
+mod popup;
 mod spare;
 mod tree;
 
@@ -197,6 +198,8 @@ pub struct Ui {
     pub from_end: Option<usize>,
     /// Why `r` asked nobody, for a moment.
     pub notice: Option<String>,
+    /// The window with all the keys is open, scrolled to this row.
+    pub help: Option<usize>,
 }
 
 /// A drawn pane: its lines, the pictures to place, and what each artifact's cells are.
@@ -206,6 +209,8 @@ pub struct Frame {
     pub hits: Vec<Hit>,
     /// Where the page stands, when it is an agent's.
     pub page: Option<Place>,
+    /// Where the window with the keys stands, when it lies over the rest.
+    pub popup: Option<Place>,
 }
 
 fn st(c: Color) -> Style {
@@ -658,20 +663,11 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
     let whose = wide && (!page || vm.artifacts.iter().any(|g| !g.who.is_empty()));
     let new = vm.artifacts.iter().filter(|g| g.new).count();
     let theirs = vm.artifacts.iter().any(|g| g.scratch);
-    let mut right = match vm.artifacts.len() - usize::from(theirs) {
+    let right = match vm.artifacts.len() - usize::from(theirs) {
         0 => String::new(),
         n if new > 0 => format!("{n} · {new} new"),
         n => n.to_string(),
     };
-    if cx.ui.focused {
-        // enter alone writes to a page's agent
-        right.push_str(match (page, width >= 70) {
-            (false, true) => "   click · ⏎ open · p preview · y copy · ? keys",
-            (false, false) => "   ⏎ open · p · y · ?",
-            (true, true) => "   click · tab ⏎ open · p preview · y copy",
-            (true, false) => "   tab ⏎ open · p · y",
-        });
-    }
     let kw = 8;
     let mut body: Vec<Line<'static>> = Vec::new();
     // each set's own row, for the digits drawn in its gutter
@@ -956,9 +952,16 @@ pub fn render(vm: &ViewModel, scroll: usize, frame_no: usize, width: usize, heig
 /// and where each artifact is.
 #[allow(clippy::too_many_arguments)]
 pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize, height: usize, t: &Theme, gfx: &dyn Graphics) -> Frame {
-    if let Some(l) = &vm.looking {
-        return page::frame(vm, l, ui, frame, width, height, t, gfx);
-    }
+    let mut f = match &vm.looking {
+        Some(l) => page::frame(vm, l, ui, frame, width, height, t, gfx),
+        None => overview(vm, ui, scroll, frame, width, height, t, gfx),
+    };
+    f.popup = ui.help.map(|top| popup::lay(&mut f, top, width, height, t));
+    f
+}
+
+#[allow(clippy::too_many_arguments)]
+fn overview(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize, height: usize, t: &Theme, gfx: &dyn Graphics) -> Frame {
     // the picture being worked on goes where rows are free, and in the row of its set if none are
     let first = vm.pictures().first().map(|p| p.0);
     let (mut f, drew) = whole(vm, scroll, frame, width, Cx { t, ui, gfx, height, steps: STEPS[0], elsewhere: first });
@@ -1046,13 +1049,12 @@ fn asked_line(vm: &ViewModel, ui: &Ui, width: usize, t: &Theme) -> Option<Line<'
     Some(fit(Line::from(line), width))
 }
 
-/// The keys, while they work here; what the last one did, when there is no artifacts section
-/// to say it in.
+/// The key that lists the keys, while they work here; what the last one did, when there is
+/// no artifacts section to say it in.
 fn under_header(vm: &ViewModel, ui: &Ui, t: &Theme) -> Line<'static> {
-    let none = vm.artifacts.is_empty();
     match &ui.footer {
-        Some(f) if none => Line::from(Span::styled(format!("  {}", clean(f)), st(t.gold))),
-        _ if ui.focused && vm.pages().len() > 1 => Line::from(Span::styled(if none { "  → agents · ? keys" } else { "  → agents · tab artifacts · ? keys" }, st(t.dim))),
+        Some(f) if vm.artifacts.is_empty() => Line::from(Span::styled(format!("  {}", clean(f)), st(t.gold))),
+        _ if ui.focused => Line::from(Span::styled("  ? keys", st(t.dim))),
         _ => Line::default(),
     }
 }
@@ -1311,7 +1313,7 @@ fn fitted(mut blocks: Vec<Block>, mut placements: Vec<Placement>, width: usize, 
     }
     let out: Vec<Line<'static>> = out.into_iter().map(|l| fit(l, width)).collect();
     let (lines, placements) = whole_pictures(out, placements, "▣ taller pane needed", t, gfx);
-    Frame { lines, placements, hits, page: None }
+    Frame { lines, placements, hits, page: None, popup: None }
 }
 
 /// Only the pictures still whole on screen; a cut one would be torn, so its rows give way to
@@ -1359,7 +1361,7 @@ fn whole_pictures(out: Vec<Line<'static>>, mut placements: Vec<Placement>, inste
 
 /// Draw the keyboard's cursor: the first row of its target reversed.
 pub fn mark_cursor(buf: &mut Buffer, hits: &[Hit], cursor: Option<HitTarget>) {
-    let Some(h) = cursor.and_then(|c| hits.iter().find(|h| h.target == c)) else { return };
+    let Some(h) = cursor.and_then(|c| hits.iter().find(|h| h.target == c && !h.again)) else { return };
     let area = buf.area;
     let r = Rect::new(h.cols.start, h.row, h.cols.end.saturating_sub(h.cols.start), 1).intersection(area);
     buf.set_style(r, Style::default().add_modifier(Modifier::REVERSED));
@@ -2158,17 +2160,17 @@ mod tests {
         }
     }
 
-    /// The blank line under the header names the keys while they work, and takes no row.
+    /// The blank line under the header says how to list the keys, while they work, and takes
+    /// no row.
     #[test]
-    fn the_focused_pane_names_its_keys_where_there_was_nothing() {
-        let who = |id: &str| crate::viewmodel::Who { id: id.into(), name: id.into(), known: true, ..Default::default() };
-        let mut vm = busy();
-        vm.everyone = vec![who("main"), who("h1")];
+    fn the_focused_pane_says_where_its_keys_are_where_there_was_nothing() {
+        let vm = busy();
         let rows = |vm: &ViewModel, ui: &Ui, h: usize| text(&frame(vm, ui, 0, 0, 88, h, &Theme::default(), &TextOnly).lines);
         let on = Ui { focused: true, ..Default::default() };
         let (off_rows, on_rows) = (rows(&vm, &Ui::default(), 50), rows(&vm, &on, 50));
         assert_eq!(off_rows[1].trim(), "");
-        assert!(on_rows[1].contains("→ agents") && on_rows[1].contains("? keys"), "{}", on_rows[1]);
+        assert_eq!(on_rows[1].trim(), "? keys");
+        assert_eq!(on_rows.concat().matches("? keys").count(), 1, "in one place");
         assert_eq!(off_rows[2..], on_rows[2..], "nothing else moves");
         // the row given up in a short pane stays with what took it
         let short = (12..50).find(|h| !rows(&vm, &Ui::default(), *h)[1].trim().is_empty());
@@ -2179,9 +2181,6 @@ mod tests {
         assert!(vm.artifacts.is_empty());
         let said = Ui { focused: true, footer: Some("nothing to open yet".into()), ..Default::default() };
         assert!(rows(&vm, &said, 50)[1].contains("nothing to open yet"));
-        // alone, the main agent has no others to page to
-        vm.everyone.truncate(1);
-        assert!(!rows(&vm, &on, 50)[1].contains("agents"), "{}", rows(&vm, &on, 50)[1]);
     }
 
     fn artifact_hits(f: &Frame) -> Vec<Hit> {
@@ -2295,7 +2294,6 @@ mod tests {
         // one digit per set, in drawing order
         let digits: Vec<char> = t[at + 1..].iter().take_while(|l| !l.is_empty()).filter_map(|l| l.chars().nth(1).filter(char::is_ascii_digit)).collect();
         assert_eq!(digits, ['1', '2', '3'], "{t:#?}");
-        assert!(t[at].contains("⏎ open"), "the keys, while focused: {}", t[at]);
         // the cursor's set is marked
         let cur = Ui { focused: true, cursor: Some(HitTarget::Artifact { group: 1, item: Some(0) }), ..Default::default() };
         let (t, _, _) = rows(&cur, 60);
