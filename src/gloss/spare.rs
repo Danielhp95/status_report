@@ -170,7 +170,8 @@ impl<'a> Spare<'a> {
         let bw = iw.saturating_sub(nw + vw + 2).max(4);
         let mut body: Vec<Line<'static>> = Vec::new();
         for (a, frac, value) in &all[..shown] {
-            let mut spans = pad_to(Line::from(Span::styled(clean(&a.name), st(t.fg))), nw + 1).spans;
+            let mut spans = pad_to(Line::from(Span::styled(clean(&a.name), st(t.fg))), nw).spans;
+            spans.push(Span::raw(" "));
             spans.extend(panels::bar(*frac, bw, t));
             spans.push(Span::styled(format!(" {value:>vw$}"), st(if *frac >= 1.0 { t.sage } else { t.dim })));
             body.push(Line::from(spans));
@@ -488,6 +489,25 @@ mod tests {
         }
         let keys = |f: &Frame| f.hits.iter().filter(|h| !h.again).cloned().collect::<Vec<Hit>>();
         assert_eq!(keys(&f), keys(&bare));
+    }
+
+    /// A helper's name is cut for its bar, and a cell stays between the two.
+    #[test]
+    fn a_name_cut_for_its_bar_does_not_touch_it() {
+        let long = "Read every teacher's list of videos in four languages";
+        let mut evs = crew(3);
+        evs.extend([ev(20.0, "h9", "agent_start", json!({"label": long})), post(30.0, "h9", "plan:\n- [x] a\n- [ ] b")]);
+        let (vm, theme, ui) = (at(&evs), Theme::default(), Ui::default());
+        for width in 24..90 {
+            let cx = super::Cx { t: &theme, ui: &ui, gfx: &TextOnly, height: 40, steps: super::super::STEPS[0], elsewhere: None };
+            let (lines, _) = super::Spare::new(&vm, &cx).bars(width, 20).unwrap();
+            for l in &lines[1..] {
+                let l: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+                let at = l.find(['━', '─']).unwrap();
+                assert!(l[..at].ends_with(' '), "{width}: {l:?}");
+                assert!(!l.contains("Read") || l.contains(long) || l[..at].trim_end().ends_with('…'), "{width}: {l:?}");
+            }
+        }
     }
 
     /// Beside a column that goes on past the pane's end, only the rows on screen are free: a
