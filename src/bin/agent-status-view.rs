@@ -12,7 +12,7 @@ use agent_status::store::{Store, Tail, now, safe_name};
 use agent_status::viewmodel::{self, ViewModel};
 use notify_debouncer_full::{DebounceEventResult, new_debouncer, notify::RecursiveMode};
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{self, DisableFocusChange, EnableFocusChange, Event as TermEvent};
+use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, Event as TermEvent};
 use ratatui::crossterm::execute;
 use ratatui::text::Line;
 use serde_json::{Map, Value, json};
@@ -191,7 +191,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     });
 
     let mut terminal = ratatui::init();
-    let _ = execute!(std::io::stdout(), EnableFocusChange);
+    let _ = execute!(std::io::stdout(), EnableFocusChange, EnableBracketedPaste);
     // the classic look lists its artifacts for the keys alone, and keeps drag-select
     if !classic {
         mouse(true);
@@ -328,7 +328,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                 news |= w.update();
                 rhythm.changed |= news;
             }
-            Ok(Msg::Term(ev @ (TermEvent::Key(_) | TermEvent::Mouse(_) | TermEvent::FocusLost))) => {
+            Ok(Msg::Term(ev @ (TermEvent::Key(_) | TermEvent::Mouse(_) | TermEvent::Paste(_) | TermEvent::FocusLost))) => {
                 if ev == TermEvent::FocusLost && ctl.ui(Instant::now()).focused {
                     // what was new stayed marked while the user looked
                     seen_at = Some(seen(&store, &w.id));
@@ -352,6 +352,17 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                         }
                         rhythm.asked = true;
                     }
+                    Outcome::Send => {
+                        // against the log as it is now: the agent may just have finished
+                        news |= w.update();
+                        let sent = ctl.letter().map(|(to, text)| agent_status::inbox::post(&store, &w.session, to, text, now()));
+                        match sent {
+                            Some(Err(why)) => ctl.not_sent(why, Instant::now()),
+                            _ => ctl.sent(),
+                        }
+                        news |= w.update();
+                        rhythm.asked = true;
+                    }
                     Outcome::Redraw => rhythm.asked = true,
                     Outcome::Nothing => {}
                 }
@@ -370,7 +381,6 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                 pictures = agent_status::graphics::detect(&env, &host);
                 rhythm.asked = true;
             }
-            Ok(Msg::Term(_)) => {}
             // a safety net for missed inotify events, once a second
             Err(RecvTimeoutError::Timeout) if last_poll.elapsed() >= Duration::from_secs(1) => {
                 last_poll = Instant::now();
@@ -383,7 +393,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     };
     drop(pictures); // frees what the terminal holds for us
     mouse(false);
-    let _ = execute!(std::io::stdout(), DisableFocusChange);
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableFocusChange);
     ratatui::restore();
     result
 }

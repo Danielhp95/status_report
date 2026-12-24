@@ -91,7 +91,7 @@ fn mark(k: Kind, t: &Theme) -> Span<'static> {
 
 fn agent_node(vm: &ViewModel, a: &AgentRow, t: &Theme) -> Node {
     let kind = kind_of(a);
-    let right = match (a.running, a.took_s) {
+    let mut right = match (a.running, a.took_s) {
         (true, _) => {
             let steps = if a.steps_total > 1 { format!("{}/{}", a.steps_done, a.steps_total) } else { String::new() };
             let mut r = vec![Span::styled(format!("{steps}  {:>4}", ago(a.age_s)), st(t.dim))];
@@ -106,6 +106,9 @@ fn agent_node(vm: &ViewModel, a: &AgentRow, t: &Theme) -> Node {
             vec![Span::styled(text, st(c))]
         }
     };
+    if let Some(m) = &a.message {
+        right.insert(0, Span::styled(format!("{}  ", super::posted(m)), st(t.accent)));
+    }
     let detail = if a.running { a.detail.clone() } else { a.result.clone().unwrap_or_else(|| a.detail.clone()) };
     Node {
         kind,

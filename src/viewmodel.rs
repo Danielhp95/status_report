@@ -129,6 +129,8 @@ pub struct Looking {
     pub log: Vec<LogRow>,
     /// The user's last message to it.
     pub message: Option<MessageRow>,
+    /// How a message typed now would get to it.
+    pub way: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -1108,7 +1110,19 @@ fn looking(s: &Session, a: &Agent, now: f64) -> Looking {
         gone: a.tool_count.saturating_sub(a.commands.len() as u64),
         log: log_of(s, a, now),
         message: last_message(s, &a.id, now).map(|(_, m)| m),
+        way: way_to(s, a, now),
     }
+}
+
+fn way_to(s: &Session, a: &Agent, now: f64) -> String {
+    let main = a.id == MAIN;
+    let how = match a.running_now(now) {
+        _ if main && s.idle() => "idle: this wakes it".into(),
+        _ if !main && !a.running() => return "finished: the main agent gets this, and starts it again with it".into(),
+        Some((_, began, _)) => format!("it gets this when its step ends, {} so far", crate::render::ago(now - began)),
+        None => "it gets this at its next step".into(),
+    };
+    if main { format!("{how} · questions are answered in the chat") } else { how }
 }
 
 /// Why a step failed, in one line: what follows the exit code, if anything does.

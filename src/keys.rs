@@ -1,6 +1,7 @@
 //! Every key and mouse action of the pane, in one table: `input` looks up here what one
 //! does, and the `?` popup and `--help` print it. What is not here does nothing.
 
+use crate::draft::Edit;
 use ratatui::crossterm::event::KeyCode::{self, *};
 
 /// What is pressed.
@@ -8,6 +9,8 @@ use ratatui::crossterm::event::KeyCode::{self, *};
 pub enum Press {
     Key(KeyCode),
     Ctrl(char),
+    Shift(KeyCode),
+    Alt(KeyCode),
     /// The number of an artifact's row.
     Digit,
     /// Right after a set's number, the letter of one of its pictures.
@@ -49,21 +52,30 @@ pub enum Act {
     Refresh,
     Help,
     Quit,
+    /// Open the box to write to an agent in, and what its keys do there. The rest is text.
+    Write,
+    Edit(Edit),
+    NewLine,
+    Send,
+    Shut,
 }
 
 // Where a press is: on the pane or on an agent's page, with the highlight (or the mouse) on
-// nothing, on an agent or on an artifact; or on the popup, which lies over both.
-pub const PANE: u8 = 0b000_0111;
-pub const PAGE: u8 = 0b011_1000;
-pub const FREE: u8 = 0b000_1001;
-pub const AGENT: u8 = 0b001_0010;
-pub const ARTIFACT: u8 = 0b010_0100;
-pub const POPUP: u8 = 0b100_0000;
-const ANY: u8 = PANE | PAGE;
-const LIT: u8 = AGENT | ARTIFACT;
+// nothing, on an agent or on an artifact; on the line to write in, on a page; in the box it
+// opens; or on the window with the keys, which lies over all of it.
+pub const PANE: u16 = 0b0_0000_0111;
+pub const PAGE: u16 = 0b1_0011_1000;
+pub const FREE: u16 = 0b0_0000_1001;
+pub const AGENT: u16 = 0b0_0001_0010;
+pub const ARTIFACT: u16 = 0b0_0010_0100;
+pub const POPUP: u16 = 0b0_0100_0000;
+pub const BOX: u16 = 0b0_1000_0000;
+pub const LINE: u16 = 0b1_0000_0000;
+const ANY: u16 = PANE | PAGE;
+const LIT: u16 = AGENT | ARTIFACT;
 
 /// Presses that do the same in the same places.
-type Bind = (u8, &'static [Press], Act);
+type Bind = (u16, &'static [Press], Act);
 
 pub struct Row {
     pub binds: &'static [Bind],
@@ -134,10 +146,36 @@ pub const TABLE: &[Group] = &[
         ],
     },
     Group {
+        title: "WRITING TO AN AGENT",
+        rows: &[
+            Row {
+                binds: &[(PAGE & FREE, &[c('m'), Press::Key(Enter)], Act::Write), (AGENT, &[c('m')], Act::Write), (LINE, &[Press::Click], Act::Write)],
+                says: "write to this page's agent, or the one highlighted",
+            },
+            Row { binds: &[(BOX, &[Press::Key(Enter)], Act::Send)], says: "send it, to that agent alone" },
+            Row { binds: &[(BOX, &[Press::Shift(Enter), Press::Alt(Enter), Press::Ctrl('j')], Act::NewLine)], says: "start a new line" },
+            Row {
+                binds: &[
+                    (BOX, &[Press::Key(Left)], Act::Edit(Edit::Left)),
+                    (BOX, &[Press::Key(Right)], Act::Edit(Edit::Right)),
+                    (BOX, &[Press::Key(Up)], Act::Edit(Edit::Up)),
+                    (BOX, &[Press::Key(Down)], Act::Edit(Edit::Down)),
+                    (BOX, &[Press::Key(Home)], Act::Edit(Edit::Start)),
+                    (BOX, &[Press::Key(End)], Act::Edit(Edit::End)),
+                ],
+                says: "move in what you typed",
+            },
+            Row { binds: &[(BOX, &[Press::Ctrl('a')], Act::Edit(Edit::Start)), (BOX, &[Press::Ctrl('e')], Act::Edit(Edit::End))], says: "to the start or the end of the row" },
+            Row { binds: &[(BOX, &[Press::Key(Backspace)], Act::Edit(Edit::Back)), (BOX, &[Press::Key(Delete)], Act::Edit(Edit::Delete))], says: "take out the character before, or after" },
+            Row { binds: &[(BOX, &[Press::Ctrl('w')], Act::Edit(Edit::BackWord)), (BOX, &[Press::Ctrl('u')], Act::Edit(Edit::BackRow))], says: "take out the word before, or the row" },
+            Row { binds: &[(BOX, &[Press::Key(Esc)], Act::Shut)], says: "put it aside: what you typed stays" },
+        ],
+    },
+    Group {
         title: "ARTIFACTS",
         rows: &[
             Row { binds: &[(ARTIFACT, &[Press::Click, Press::Key(Enter), c('o')], Act::Open)], says: "open it; a click on a set unfolds it, ⏎ shows all of it" },
-            Row { binds: &[(FREE, &[Press::Key(Enter), c('o')], Act::Newest)], says: "with nothing highlighted: open the newest" },
+            Row { binds: &[(FREE, &[c('o')], Act::Newest), (PANE & FREE, &[Press::Key(Enter)], Act::Newest)], says: "with nothing highlighted: open the newest" },
             Row { binds: &[(ARTIFACT, &[Press::RightClick, c('p'), c(' ')], Act::Preview)], says: "preview it, large" },
             Row { binds: &[(ARTIFACT, &[c('y')], Act::Copy)], says: "copy its path or its link" },
             Row { binds: &[(ANY, &[Press::Digit], Act::Number), (ANY, &[Press::Letter], Act::Picture)], says: "open the row with that number, then a picture of its set" },
@@ -151,14 +189,14 @@ pub const TABLE: &[Group] = &[
             Row { binds: &[(ANY, &[c('r')], Act::Refresh)], says: "ask the agents for a fresh status; on a page, only its own" },
             Row { binds: &[(ANY, &[c('?')], Act::Help)], says: "show these keys" },
             Row { binds: &[(POPUP, &[c('?'), Press::Key(Esc), c('q'), Press::Click], Act::Help)], says: "close this list" },
-            Row { binds: &[(PANE, &[c('q')], Act::Quit), (ANY | POPUP, &[Press::Ctrl('c')], Act::Quit)], says: "close the pane" },
+            Row { binds: &[(PANE, &[c('q')], Act::Quit), (ANY | POPUP | BOX, &[Press::Ctrl('c')], Act::Quit)], says: "close the pane" },
             Row { binds: &[(0, &[Press::Terminal("shift+drag")], Act::Copy)], says: "select text, as the pane takes the clicks" },
         ],
     },
 ];
 
 /// What a press does at `at`; `is` says whether it is the one a bind names.
-pub fn find(at: u8, is: impl Fn(Press) -> bool) -> Option<Act> {
+pub fn find(at: u16, is: impl Fn(Press) -> bool) -> Option<Act> {
     let mut binds = TABLE.iter().flat_map(|g| g.rows).flat_map(|r| r.binds);
     binds.find(|(on, presses, _)| on & at != 0 && presses.iter().any(|p| is(*p))).map(|b| b.2)
 }
@@ -180,9 +218,13 @@ fn name(p: Press) -> String {
             PageDown => "PgDn".into(),
             Home => "home".into(),
             End => "end".into(),
+            Backspace => "backspace".into(),
+            Delete => "del".into(),
             k => format!("{k:?}"),
         },
         Press::Ctrl(c) => format!("ctrl+{c}"),
+        Press::Shift(k) => format!("shift+{}", name(Press::Key(k))),
+        Press::Alt(k) => format!("alt+{}", name(Press::Key(k))),
         Press::Digit => "1–9".into(),
         Press::Letter => "a b …".into(),
         Press::Then(a, b) => format!("{a} {b}"),
@@ -198,6 +240,7 @@ fn name(p: Press) -> String {
 impl Row {
     /// Its keys by name, each once; a dot between those that do different things.
     pub fn keys(&self) -> String {
+        let apart = |a: Act, b: Act| a != b && !matches!((a, b), (Act::Edit(_), Act::Edit(_)));
         let mut out: Vec<String> = Vec::new();
         let mut last = None;
         for (_, presses, act) in self.binds {
@@ -205,7 +248,7 @@ impl Row {
                 if out.contains(&n) {
                     continue;
                 }
-                if last.is_some_and(|l| l != *act) {
+                if last.is_some_and(|l| apart(l, *act)) {
                     out.push("·".into());
                 }
                 last = Some(*act);
@@ -237,9 +280,9 @@ mod tests {
 
     #[test]
     fn a_press_does_one_thing_in_one_place() {
-        let mut seen: Vec<(u8, Press)> = Vec::new();
+        let mut seen: Vec<(u16, Press)> = Vec::new();
         for (on, presses, _) in TABLE.iter().flat_map(|g| g.rows).flat_map(|r| r.binds) {
-            for (bit, p) in (0..8).filter(|b| on >> b & 1 == 1).flat_map(|b| presses.iter().map(move |p| (b, *p))) {
+            for (bit, p) in (0..16).filter(|b| on >> b & 1 == 1).flat_map(|b| presses.iter().map(move |p| (b, *p))) {
                 assert!(!seen.contains(&(bit, p)), "{p:?} does two things in place {bit}");
                 seen.push((bit, p));
             }

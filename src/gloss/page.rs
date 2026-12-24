@@ -15,7 +15,12 @@ pub struct Place {
     pub last: usize,
     /// Rows in sight.
     pub room: usize,
+    /// The cells of a row in the box one writes in, when it is open.
+    pub across: usize,
 }
+
+/// The most rows of a message the box shows at once.
+const BOX: usize = 6;
 
 type Rows = (Vec<Line<'static>>, Vec<BlockHit>);
 
@@ -24,10 +29,18 @@ pub(super) fn frame(vm: &ViewModel, l: &Looking, ui: &Ui, frame_no: usize, width
     let (mut head, mut head_hits) = head(vm, l, ui, frame_no, width, t);
     let mut foot = foot(l, ui, width, t);
     // a pane too short for all of them keeps the first line and some rows of the page
-    while !foot.is_empty() && head.len() + foot.len() + 3 > height {
+    let open = ui.writing.then(|| write_box(l, ui, width, height, t));
+    let write = open.unwrap_or_else(|| vec![write_line(l, ui, width, t)]);
+    let least = if ui.writing { 1 } else { 3 };
+    while !foot.is_empty() && head.len() + write.len() + foot.len() + 3 > height {
         foot.pop();
     }
-    head.truncate(height.saturating_sub(3).max(1));
+    let keys = !foot.is_empty();
+    let on_foot = foot.len();
+    if ui.writing || head.len() + write.len() + foot.len() + 3 <= height {
+        foot.extend(write);
+    }
+    head.truncate(height.saturating_sub(least.max(if ui.writing { foot.len() } else { 0 })).max(1));
     head_hits.retain(|h| h.0 < head.len());
     let room = height.saturating_sub(head.len() + foot.len());
     let cx = Cx { t, ui, gfx, height: room, steps: Steps { main: 0, helper: 2, rows: 2 }, elsewhere: None };
@@ -36,8 +49,8 @@ pub(super) fn frame(vm: &ViewModel, l: &Looking, ui: &Ui, frame_no: usize, width
     let len = lines.len() + l.gone as usize;
     let last = lines.len().saturating_sub(room);
     let top = ui.from_end.map_or(0, |n| len.saturating_sub(n)).min(last);
-    let place = Place { len, top, last, room };
-    if let Some(keys) = foot.first_mut().filter(|_| ui.focused) {
+    let place = Place { len, top, last, room, across: if ui.writing { across(width) } else { 0 } };
+    if let Some(keys) = foot.first_mut().filter(|_| ui.focused && keys) {
         let more: Vec<String> = [(top, '↑'), (last - top, '↓')].iter().filter(|(n, _)| *n > 0).map(|(n, a)| format!("{a} {n}")).collect();
         *keys = flush(std::mem::take(&mut keys.spans), vec![Span::styled(more.join(" "), st(t.dim))], width);
     }
@@ -46,7 +59,9 @@ pub(super) fn frame(vm: &ViewModel, l: &Looking, ui: &Ui, frame_no: usize, width
     let shown: Vec<Line<'static>> = lines.into_iter().skip(top).take(room).collect();
     let (shown, placements) = whole_pictures(shown, placements, "▣ scroll to see it", t, gfx);
     let hits = hits.into_iter().filter(|h| (top..top + room).contains(&h.0)).map(|(r, c, h)| (r - top + from, c, h));
-    let hits = head_hits.into_iter().chain(hits).filter(|h| h.0 < height && h.1.start < width.min(h.1.end));
+    let first = height.saturating_sub(foot.len()) + on_foot;
+    let write_hits = (first..height).map(|r| (r, 0..width, HitTarget::Write)).collect::<Vec<_>>();
+    let hits = head_hits.into_iter().chain(hits).chain(write_hits).filter(|h| h.0 < height && h.1.start < width.min(h.1.end));
     let hits = hits.map(|(r, c, target)| Hit { row: r as u16, cols: c.start as u16..c.end.min(width) as u16, target, again: false }).collect();
     let mut out = head;
     out.extend(shown);
@@ -108,13 +123,66 @@ fn foot(l: &Looking, ui: &Ui, width: usize, t: &Theme) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     if let Some(f) = &ui.footer {
         out.push(fit(Line::from(Span::styled(format!("  {}", clean(f)), st(t.gold))), width));
-    } else if ui.focused {
+    } else if ui.focused && !ui.writing {
         out.push(fit(Line::from(Span::styled("  esc back · ? keys", st(t.dim))), width));
     }
     if let Some(m) = &l.message {
         out.push(flush(vec![Span::styled("  ✉ ", st(t.accent)), Span::styled(clean(&m.text), st(t.fg))], vec![Span::styled(m.says.clone(), st(t.dim))], width));
     }
     out
+}
+
+fn across(width: usize) -> usize {
+    width.saturating_sub(4).max(1)
+}
+
+/// The line that opens the box: to whom, or what is typed and not sent.
+fn write_line(l: &Looking, ui: &Ui, width: usize, t: &Theme) -> Line<'static> {
+    let draft = ui.draft.as_ref().map(|d| clean(d.text())).filter(|d| !d.trim().is_empty());
+    let says = match draft {
+        Some(d) => vec![Span::styled("not sent: ", st(t.gold)), Span::styled(d, st(t.fg))],
+        None => vec![Span::styled(format!("write to {}", clean(&l.name)), st(t.dim))],
+    };
+    flush([vec![Span::styled("  › ", st(t.accent))], says].concat(), vec![Span::styled("m", st(t.dim))], width)
+}
+
+/// The box: what is typed, the rows around the cursor, and on its edge how it gets there. In
+/// a pane too short for that, the row with the cursor.
+fn write_box(l: &Looking, ui: &Ui, width: usize, height: usize, t: &Theme) -> Vec<Line<'static>> {
+    let blank = crate::draft::Draft::default();
+    let draft = ui.draft.as_ref().unwrap_or(&blank);
+    let rows = draft.rows(across(width));
+    let (row, _) = draft.cursor(&rows);
+    let framed = height >= 5;
+    let most = if framed { height.saturating_sub(4).clamp(1, BOX) } else { 1 };
+    let from = (row + 1).saturating_sub(most).min(rows.len().saturating_sub(most));
+    let text = |i: usize| {
+        let r = rows[i].clone();
+        let (all, at) = (draft.text(), draft.at());
+        if i != row {
+            return Line::from(Span::styled(all[r].to_string(), st(t.fg)));
+        }
+        let under = all[at..r.end].chars().next().map_or(String::new(), String::from);
+        let lit = if ui.focused { st(t.fg).add_modifier(Modifier::REVERSED) } else { st(t.fg) };
+        let after = all[at + under.len()..r.end].to_string();
+        Line::from(vec![Span::styled(all[r.start..at].to_string(), st(t.fg)), Span::styled(if under.is_empty() { " ".into() } else { under }, lit), Span::styled(after, st(t.fg))])
+    };
+    let body: Vec<Line<'static>> = (from..(from + most).min(rows.len())).map(text).collect();
+    if !framed {
+        return body;
+    }
+    let keys = "⏎ send · esc aside";
+    let to = |room: usize| fit(Line::from(clean(&l.name)), room).spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+    let right = if width >= 46 { keys } else { "" };
+    let title = format!("to {}", to(width.saturating_sub(w(right) + 13)));
+    let mut lines = card(&title, right, body, width, t.accent, st(t.accent).add_modifier(Modifier::BOLD));
+    let says = fit(Line::from(l.way.clone()), width.saturating_sub(6)).spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+    let fill = width.saturating_sub(5 + w(&says));
+    if let Some(edge) = lines.last_mut().filter(|_| width >= 12) {
+        let b = st(t.accent);
+        *edge = fit(Line::from(vec![Span::styled("╰─ ", b), Span::styled(says, st(t.dim)), Span::raw(" "), Span::styled(format!("{}╯", "─".repeat(fill)), b)]), width);
+    }
+    lines
 }
 
 /// Everything there is of the agent, unfolded: its pane first, then all it did, newest
@@ -379,14 +447,14 @@ mod tests {
         let ui = |from_end| Ui { focused: true, from_end, ..Default::default() };
         let (out, f) = draw(&vm, &ui(None), 88, 24);
         let p = f.page.unwrap();
-        assert!(out[23].trim_end().ends_with(&format!("↓ {}", p.last)) && out[23].contains("esc back"), "{}", out[23]);
+        assert!(out[22].trim_end().ends_with(&format!("↓ {}", p.last)) && out[22].contains("esc back"), "{}", out[22]);
         let (out, _) = draw(&vm, &ui(Some(p.len - 10)), 88, 24);
-        assert!(out[23].trim_end().ends_with(&format!("↑ 10 ↓ {}", p.last - 10)), "{}", out[23]);
+        assert!(out[22].trim_end().ends_with(&format!("↑ 10 ↓ {}", p.last - 10)), "{}", out[22]);
         let (out, _) = draw(&vm, &ui(Some(1)), 88, 24);
-        assert!(out[23].trim_end().ends_with(&format!("↑ {}", p.last)), "{}", out[23]);
+        assert!(out[22].trim_end().ends_with(&format!("↑ {}", p.last)), "{}", out[22]);
         // all of it in sight: nothing to say
         let (out, _) = draw(&look(&team(), "h1", 100.0), &ui(None), 88, 60);
-        assert!(!out[59].contains('↓'), "{}", out[59]);
+        assert!(!out[58].contains('↓'), "{}", out[58]);
         // a long list of files is named in full
         evs.extend((0..12).map(|i| ev(80.0 + i as f64 * 0.1, "h1", "command", json!({"summary": format!("Read a-rather-long-file-name-{i:02}.png"), "ok": true, "tool": "Read"}))));
         let (out, _) = draw(&look(&evs, "h1", 100.0), &ui(None), 60, 60);
@@ -465,6 +533,53 @@ mod tests {
         assert_eq!(hit_at(&f.hits, 30, at(&out, "● index the corpus") as u16), Some(HitTarget::Agent(place("h2"))));
     }
 
+    /// The line to write in names its agent; opened, the box shows what is typed, the cursor,
+    /// and how it will get there.
+    #[test]
+    fn a_page_has_a_box_to_write_to_its_agent() {
+        let vm = look(&team(), "h1", 100.0);
+        let (out, f) = draw(&vm, &Ui::default(), 88, 30);
+        let line = at(&out, "› write to search lane");
+        assert_eq!((line, hit_at(&f.hits, 5, line as u16)), (29, Some(HitTarget::Write)));
+        let mut draft = crate::draft::Draft::new("also look at the corks, please, and at the rest of what is there: ");
+        let (out, _) = draw(&vm, &Ui { draft: Some(draft.clone()), ..Default::default() }, 88, 30);
+        assert!(out[29].contains("not sent: also look at the corks"), "{}", out[29]);
+        let ui = |d: &crate::draft::Draft| Ui { draft: Some(d.clone()), writing: true, focused: true, ..Default::default() };
+        let (out, f) = draw(&vm, &ui(&draft), 60, 30);
+        let top = at(&out, "╭─ to search lane");
+        assert!(out[top].contains("⏎ send · esc aside") && out[29].contains("it gets this when its step ends, 30s so far"), "{out:#?}");
+        assert!(out[top + 1].starts_with("│ also look at the corks") && out[29].ends_with('╯'), "{out:#?}");
+        assert_eq!(f.page.unwrap().across, 56);
+        // more than six rows: those around the cursor
+        draft.insert(&(0..9).map(|i| format!("\nrow {i}")).collect::<String>());
+        let (out, _) = draw(&vm, &ui(&draft), 60, 30);
+        assert!(out[28].contains("row 8") && out[23].contains("row 3") && out[22].contains("╭─ to"), "{out:#?}");
+        let cursor = |f: &Frame| f.lines.iter().flat_map(|l| &l.spans).filter(|s| s.style.add_modifier.contains(ratatui::style::Modifier::REVERSED)).count();
+        // whatever the size, what is typed is in sight
+        for (w, h) in (12..=120).step_by(9).flat_map(|w| (1..40).map(move |h| (w, h))) {
+            let (out, f) = draw(&vm, &ui(&draft), w, h);
+            assert!(f.lines.iter().all(|l| line_width(l) <= w) && out.len() == h, "{w}x{h}");
+            assert!(h < 2 || cursor(&f) == 1 && out.iter().any(|l| l.contains("row 8")), "{w}x{h}: {out:#?}");
+        }
+    }
+
+    /// How a message would get there, for each that one can write to.
+    #[test]
+    fn the_box_says_how_it_gets_there() {
+        let evs = team();
+        let way = |evs: &[Event], id: &str| look(evs, id, 100.0).looking.unwrap().way;
+        assert_eq!(way(&evs, MAIN), "it gets this at its next step · questions are answered in the chat");
+        assert_eq!(way(&evs, "h2"), "it gets this at its next step");
+        assert_eq!(way(&evs, "h0"), "finished: the main agent gets this, and starts it again with it");
+        let idle = [&evs[..], &[ev(90.0, MAIN, "turn_end", json!({}))]].concat();
+        assert!(way(&idle, MAIN).starts_with("idle: this wakes it · "));
+        // where the last one is, in the overview too
+        let sent = [&evs[..], &[ev(95.0, "h1", "message", json!({"id": "m", "text": "the corks too"}))]].concat();
+        let vm = build(&Session::from_events("s", &sent), &ViewState { now: 100.0, ..Default::default() });
+        let (out, _) = draw(&vm, &Ui::default(), 100, 40);
+        assert!(out[at(&out, "● search lane")].contains("✉ waiting"), "{out:#?}");
+    }
+
     #[test]
     fn a_page_keeps_its_shape_at_any_size() {
         let mut evs = team();
@@ -479,7 +594,7 @@ mod tests {
                         assert_eq!(out.len(), h, "{w}x{h}");
                         assert!(f.lines.iter().all(|l| line_width(l) <= w), "{w}x{h}: {out:#?}");
                         assert!(f.hits.iter().all(|x| (x.row as usize) < h && x.cols.end as usize <= w), "{w}x{h}");
-                        let Place { len, last, top, room } = f.page.unwrap();
+                        let Place { len, last, top, room, .. } = f.page.unwrap();
                         assert!(top <= last && last <= len && room <= h, "{w}x{h}");
                     }
                 }

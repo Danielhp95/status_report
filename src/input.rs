@@ -5,6 +5,7 @@
 //! What each key and click does is looked up in [`crate::keys`]; here is how it is done.
 
 use crate::gloss::{Hit, HitTarget, Place, Ui};
+use crate::draft::Draft;
 use crate::keys::{self, Act, Press};
 use crate::open::{self, Display, Refusal, Target};
 use crate::viewmodel::{ArtifactGroupRow, ArtifactRow, ViewModel};
@@ -123,6 +124,8 @@ pub enum Outcome {
     Top,
     /// Ask the agents (on a page: its own) for a fresh status, and read the log again.
     Refresh,
+    /// Send [`Controller::letter`].
+    Send,
     Quit,
 }
 
@@ -154,6 +157,10 @@ pub struct Controller {
     /// The window with the keys, scrolled to this row, and how it was last drawn.
     help: Option<usize>,
     window: Place,
+    /// What was typed to each agent and not sent, by its id, and whether the box with the
+    /// page's own is open.
+    drafts: HashMap<String, Draft>,
+    writing: bool,
 }
 
 /// The artifact `t` stands for: its set's place, the set, and the item (None: the set).
@@ -166,7 +173,8 @@ fn item(vm: &ViewModel, t: HitTarget) -> Option<(usize, &ArtifactGroupRow, Optio
 /// The targets in drawing order, each once: in its own row, not where free space repeats it.
 fn order(hits: &[Hit]) -> Vec<HitTarget> {
     let mut out: Vec<HitTarget> = Vec::new();
-    let mut rows: Vec<&Hit> = hits.iter().filter(|h| !h.again).collect();
+    // the line to write in has a key of its own
+    let mut rows: Vec<&Hit> = hits.iter().filter(|h| !h.again && h.target != HitTarget::Write).collect();
     rows.sort_by_key(|h| (h.row, h.cols.start));
     for h in rows {
         if !out.contains(&h.target) {
@@ -191,6 +199,8 @@ impl Controller {
             closed: self.closed.clone(),
             from_end: self.from_end,
             help: self.help,
+            draft: self.page().and_then(|p| self.drafts.get(p)).cloned(),
+            writing: self.writing,
             notice: self.notice.as_ref().filter(|(_, at)| now.duration_since(*at) < FOOTER).map(|(s, _)| s.clone()),
         }
     }
@@ -210,7 +220,7 @@ impl Controller {
     pub fn drew(&mut self, place: Option<Place>) {
         match place {
             Some(p) => self.place = p,
-            None => (self.page, self.from_end) = (None, None),
+            None => (self.page, self.from_end, self.writing) = (None, None, false),
         }
     }
 
@@ -223,8 +233,30 @@ impl Controller {
     /// Open an agent's page at its top, or (None) go back to the pane.
     fn turn(&mut self, to: Option<String>) -> Outcome {
         self.cursor = self.left.take().filter(|_| to.is_none());
-        (self.page, self.from_end) = (to, None);
+        (self.page, self.from_end, self.writing) = (to, None, false);
         Outcome::Top
+    }
+
+    /// What is typed to the page's agent.
+    fn draft(&mut self) -> &mut Draft {
+        self.drafts.entry(self.page.clone().unwrap_or_default()).or_default()
+    }
+
+    /// What the box says, and to whom.
+    pub fn letter(&self) -> Option<(&str, &str)> {
+        let page = self.page()?;
+        Some((page, self.drafts.get(page)?.text()))
+    }
+
+    /// Say why it can't go; what was typed stays.
+    pub fn not_sent(&mut self, why: String, now: Instant) {
+        self.say(why, now);
+    }
+
+    /// The letter is on its way: the box is done with it.
+    pub fn sent(&mut self) {
+        self.writing = false;
+        self.drafts.remove(self.page.as_deref().unwrap_or_default());
     }
 
     /// The page `by` places on from this one; the pane comes before the first and after the
@@ -303,18 +335,24 @@ impl Controller {
                     _ => Outcome::Nothing,
                 }
             }
+            // a paste is text, never keys
+            Event::Paste(s) if self.writing => {
+                self.draft().insert(s);
+                Outcome::Redraw
+            }
             Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k.code, k.modifiers, vm, hits, now, fx),
             _ => Outcome::Nothing,
         }
     }
 
     /// Where a press is, for the table: on the pane or a page, with `t` highlighted or clicked.
-    fn place_of(&self, t: Option<HitTarget>) -> u8 {
+    fn place_of(&self, t: Option<HitTarget>) -> u16 {
         let on = match t {
             _ if self.help.is_some() => return keys::POPUP,
             None => keys::FREE,
             Some(HitTarget::Artifact { .. }) => keys::ARTIFACT,
             Some(HitTarget::Agent(_) | HitTarget::Overview) => keys::AGENT,
+            Some(HitTarget::Write) => keys::LINE,
         };
         on & if self.page.is_some() { keys::PAGE } else { keys::PANE }
     }
@@ -325,13 +363,17 @@ impl Controller {
         if self.cursor.is_some_and(|c| !order(hits).contains(&c)) {
             self.cursor = None;
         }
-        let at = self.place_of(self.cursor);
-        let ctrl = mods.contains(KeyModifiers::CONTROL);
-        let plain = !ctrl && !mods.contains(KeyModifiers::ALT);
+        let at = if self.writing { keys::BOX } else { self.place_of(self.cursor) };
+        let [ctrl, alt, shift] = [KeyModifiers::CONTROL, KeyModifiers::ALT, KeyModifiers::SHIFT].map(|m| mods.contains(m));
+        let plain = !ctrl && !alt;
         let typed = match code {
             KeyCode::Char(c) if plain => Some(c),
             _ => None,
         };
+        if let Some(c) = typed.filter(|_| self.writing) {
+            self.draft().insert(&c.to_string());
+            return Outcome::Redraw;
+        }
         // the letter of a picture right after its set's number, and the second of two keys,
         // go before what either does alone
         let picture = picked.and_then(|group| {
@@ -341,7 +383,10 @@ impl Controller {
         let row = typed.and_then(|c| c.to_digit(10)?.checked_sub(1)).map(|d| HitTarget::Artifact { group: d as usize, item: None });
         let second = |p: Press| matches!((p, first, typed), (Press::Then(a, b), Some(x), Some(y)) if (a, b) == (x, y));
         let alone = |p: Press| match p {
-            Press::Key(k) => plain && k == code,
+            // shift+⏎ is no ⏎; of a capital, or shift+tab, the key itself says it
+            Press::Key(k) => plain && k == code && !(shift && k == KeyCode::Enter),
+            Press::Shift(k) => plain && shift && k == code,
+            Press::Alt(k) => alt && !ctrl && k == code,
             Press::Ctrl(c) => ctrl && code == KeyCode::Char(c),
             Press::Digit => row.is_some(),
             _ => false,
@@ -446,6 +491,25 @@ impl Controller {
                     self.toggle(group, vm, hits);
                     self.cursor = self.cursor.map(|_| HitTarget::Artifact { group, item: None });
                 }
+            }
+            (Act::Write, _) => {
+                let to = if let Some(HitTarget::Agent(i)) = t { vm.everyone.get(i).map(|w| w.id.clone()) } else { self.page.clone() };
+                let Some(to) = to else { return Outcome::Nothing };
+                if self.page() != Some(&to) {
+                    let from = self.cursor.filter(|_| !page);
+                    self.turn(Some(to));
+                    self.left = from;
+                }
+                self.writing = true;
+                self.cursor = None;
+                return Outcome::Top;
+            }
+            (Act::Send, _) if self.letter().is_some_and(|l| !l.1.trim().is_empty()) => return Outcome::Send,
+            (Act::Send | Act::Shut, _) => self.writing = false,
+            (Act::NewLine, _) => self.draft().insert("\n"),
+            (Act::Edit(e), _) => {
+                let across = self.place.across;
+                self.draft().edit(e, across);
             }
             (Act::Refresh, _) => return Outcome::Refresh,
             (Act::Help, _) => (self.help, self.window) = (if self.help.is_some() { None } else { Some(0) }, Place::default()),
@@ -833,6 +897,56 @@ mod tests {
         rows.iter().filter_map(|r| r.split_once("  ")).map(|(keys, _)| keys.split([' ', '·']).filter(|k| !k.is_empty()).map(str::to_string).collect()).collect()
     }
 
+    /// What is typed goes to the page's agent alone, stays while one looks elsewhere, and no
+    /// letter of it does what it does outside the box.
+    #[test]
+    fn typing_to_one_agent() {
+        let (_d, vm, hits) = team();
+        let (t0, mut fx, mut c) = (Instant::now(), Rec::default(), Controller::new());
+        c.handle(&Event::FocusGained, &vm, &hits, t0, &mut fx);
+        let place = Place { len: 100, top: 0, last: 80, room: 20, across: 30 };
+        let mut press = |c: &mut Controller, ev: Event| {
+            let out = c.handle(&ev, &vm, &hits, t0, &mut fx);
+            c.drew(c.page().map(|_| place));
+            out
+        };
+        let ch = |c: char| key(KeyCode::Char(c));
+        let with = |k: KeyCode, m: KeyModifiers| Event::Key(KeyEvent::new(k, m));
+        // on the pane with nothing highlighted there is nobody to write to
+        assert_eq!(press(&mut c, ch('m')), Outcome::Nothing);
+        assert_eq!(press(&mut c, Event::Paste("q".into())), Outcome::Nothing, "a paste is no key");
+        press(&mut c, key(KeyCode::Right));
+        press(&mut c, key(KeyCode::Right));
+        let to = c.page().unwrap().to_string();
+        press(&mut c, ch('m'));
+        for k in "quit? 2".chars() {
+            assert_eq!(press(&mut c, ch(k)), Outcome::Redraw, "{k}");
+        }
+        press(&mut c, with(KeyCode::Enter, KeyModifiers::ALT));
+        press(&mut c, with(KeyCode::Enter, KeyModifiers::SHIFT));
+        press(&mut c, Event::Paste("one\r\ntwo".into()));
+        press(&mut c, key(KeyCode::Backspace));
+        assert_eq!(c.letter(), Some((to.as_str(), "quit? 2\n\none\ntw")));
+        // aside, to another page and back: it is still there, and only there
+        press(&mut c, key(KeyCode::Esc));
+        assert!(!c.ui(t0).writing && c.page() == Some(to.as_str()));
+        press(&mut c, key(KeyCode::Left));
+        assert!(c.ui(t0).draft.is_none());
+        press(&mut c, key(KeyCode::Right));
+        press(&mut c, ch('m'));
+        assert_eq!(press(&mut c, key(KeyCode::Enter)), Outcome::Send);
+        assert!(c.ui(t0).writing, "until it is sent");
+        c.not_sent("no".into(), t0);
+        assert!(c.ui(t0).draft.is_some() && c.ui(t0).writing);
+        c.sent();
+        assert!(c.ui(t0).draft.is_none() && !c.ui(t0).writing);
+        // with nothing typed ⏎ closes it
+        press(&mut c, ch('m'));
+        press(&mut c, ch(' '));
+        assert_eq!(press(&mut c, key(KeyCode::Enter)), Outcome::Redraw);
+        assert!(!c.ui(t0).writing);
+    }
+
     /// Whatever a key does, wherever, the popup lists it; and nothing it lists is dead.
     #[test]
     fn the_popup_lists_every_key_that_does_something_and_no_other() {
@@ -846,6 +960,8 @@ mod tests {
         for (name, code) in [("⏎", KeyCode::Enter), ("tab", KeyCode::Tab), ("shift+tab", KeyCode::BackTab), ("esc", KeyCode::Esc), ("↑", KeyCode::Up), ("↓", KeyCode::Down), ("←", KeyCode::Left), ("→", KeyCode::Right), ("PgUp", KeyCode::PageUp), ("PgDn", KeyCode::PageDown), ("home", KeyCode::Home), ("end", KeyCode::End), ("del", KeyCode::Delete), ("ins", KeyCode::Insert), ("backspace", KeyCode::Backspace), ("F1", KeyCode::F(1)), ("F5", KeyCode::F(5))] {
             all.push((name.into(), key(code)));
         }
+        all.push(("shift+⏎".into(), Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT))));
+        all.push(("alt+⏎".into(), Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT))));
         let (_d, vm, hits) = team();
         let t0 = Instant::now();
         // the pane and a page: with nothing highlighted, an artifact, and an agent; a digit
@@ -856,15 +972,23 @@ mod tests {
             b.push(&help);
             b
         }));
+        // and the box to write in, with something in it
+        let (write, space, left) = (key(KeyCode::Char('m')), key(KeyCode::Char(' ')), key(KeyCode::Left));
+        let typed: Vec<&Event> = vec![&page, &write, &help, &space, &help, &left];
+        before.push(typed.clone());
         let mut works: Vec<String> = Vec::new();
         for first in &before {
             for (name, ev) in &all {
+                // there a character is text
+                if *first == typed && (name.chars().count() == 1 && name.is_ascii() || name == "space") {
+                    continue;
+                }
                 let (mut c, mut fx) = (Controller::new(), Rec::default());
                 c.handle(&Event::FocusGained, &vm, &hits, t0, &mut fx);
                 for ev in first {
                     c.handle(ev, &vm, &hits, t0, &mut fx);
-                    c.drew(c.page().map(|_| Place { len: 100, top: 5, last: 80, room: 20 }));
-                    c.popped(Some(Place { len: 40, top: 5, last: 20, room: 20 }));
+                    c.drew(c.page().map(|_| Place { len: 100, top: 5, last: 80, room: 20, across: 0 }));
+                    c.popped(Some(Place { len: 40, top: 5, last: 20, room: 20, across: 0 }));
                 }
                 fx.log.clear();
                 // a number and a `z` wait for one more key, whichever it is
@@ -901,7 +1025,7 @@ mod tests {
         let open = |c: &mut Controller, fx: &mut Rec| {
             assert_eq!(c.handle(&key(KeyCode::Char('?')), &vm, &hits, t0, fx), Outcome::Redraw);
             assert_eq!(c.ui(t0).help, Some(0));
-            c.popped(Some(Place { len: 30, top: 0, last: 12, room: 18 }));
+            c.popped(Some(Place { len: 30, top: 0, last: 12, room: 18, across: 0 }));
         };
         for close in ['?', 'q', '\u{1b}'] {
             let mut c = Controller::new();
@@ -916,7 +1040,7 @@ mod tests {
             let mut at = |ev: Event| {
                 c.handle(&ev, &vm, &hits, t0, &mut fx);
                 let top = c.ui(t0).help.unwrap();
-                c.popped(Some(Place { len: 30, top, last: 12, room: 18 }));
+                c.popped(Some(Place { len: 30, top, last: 12, room: 18, across: 0 }));
                 top
             };
             assert_eq!([at(key(KeyCode::Char('j'))), at(mouse(MouseEventKind::ScrollDown, 9, 9)), at(key(KeyCode::Up)), at(key(KeyCode::Char('G'))), at(key(KeyCode::Down)), at(key(KeyCode::Home)), at(key(KeyCode::PageDown))], [1, 4, 3, 12, 12, 0, 12]);
@@ -1099,7 +1223,7 @@ mod tests {
         let t0 = Instant::now();
         c.handle(&key(KeyCode::Right), &vm, &[], t0, &mut fx);
         // 100 rows, 20 in sight: as the view draws it after each input
-        let place = |from_end: Option<usize>| Place { len: 100, top: from_end.map_or(0, |n| 100 - n).min(80), last: 80, room: 20 };
+        let place = |from_end: Option<usize>| Place { len: 100, top: from_end.map_or(0, |n| 100 - n).min(80), last: 80, room: 20, across: 0 };
         let mut to = |c: &mut Controller, ev: Event| {
             c.drew(Some(place(c.ui(t0).from_end)));
             assert_eq!(c.handle(&ev, &vm, &[], t0, &mut fx), Outcome::Redraw);
@@ -1140,7 +1264,7 @@ mod tests {
         let t0 = Instant::now();
         c.handle(&Event::FocusGained, &vm, &hits, t0, &mut fx);
         c.handle(&key(KeyCode::Right), &vm, &hits, t0, &mut fx);
-        c.drew(Some(Place { len: 100, top: 0, last: 80, room: 20 }));
+        c.drew(Some(Place { len: 100, top: 0, last: 80, room: 20, across: 0 }));
         c.handle(&key(KeyCode::Tab), &vm, &hits, t0, &mut fx);
         let last = HitTarget::Artifact { group: 3, item: Some(0) };
         for _ in 0..9 {

@@ -150,6 +150,8 @@ pub enum HitTarget {
     Agent(usize),
     /// Back from a page to the whole pane.
     Overview,
+    /// The line of a page to write to its agent in, and the box it opens.
+    Write,
 }
 
 impl HitTarget {
@@ -200,6 +202,22 @@ pub struct Ui {
     pub notice: Option<String>,
     /// The window with all the keys is open, scrolled to this row.
     pub help: Option<usize>,
+    /// What is typed to the page's agent and not sent, and whether its box is open.
+    pub draft: Option<crate::draft::Draft>,
+    pub writing: bool,
+}
+
+/// Where the user's message to an agent is, in a word for its row.
+fn posted(m: &crate::viewmodel::MessageRow) -> String {
+    let word = match m.state.as_str() {
+        "handed" => "handed over",
+        "picked_up" => "picked up",
+        "with_main" => "with main",
+        "passed_on" => "passed on",
+        "unread" => "not read",
+        _ => "waiting",
+    };
+    format!("✉ {word}")
 }
 
 /// A drawn pane: its lines, the pictures to place, and what each artifact's cells are.
@@ -508,7 +526,9 @@ fn now_card(vm: &ViewModel, width: usize, cx: &Cx) -> Block {
     });
     // or why it has not answered `r` yet
     let owes = vm.asked.as_ref().filter(|_| width >= 36).map(|q| format!("↻ {}", says_in(q, width - 14)));
-    let lines = card("now", &owes.or(at_it).unwrap_or_default(), body, width, t.dim, st(t.dim));
+    // or where the user's message to it is, which the foot of its page says at length
+    let mail = vm.message.as_ref().filter(|_| width >= 36 && vm.looking.is_none()).map(posted);
+    let lines = card("now", &owes.or(mail).or(at_it).unwrap_or_default(), body, width, t.dim, st(t.dim));
     // the main agent's own page; on a page there is nowhere further to go
     let opens = vm.looking.is_none() && !vm.everyone.is_empty();
     let hits = (0..lines.len()).filter(|_| opens).map(|r| (r, 0..width, HitTarget::Agent(0))).collect();

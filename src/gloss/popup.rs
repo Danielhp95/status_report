@@ -13,7 +13,7 @@ pub(super) fn lay(f: &mut Frame, top: usize, width: usize, height: usize, t: &Th
     let across = (body.iter().map(line_width).max().unwrap_or(0) + 4).min(width);
     let room = body.len().min(height.saturating_sub(2));
     let last = body.len() - room;
-    let place = Place { len: body.len(), top: top.min(last), last, room };
+    let place = Place { len: body.len(), top: top.min(last), last, room, across: 0 };
     let more = [("↑", place.top), ("↓", last - place.top)].iter().filter(|(_, n)| *n > 0).map(|(a, n)| format!("{a} {n} ")).collect::<String>();
     let right = format!("{more}{}? closes it", if more.is_empty() { "" } else { "· " });
     let window = card("keys", &right, body[place.top..place.top + room].to_vec(), across, t.accent, st(t.fg).add_modifier(Modifier::BOLD));

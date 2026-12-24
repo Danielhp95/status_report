@@ -36,6 +36,10 @@ impl Draft {
         &self.text
     }
 
+    pub fn at(&self) -> usize {
+        self.at
+    }
+
     /// Put `s` in at the cursor: typed, or pasted from whatever else, without its controls.
     pub fn insert(&mut self, s: &str) {
         let s: String = s.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ").chars().filter(|c| *c == '\n' || !c.is_control()).collect();
@@ -114,9 +118,9 @@ impl Draft {
             let (mut from, mut x, mut space) = (start, 0, None);
             for (i, c) in line.char_indices().map(|(i, c)| (start + i, c)) {
                 let w = c.width().unwrap_or(0);
-                // a space may hang over the edge, a word goes to the next row whole
-                if x + w > room && c != ' ' && i > from {
-                    let cut = space.unwrap_or(i);
+                // a space may take the cursor's cell, a word goes to the next row whole
+                if x + w > room + usize::from(c == ' ') && i > from {
+                    let cut = space.filter(|_| c != ' ').unwrap_or(i);
                     rows.push(from..cut);
                     from = cut;
                     x = self.text[from..i].chars().map(|c| c.width().unwrap_or(0)).sum();
@@ -126,6 +130,11 @@ impl Draft {
                 if c == ' ' {
                     space = Some(i + 1);
                 }
+            }
+            // no cell left for the cursor after it
+            if x > room && from < end {
+                rows.push(from..end);
+                from = end;
             }
             rows.push(from..end);
             start = end + 1;
@@ -221,9 +230,11 @@ mod tests {
                 let rows = d.rows(width);
                 assert_eq!(rows.iter().map(|r| &text[r.clone()]).collect::<String>(), text.replace('\n', ""), "{text:?} at {width}");
                 for r in &rows {
-                    let w: usize = text[r.clone()].trim_end().chars().map(|c| c.width().unwrap_or(0)).sum();
-                    assert!(w < width.max(2) || text[r.clone()].chars().filter(|c| c.width() != Some(0)).count() <= 1, "{:?} at {width}", &text[r.clone()]);
+                    let w: usize = text[r.clone()].chars().map(|c| c.width().unwrap_or(0)).sum();
+                    assert!(w <= width.max(2) || text[r.clone()].chars().filter(|c| c.width() != Some(0)).count() <= 1, "{:?} at {width}", &text[r.clone()]);
                 }
+                let (row, col) = d.cursor(&rows);
+                assert!(row + 1 == rows.len() && (col < width.max(1) || width < 3), "{text:?} at {width}: the cursor has its cell: {rows:?}");
                 for e in [Edit::Up, Edit::Left, Edit::Down, Edit::Up, Edit::End, Edit::Up, Edit::Start, Edit::Right, Edit::Down, Edit::Delete, Edit::Up, Edit::Back, Edit::Down, Edit::BackWord, Edit::BackRow] {
                     d.edit(e, width);
                     assert!(d.text.is_char_boundary(d.at) && d.at <= d.text.len(), "{text:?} at {width} after {e:?}");
