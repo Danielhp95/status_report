@@ -4,7 +4,7 @@ A live status pane for Claude Code sessions. Say "report status" once, and a
 tmux pane opens beside the session and keeps itself current from then on:
 
 ```
- ⠼ WORKING   songbook  21m           1 helper · last step 30s            posted 2m ago
+ ⠼ WORKING   songbook  21m                        1 helper · last step 30s
 
 ╭─ now ─────────────────────────────────────────────────────────── for 2m · 3 steps ─╮
 │ ◎ Add search and a keys histogram to songbook                                      │
@@ -36,12 +36,23 @@ tmux pane opens beside the session and keeps itself current from then on:
     1m  ✓ keys + README: 5 tests pass; README updated
 ```
 
+- **NEEDS YOU is for a real stop.** It lights when Claude Code itself waits for you, for
+  leave to run a command or with a question, in the session or in a helper, and names who
+  and what: `? search lane needs you: wants to run: Delete the build folder · 3m`. It goes
+  when you have answered, though the command you allowed may run for long. The oldest
+  comes first, the rest are counted (`+1 more`), and questions the agents post (`ask:`)
+  stand in the same place. The pane never answers for you.
 - **The frame is fixed.** At the top is the state and the pulse (how many
   agents are at work, how long since the last step, a failure until it is
   fixed), then the situation: goal, what the agent is doing now, what's next,
   and the one loud state, NEEDS YOU. Under what it says it is doing are its last
   steps, each with its time, and in the border for how long it has said so and
-  how many steps it took since: they go on when the words fall behind.
+  how many steps it took since: they go on when the words fall behind. Words more than 10
+  minutes old, with work done since, are called that in the header (`words 12m old`).
+- **Silent or slow is said.** A helper with no step, no post and no command running for 5
+  minutes reads `quiet 6m`, before the busy ones, and the header names it. A step that
+  has been running for over a minute and three times what it took before in this session
+  reads `4m · usually 40s`.
 - **In the middle** is the plan, each item with what backs it: a helper's
   progress while it works on it, and "finished, not yet confirmed" (◐) once
   it ends and before the agent ticks it. Each helper hangs under its item, or
@@ -51,10 +62,14 @@ tmux pane opens beside the session and keeps itself current from then on:
   folds the least pressing rows into a count. `show: agents` gives the helpers
   a section of their own. An item in progress says for how long, and a running
   helper what it says it is doing and its last two steps. Then panels the agent
-  declared, and **Artifacts**: what the session made for you to open.
+  declared, and **Artifacts**: what the session made for you to open. At rest it shows three
+  rows at most: a set you are to choose from, what is pinned, what is new to you, what was
+  made for you in the last half hour. The rest is one line, `… 58 earlier`: a click, or
+  `Tab` and `Enter`, lists them all, until you leave the pane.
 - **At the bottom**, in two rows at most, is **since you looked**: how many
   notes, decisions, items done, helpers' results, failures and merges are new to
-  you, and one of them (a failure not yet fixed, else the last). `j`/`k` or the wheel
+  you, and one of them (a failure not yet fixed, else a decision an agent made for you,
+  `◆`, else the last). `j`/`k` or the wheel
   over it opens them all, the older ones after the new, in half the pane; leaving
   the pane folds it. You have looked once you leave the pane, or send a prompt.
 - **Free rows are put to use**, with no layout asked for. A pane 130 columns wide or
@@ -120,7 +135,8 @@ from, so you keep typing:
   opens it through kitty, and tmux's Alt+right-click menu copies it.
 
 The research behind the layout, the copy and the colours is in
-`docs/research/2026-12-16-status-pane-research.md`. The design is in
+`docs/research/2026-12-16-status-pane-research.md`, and what people say they need of such
+tools in `docs/research-2026-12-24.md`. The design is in
 `docs/superpowers/specs/2026-12-16-agent-status-v2-rust-design.md`, and what
 the dogfood sessions taught is in `docs/dogfood/`.
 
@@ -161,6 +177,7 @@ The files are the API. Each session has a directory under
   document or picture written, a commit, merge or push on main;
 - `message` and `message_read`, the user's words to one agent (sent again under the same id
   when they go to the main agent instead), `refresh` and `refresh_read`, the user's `r`;
+- `waiting`, a prompt of Claude Code's that came up for a tool call;
 - `turn_end`;
 - `prompt`.
 
@@ -169,7 +186,8 @@ An agent's status is the fold of its `status` patches.
 **Who writes:**
 - **The agent posts** with `agent-status`.
 - **Hooks log the rest:** tool calls, failures, todos, helpers starting and
-  stopping and what they reported, turns, artifacts. They also tag every
+  stopping and what they reported, prompts that wait for you, turns, artifacts. The hook
+  for a prompt prints nothing, so it never decides one. They also tag every
   `agent-status` command with the session and agent ids.
 - **`open` asks the session:** when the user opens the pane from outside
   Claude Code (a tmux key), `open` writes the session's `ask` file. The
@@ -212,7 +230,7 @@ An agent's status is the fold of its `status` patches.
 | `agent-status preview PATH…` / `--link URL` | what a right-click shows, in a tmux popup: a picture large, a text file paged read-only, any other file's details |
 | `agent-status hook <Event>` | the Claude Code hook handler; never fails |
 | `agent-status prune [--days 14]` | remove old sessions |
-| `agent-status prefs` / `template [NAME]` | the lasting layout and the `turn_end:` hold; saved panel sets |
+| `agent-status prefs` / `template [NAME]` | the lasting layout, the `turn_end:` hold and the `bell:`; saved panel sets |
 
 ## Installing (Nix)
 
@@ -273,6 +291,19 @@ with `agent-status prefs <<'L' … L` to `~/.config/agent-status/layout`; a set 
 panels for a kind of task goes in a template (`agent-status template NAME <<'T'
 … T`, loaded with `use: NAME`). A session's own keys win over the saved ones.
 The prefs file also holds the turn-end hold: `turn_end: on-drift` or `never`.
+
+### Seen from another tmux window
+
+While the pane is open it sets the option `@agent_status` of its tmux window: `ask` while
+NEEDS YOU is up, `failed` when an agent gave up since you looked, else nothing. It changes
+nothing else of tmux's, so to see it, add a mark to your window names:
+
+```tmux
+set -g window-status-format '#I:#W#{?#{==:#{@agent_status},ask}, ?,}#{?#{==:#{@agent_status},failed}, ✗,}'
+```
+
+(`window-status-current-format` for the window you are in.) No bell rings unless you want
+one: `bell: on` in the prefs rings once for each question that comes up.
 
 ## Two looks
 

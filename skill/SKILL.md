@@ -70,8 +70,8 @@ STATUS
 | `plan` | `- [x]` done, `- [>]` doing, `- [ ]` todo, `- [!]` blocked, `- [?]` waiting on the user |
 | `next` / `why` | what comes after this; why you're doing it, in one clause |
 | `state` | `working`, `waiting` (on helpers, a job), `blocked` or `done`; when you wait on the user, use `ask` |
-| `ask` | `question? \| guess: … \| default: …`: the loud **NEEDS YOU** band; clear it with `ask: -` once answered |
-| `calls` | `- decision, with its reason`: decisions the user will notice |
+| `ask` | `question? \| guess: … \| default: …`: the loud **NEEDS YOU** band; clear it with `ask: -` once answered. Not for Claude Code's own permission prompts and questions: those light it by themselves. |
+| `calls` | `- decision, with its reason`: what you assumed or chose where the user might have chosen otherwise, and every departure from the plan. The pane shows it before routine news. |
 
 **When they apply:**
 
@@ -232,7 +232,8 @@ L
 `agent-status prefs` with no input prints the saved prefs; `key: -` removes a
 line. The prefs also keep `turn_end:`, how the pane holds you at turn end:
 `every-turn` (the default), `on-drift` (only when your status disagrees with
-what happened) or `never`; change it only when the user asks. A session's own
+what happened) or `never`; change it only when the user asks. `bell: on` rings when
+the user is needed; it is off unless they ask for it. A session's own
 keys win over the saved ones. Tell the user in one line what you changed.
 
 When the user shows you a picture of what they want ("this is the look I'm

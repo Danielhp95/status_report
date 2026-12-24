@@ -25,6 +25,7 @@ the last two know anything about terminals.
 | renderers | `gloss/` (`page.rs` an agent's page, `spare.rs` the free rows, `popup.rs` the keys), `render.rs` (classic) | ratatui lines, the theme | another front end |
 | graphics | `graphics.rs`, `kitty.rs` | how a picture becomes cells and reaches the terminal | another protocol |
 | keys | `keys.rs`, `draft.rs` | every key and what it does where; the text being typed | other keys |
+| prompts | `prompts.rs`, `window.rs` | Claude Code's own prompts, whether they were answered, and what the window around the pane says | another agent host |
 | to the agents | `refresh.rs`, `inbox.rs` | the user's `r` and messages, as files a hook hands over | another agent host |
 | host | `host.rs` | tmux: passthrough, visibility, cell size, `open`, popups, `last-pane`, the clipboard, the session's environment | no multiplexer, a rex block |
 | opening | `open.rs`, `input.rs`, `preview.rs` | which recorded targets may be opened, the display, clicks and keys on the renderer's hit map, the preview popup | another desktop |
@@ -61,6 +62,29 @@ handed picked_up with_main passed_on unread`); `asked` and `agents[].asked` (why
 answered `r` yet) and `refresh` (the count of answers); and `looking`, set when the snapshot
 is an agent's page: `{id,name,by,running,ended_s,steps,failed,gone,log[{kind,text,age_s,
 took_s,more}],message,way}` (`way`: how a message typed now would get there).
+
+And: `ask.prompt`, `ask.age_s`, `ask.more`; `state: waiting` of a step or a `log` row that
+a prompt holds up; `usual_s` beside `took_s` of a running step (and in `running`), only once
+it is long past that; `header.quiet_helpers`, `header.quiet_who`, `agents[].quiet_s`;
+`header.words_old_s`; `artifacts[].current` (the few shown at rest).
+
+## Prompts of Claude Code's
+
+The `PermissionRequest` hook logs `waiting`, with the agent's id, and prints nothing: what it
+printed would be an answer. `Notification` does the same for the prompts that hook is not
+told of (a sandboxed command's network request, an MCP server's form), without an agent's
+name. The model keeps them in `Agent::waits` and drops them at that agent's next event,
+except the end of a call that was already running when the prompt came up.
+
+No event tells of the answer: a command that was allowed logs its next one when it ends, and
+`Esc` logs none. `prompts::answered` looks for its traces instead, once a second while a
+prompt stands: a `call-started` or `declined-call` line in the main agent's transcript, and
+the command itself among Claude Code's child processes (a helper's transcript has no such
+line). Both were found by trying, with Claude Code 2.1.357, and are in no document: if they
+go away, a prompt stands until the agent's next event. That is so today for a helper's tool
+other than Bash, and for the prompts only a notification told of.
+
+`window.rs` turns the same into a word for the tmux window, and rings if the prefs say so.
 
 ## Requests and messages from the pane
 
