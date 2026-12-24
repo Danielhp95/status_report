@@ -127,6 +127,8 @@ pub struct ViewState {
     pub pace: Option<f64>,
     /// The live counts of all that have one, by agent.
     pub counts: crate::show::Counts,
+    /// Claude Code's prompts that the user has answered, though no event says so yet.
+    pub answered: crate::prompts::Answered,
     /// The agent whose page is open, by id.
     pub agent: Option<String>,
     /// The user's lasting layout (`show:` / `hide:` lines from ~/.config/agent-status/layout).
@@ -466,9 +468,13 @@ fn header(s: &Session, v: &ViewState, width: usize, t: &Theme) -> Section {
     Section { lines: vec![Line::from(spans)], min: 1, keep: 255, fill: false }
 }
 
-fn ask_band(m: &Agent, width: usize, t: &Theme) -> Option<Section> {
-    let ask = m.text("ask")?;
-    let (q, guess, default) = format::ask(ask);
+fn ask_band(s: &Session, v: &ViewState, width: usize, t: &Theme) -> Option<Section> {
+    // a prompt of Claude Code's stops an agent, which a posted question may not
+    let (q, guess, default) = match crate::prompts::up(s, &v.answered, v.now).first() {
+        Some((a, w)) if a.id == crate::model::MAIN => (crate::prompts::words(w), None, None),
+        Some((a, w)) => (format!("{} {}", a.short_name(), crate::prompts::words(w)), None, None),
+        None => format::ask(s.main().text("ask")?),
+    };
     let loud = Style::default().fg(t.bg).bg(t.gold).add_modifier(Modifier::BOLD);
     let mut lines = labelled(Span::styled(" ? NEEDS YOU ", loud), &q, t.gold().add_modifier(Modifier::BOLD), width, 3)
         .into_iter()
@@ -947,7 +953,7 @@ fn since_section(vm: &crate::viewmodel::ViewModel, scroll: usize, limit: usize, 
 pub fn view_lines(s: &Session, v: &ViewState, width: usize, height: usize, t: &Theme) -> Vec<Line<'static>> {
     let m = s.main();
     let mut sections: Vec<Section> = vec![header(s, v, width, t)];
-    sections.extend(ask_band(m, width, t));
+    sections.extend(ask_band(s, v, width, t));
     sections.push(situation(s, v, width, t));
     let retired = crate::fresh::retired(s, v.now, v.seen_at, &|p| crate::viewmodel::png_size(p).map_or(0.0, |x| x.2));
     let gone = |id: &str| retired.iter().any(|r| r.owner == crate::model::MAIN && r.id == id && r.how == crate::fresh::Retire::Gone);

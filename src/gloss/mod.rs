@@ -315,13 +315,14 @@ fn cmd_line(glyph: &str, c: &Cmd, verb: &str, t: &Theme) -> Line<'static> {
 fn step_lines(lead: Span<'static>, r: &crate::viewmodel::StepRow, width: usize, rows: usize, t: &Theme) -> Vec<Line<'static>> {
     let (glyph, gs, text, took) = match r.state.as_str() {
         "running" => ("⧗ ", st(t.accent), st(t.fg), st(t.fg)),
+        "waiting" => ("? ", st(t.gold), st(t.fg), st(t.gold)),
         "failed" => ("✗ ", st(t.error), st(t.dim), st(t.dim)),
         _ => ("✓ ", st(mix(t.sage, t.bg, 0.4)), st(t.dim), st(t.dim)),
     };
     // from before it said what it is doing now
     let old = st(mix(t.dim, t.bg, 0.4));
     let (text, took) = if r.before { (old, old) } else { (text, took) };
-    let mut right: Vec<Span<'static>> = r.took_s.map(|s| Span::styled(format!("{:>4}", ago(s)), took)).into_iter().collect();
+    let mut right: Vec<Span<'static>> = r.took_s.map(|s| Span::styled(if r.state == "waiting" { "waits for you".into() } else { format!("{:>4}", ago(s)) }, took)).into_iter().collect();
     let used = w(&lead.content) + 2 + if right.is_empty() { 0 } else { 2 + w(&right[0].content) };
     wrap(&r.text, width.saturating_sub(used).max(8), rows)
         .into_iter()
@@ -429,6 +430,12 @@ fn header(vm: &ViewModel, frame: usize, width: usize, t: &Theme) -> Block {
     Block { lines: vec![fit(Line::from(spans), width), Line::default()], min: 1, keep: 255, ..Default::default() }
 }
 
+/// Since when a question stands, and how many more do.
+fn standing(a: &crate::viewmodel::Ask) -> String {
+    let more = (a.more > 0).then(|| format!("+{} more", a.more));
+    a.age_s.map(ago).into_iter().chain(more).collect::<Vec<_>>().join(" · ")
+}
+
 fn ask(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     let a = vm.ask.as_ref()?;
     let inner = width.saturating_sub(4);
@@ -445,9 +452,9 @@ fn ask(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
     if !tail.is_empty() {
         body.push(Line::from(tail));
     }
-    let right = if a.answered { "you replied · answered?" } else { "" };
+    let right = if a.answered { "you replied · answered?".into() } else { standing(a) };
     let title = if a.who.is_empty() { "? needs you".to_string() } else { format!("? {} needs you", clean(&a.who)) };
-    let lines = card(&title, right, body, width, t.gold, Style::default().fg(t.bg).bg(t.gold).add_modifier(Modifier::BOLD));
+    let lines = card(&title, &right, body, width, t.gold, Style::default().fg(t.bg).bg(t.gold).add_modifier(Modifier::BOLD));
     let n = lines.len();
     Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 250, ..Default::default() })
 }

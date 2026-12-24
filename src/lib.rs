@@ -23,6 +23,7 @@ pub mod model;
 pub mod open;
 pub mod panel;
 pub mod preview;
+pub mod prompts;
 pub mod refresh;
 pub mod render;
 pub mod rhythm;

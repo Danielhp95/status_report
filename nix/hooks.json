@@ -119,5 +119,29 @@
         }
       ]
     }
+  ],
+  "PermissionRequest": [
+    {
+      "matcher": "",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "@agentStatus@ hook PermissionRequest",
+          "timeout": 5
+        }
+      ]
+    }
+  ],
+  "Notification": [
+    {
+      "matcher": "permission_prompt|elicitation_dialog|elicitation_url_dialog",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "@agentStatus@ hook Notification",
+          "timeout": 5
+        }
+      ]
+    }
   ]
 }

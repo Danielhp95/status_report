@@ -271,6 +271,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                     previous: w.previous.clone(),
                     watch: fs_cache.0.clone(),
                     prefs: prefs.clone(),
+                    answered: agent_status::prompts::answered(&store, &w.session, &w.meta),
                     agent: ctl.page().map(str::to_string),
                     ..Default::default()
                 }
@@ -291,9 +292,10 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                     };
                     let mut fr = gloss::frame(&vm, &ui, scroll, frame, size.width as usize, size.height as usize, &theme, pictures.graphics.as_ref());
                     let awaited = vm.refresh.is_some() || vm.message.is_some() || vm.agents.iter().any(|a| a.message.is_some());
+                    let prompted = w.session.agents.values().any(|a| !a.waits.is_empty());
                     let said = ui.focused || ui.footer.is_some() || ui.notice.is_some();
                     rhythm = Rhythm {
-                        counting: at_work || said || awaited || fs_cache.0.is_some() || !fs_cache.1.is_empty(),
+                        counting: at_work || prompted || said || awaited || fs_cache.0.is_some() || !fs_cache.1.is_empty(),
                         wheel: gloss::spin(&mut fr.lines, frame),
                         ..Default::default()
                     };

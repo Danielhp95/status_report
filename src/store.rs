@@ -165,19 +165,17 @@ impl Store {
     /// Whether the Claude Code that ran the session is gone, by the hooks' index of
     /// processes; false when that knows none.
     pub fn ended(&self, session: &str) -> bool {
-        let mut known = false;
-        for e in fs::read_dir(&self.root).into_iter().flatten().flatten() {
-            let name = e.file_name();
-            if let Some(pid) = name.to_str().and_then(|n| n.strip_prefix("pid-"))
-                && fs::read_to_string(e.path()).is_ok_and(|s| s.trim() == session)
-            {
-                if Path::new("/proc").join(pid).exists() {
-                    return false;
-                }
-                known = true;
-            }
-        }
-        known
+        let pids = self.pids(session);
+        !pids.is_empty() && pids.iter().all(|p| !Path::new("/proc").join(p.to_string()).exists())
+    }
+
+    /// The processes the hooks' index has for a session, some of which may be gone.
+    pub fn pids(&self, session: &str) -> Vec<u32> {
+        let of = |e: fs::DirEntry| {
+            let pid = e.file_name().to_str()?.strip_prefix("pid-")?.parse().ok()?;
+            fs::read_to_string(e.path()).is_ok_and(|s| s.trim() == session).then_some(pid)
+        };
+        fs::read_dir(&self.root).into_iter().flatten().flatten().filter_map(of).collect()
     }
 
     pub fn view_alive(&self, session: &str, max_age: f64) -> bool {

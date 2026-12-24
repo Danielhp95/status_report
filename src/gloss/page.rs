@@ -82,6 +82,7 @@ fn head(vm: &ViewModel, l: &Looking, ui: &Ui, frame_no: usize, width: usize, t: 
             Line::from(vec![
                 Span::styled(format!("  ? {} needs you  ", clean(&a.who)), st(t.gold).add_modifier(Modifier::BOLD)),
                 Span::styled(clean(&a.question), st(t.gold)),
+                Span::styled(format!("  {}", standing(a)), st(t.dim)),
             ]),
             width,
         ));
@@ -239,6 +240,7 @@ fn log_lines(r: &LogRow, width: usize, t: &Theme) -> Vec<Line<'static>> {
     let bold = |s: Style| s.add_modifier(Modifier::BOLD);
     let (glyph, gs, style) = match r.kind.as_str() {
         "running" => ("⧗", st(t.accent), fg),
+        "waiting" => ("?", st(t.gold), fg),
         "failure" => ("✗", st(t.error), fg),
         "note" => ("›", st(t.accent), fg),
         "call" => ("◆", st(t.gold), fg),
@@ -250,9 +252,12 @@ fn log_lines(r: &LogRow, width: usize, t: &Theme) -> Vec<Line<'static>> {
         "gone" => ("…", dim, dim),
         _ => ("✓", st(mix(t.sage, t.bg, 0.4)), dim),
     };
-    let lead = format!("{:>4}  ", if r.kind == "running" { "now".into() } else { ago(r.age_s) });
+    let lead = format!("{:>4}  ", if matches!(r.kind.as_str(), "running" | "waiting") { "now".into() } else { ago(r.age_s) });
     let under = " ".repeat(w(&lead) + 2);
     let mut right: Vec<Span<'static>> = r.took_s.filter(|s| *s >= 1.0).map(|s| Span::styled(format!("{:>4}", ago(s)), dim)).into_iter().collect();
+    if r.kind == "waiting" {
+        right = vec![Span::styled("waits for you", st(t.gold))];
+    }
     let room = width.saturating_sub(w(&under) + right.first().map_or(0, |s| w(&s.content) + 2)).max(8);
     let mut out: Vec<Line<'static>> = wrap(&r.text, room, usize::MAX)
         .into_iter()

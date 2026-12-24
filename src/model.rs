@@ -39,6 +39,23 @@ pub struct Message {
     pub read: Option<f64>,
 }
 
+/// A prompt of Claude Code's that came up for a tool call of an agent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wait {
+    pub ts: f64,
+    /// Empty when only a notification told of it.
+    pub tool: String,
+    /// The call as the pane names it, or the question to the user.
+    pub what: String,
+    pub question: bool,
+    /// The call's summary, as its step in the log has it.
+    pub call: String,
+    /// The start of a Bash command, to know it when it runs.
+    pub cmd: String,
+    /// How long the main agent's transcript was.
+    pub at: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Todo {
     pub content: String,
@@ -85,6 +102,8 @@ pub struct Agent {
     /// The whole of that report, and what the helper was asked to do.
     pub report: Option<String>,
     pub task: Option<String>,
+    /// Claude Code's prompts for its calls that no event of its own has followed.
+    pub waits: Vec<Wait>,
     /// The user's last request for a fresh status, until it ends without an answer.
     pub asked: Option<Asked>,
 }
@@ -311,7 +330,25 @@ impl Session {
         self.last_ts = Some(self.last_ts.map_or(e.ts, |t| t.max(e.ts)));
         let ts = e.ts;
         let agent_id = e.agent.as_str();
+        self.prompts_over(e);
         match e.kind.as_str() {
+            "waiting" => {
+                let get = |k: &str| e.data.get(k).map(text_of).unwrap_or_default();
+                let (call, question) = (get("summary"), get("question"));
+                let a = self.agent_mut(agent_id);
+                a.waits.push(Wait {
+                    ts,
+                    tool: get("tool"),
+                    what: if question.is_empty() { call.clone() } else { question.clone() },
+                    question: !question.is_empty(),
+                    call,
+                    cmd: get("cmd"),
+                    at: e.data.get("at").and_then(Value::as_u64),
+                });
+                if a.waits.len() > 8 {
+                    a.waits.remove(0);
+                }
+            }
             "prompt" => {
                 // not the user's words: it starts a turn, and answers and reads nothing
                 if e.data.get("auto").and_then(Value::as_bool).unwrap_or(false) {
@@ -557,6 +594,39 @@ impl Session {
                 a.running_cmds.clear();
             }
             _ => {}
+        }
+    }
+
+    /// Take down the prompts that an event shows to be over: those of its agent. A call that
+    /// was already under way when a prompt came up may end while that still stands.
+    fn prompts_over(&mut self, e: &Event) {
+        let typed = e.kind == "prompt" && !e.data.get("auto").and_then(Value::as_bool).unwrap_or(false);
+        // one that names no agent is over when anybody goes on
+        let on = matches!(e.kind.as_str(), "command" | "command_start" | "status" | "agent_stop" | "turn_end");
+        for a in self.agents.values_mut().filter(|a| !a.waits.is_empty()) {
+            let nobodys = |w: &Wait| w.tool.is_empty() && a.id == MAIN && on;
+            if a.id != e.agent && !typed {
+                a.waits.retain(|w| !nobodys(w));
+                continue;
+            }
+            match e.kind.as_str() {
+                "command" => {
+                    let summary = e.data.get("summary").map(text_of).unwrap_or_default();
+                    if let Some(i) = a.waits.iter().position(|w| w.call == summary) {
+                        a.waits.remove(i);
+                        continue;
+                    }
+                    let id = e.data.get("id").map(text_of).unwrap_or_default();
+                    let seen = a.running_cmds.iter().find(|(i, _, s)| if id.is_empty() { *s == summary } else { *i == id }).map(|c| c.1);
+                    let took = e.data.get("took").and_then(Value::as_f64).unwrap_or(0.0);
+                    let began = seen.unwrap_or(e.ts - took);
+                    a.waits.retain(|w| began <= w.ts && !nobodys(w));
+                }
+                // calls sent together start one by one
+                "command_start" => a.waits.retain(|w| e.ts - w.ts < PARALLEL_SECS),
+                "prompt" | "status" | "agent_start" | "agent_stop" | "agent_result" | "todo" | "turn_end" => a.waits.clear(),
+                _ => {}
+            }
         }
     }
 

@@ -210,6 +210,9 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
     }
     let meta = ensure_meta(store, session, payload, ctx);
     match event {
+        // Claude Code reads what these print as an answer to the prompt: they print nothing
+        "PermissionRequest" => asks_leave(store, session, agent, payload, ctx.now),
+        "Notification" => notified(store, session, payload, &meta, ctx.now),
         "PostToolUse" | "PostToolUseFailure" => return post_tool(session, agent, payload, &meta, ctx, event),
         "SubagentStart" => {
             let mut data = obj(&[("agent_type", json!(s(payload, "agent_type")))]);
@@ -275,6 +278,48 @@ pub fn handle(event: &str, payload: &Value, ctx: &Ctx) -> Option<Value> {
     None
 }
 
+/// How much of a command the log keeps, to know it among the processes.
+const CMD_CHARS: usize = 160;
+
+/// A prompt for a tool call came up.
+fn asks_leave(store: &Store, session: &str, agent: &str, payload: &Value, now: f64) {
+    // there Claude Code answers no by itself
+    if s(payload, "permission_mode") == Some("dontAsk") {
+        return;
+    }
+    let tool = s(payload, "tool_name").unwrap_or("tool");
+    let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
+    let mut data = obj(&[("tool", json!(tool)), ("summary", json!(tool_summary(tool, &input, &Value::Null).0))]);
+    if let Some(qs) = input.get("questions").and_then(Value::as_array)
+        && let Some(q) = qs.first().and_then(|q| s(q, "question"))
+    {
+        let more = if qs.len() > 1 { format!(" (+{} more)", qs.len() - 1) } else { String::new() };
+        data.insert("question".into(), json!(cap(first_line(q)) + &more));
+    }
+    if tool == "Bash" && let Some(cmd) = s(&input, "command") {
+        data.insert("cmd".into(), json!(cmd.chars().take(CMD_CHARS).collect::<String>()));
+    }
+    if let Some(len) = s(payload, "transcript_path").and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()) {
+        data.insert("at".into(), json!(len));
+    }
+    let _ = store.append(session, agent, "waiting", Value::Object(data), Some(now));
+}
+
+/// A prompt has stood for some seconds. The hook above told of most; of a command's request
+/// for the network, and of an MCP server's form, only this does.
+fn notified(store: &Store, session: &str, payload: &Value, meta: &Map<String, Value>, now: f64) {
+    if !matches!(s(payload, "notification_type"), Some("permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog")) {
+        return;
+    }
+    let Some(log) = store.events_path(session) else { return };
+    let (at, _) = crate::model::Session::from_log(session, log);
+    if !crate::prompts::up(&at, &crate::prompts::answered(store, &at, meta), now).is_empty() {
+        return;
+    }
+    let text = s(payload, "message").filter(|m| !m.trim().is_empty()).unwrap_or("Claude needs your permission");
+    let _ = store.append(session, "main", "waiting", json!({"summary": cap(first_line(text))}), Some(now));
+}
+
 /// A prompt Claude Code sent by itself: a helper's finished notice, or the pane's request.
 fn not_the_user(prompt: &str) -> bool {
     let head: String = prompt.trim_start().chars().take(200).collect();
@@ -333,6 +378,10 @@ fn post_tool(session: &str, agent: &str, payload: &Value, meta: &Map<String, Val
         let mut data = obj(&[("tool", json!(tool)), ("summary", json!(summary)), ("ok", json!(ok && !failed))]);
         if let Some(id) = s(payload, "tool_use_id") {
             data.insert("id".into(), json!(id));
+        }
+        // when it began, for a call whose start isn't in the log
+        if let Some(ms) = payload.get("duration_ms").and_then(Value::as_f64).filter(|ms| *ms >= 1000.0) {
+            data.insert("took".into(), json!((ms / 100.0).round() / 10.0));
         }
         if failed && let Some(err) = s(payload, "error") {
             data.insert("error".into(), json!(err.chars().take(400).collect::<String>()));
@@ -1082,6 +1131,40 @@ mod tests {
         let s = Session::from_events("s1", &t.store.read_events("s1"));
         let where_now: Vec<_> = s.messages.iter().map(|m| (m.to.as_str(), m.through_main, m.ts, m.read)).collect();
         assert_eq!(where_now, [("a1", true, 2.0, Some(5.0)), ("a1", true, 3.0, Some(5.0))]);
+    }
+
+    /// Recorded from Claude Code 2.1.357: a helper's call that needs a yes. What a hook prints
+    /// for it would be taken as the answer.
+    #[test]
+    fn a_prompt_is_logged_and_never_answered() {
+        let t = t();
+        let ask = json!({"permission_mode": "default", "agent_id": "a14c", "agent_type": "general-purpose", "tool_name": "Bash", "tool_input": {"command": "touch a.txt && sleep 12", "description": "Touch a file"}});
+        assert_eq!(run(&t, "PermissionRequest", 1.0, ask.clone()), None);
+        let questions = json!([{"question": "Which fruit?", "header": "Fruit", "options": []}, {"question": "Which size?"}]);
+        assert_eq!(run(&t, "PermissionRequest", 2.0, json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": questions}})), None);
+        let mut never = ask;
+        never["permission_mode"] = json!("dontAsk");
+        assert_eq!(run(&t, "PermissionRequest", 3.0, never), None);
+        let e = t.store.read_events("s1");
+        assert_eq!(e.len(), 2, "there the answer is always no");
+        assert_eq!((e[0].kind.as_str(), e[0].agent.as_str()), ("waiting", "a14c"));
+        assert_eq!(e[0].data, json!({"tool": "Bash", "summary": "Touch a file", "cmd": "touch a.txt && sleep 12"}));
+        assert_eq!((e[1].agent.as_str(), &e[1].data["question"]), ("main", &json!("Which fruit? (+1 more)")));
+    }
+
+    #[test]
+    fn a_notification_tells_of_what_no_hook_did() {
+        let t = t();
+        let note = |now: f64, kind: &str| run(&t, "Notification", now, json!({"message": "Claude needs your permission", "notification_type": kind}));
+        assert_eq!(note(1.0, "idle_prompt"), None);
+        assert_eq!(t.store.read_events("s1").len(), 0);
+        run(&t, "PermissionRequest", 2.0, bash("make"));
+        assert_eq!(note(8.0, "permission_prompt"), None);
+        assert_eq!(t.store.read_events("s1").len(), 1, "the same prompt");
+        run(&t, "PostToolUse", 9.0, bash("make"));
+        note(20.0, "permission_prompt");
+        let last = t.store.read_events("s1").pop().unwrap();
+        assert_eq!((last.kind.as_str(), &last.data["summary"]), ("waiting", &json!("Claude needs your permission")));
     }
 
     /// The pane has to know whether there is anybody to hand things over.

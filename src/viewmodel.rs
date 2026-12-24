@@ -579,6 +579,11 @@ pub struct Ask {
     pub answered: bool,
     /// Who asks: empty for the main agent, else the helper's short name.
     pub who: String,
+    /// It is a prompt of Claude Code's: the agent is stopped until it is answered.
+    pub prompt: bool,
+    pub age_s: Option<f64>,
+    /// How many more wait for the user.
+    pub more: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -710,7 +715,7 @@ pub struct AgentRow {
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct StepRow {
     pub text: String,
-    /// running | ok | failed
+    /// running | waiting (for the user's yes) | ok | failed
     pub state: String,
     /// How long it took, or has been running; None for under a second, or when the log
     /// doesn't say.
@@ -967,25 +972,78 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
     let page = own.as_ref().map(|(id, _)| *id);
     vm.refresh = refresh(s, page, v.now);
     vm.asked = owed(s, &s.agents[page.unwrap_or(MAIN)], v.now);
+    vm.ask = ask_of(s, v).map(|(_, a)| a);
     if let Some((id, _)) = own {
         // whoever asks, the user sees it
-        vm.ask = ask_of(s).map(|(by, a)| match by {
+        vm.ask = ask_of(s, v).map(|(by, a)| match by {
             by if by == id => Ask { who: String::new(), ..a },
             MAIN => Ask { who: "main session".into(), ..a },
             _ => a,
         });
         vm.looking = Some(looking(s, &s.agents[id], v.now));
     }
+    if page.is_none_or(|p| p == MAIN) {
+        declined(&mut vm, s, v);
+    }
+    prompted(&mut vm, s, v, page.unwrap_or(MAIN));
     vm
 }
 
-/// The question that is up, and the id of the agent that asks it: the main agent's first,
-/// else a running helper's.
-fn ask_of(s: &Session) -> Option<(&str, Ask)> {
-    let a = std::iter::once(s.main()).chain(s.helpers().filter(|a| a.running())).find(|a| a.text("ask").is_some())?;
-    let at = a.set_at.get("ask").copied().unwrap_or(0.0);
-    let (question, guess, default) = format::ask(a.text("ask")?);
-    Some((a.id.as_str(), Ask { question, guess, default, answered: s.last_prompt.is_some_and(|p| p > at), who: who(a) }))
+/// What waits for the user, and the id of the agent it stops: the oldest of the questions
+/// posted and of Claude Code's prompts, before those they may have answered.
+fn ask_of<'a>(s: &'a Session, v: &ViewState) -> Option<(&'a str, Ask)> {
+    let posted = std::iter::once(s.main()).chain(s.helpers().filter(|a| a.running())).filter_map(|a| {
+        let at = a.set_at.get("ask").copied().unwrap_or(0.0);
+        let (question, guess, default) = format::ask(a.text("ask")?);
+        Some((at, a.id.as_str(), Ask { question, guess, default, answered: s.last_prompt.is_some_and(|p| p > at), who: who(a), ..Default::default() }))
+    });
+    let prompts = crate::prompts::up(s, &v.answered, v.now);
+    let prompts = prompts.into_iter().map(|(a, w)| (w.ts, a.id.as_str(), Ask { question: crate::prompts::words(w), who: who(a), prompt: true, ..Default::default() }));
+    let mut all: Vec<_> = posted.chain(prompts).collect();
+    all.sort_by(|x, y| x.2.answered.cmp(&y.2.answered).then(x.0.total_cmp(&y.0)));
+    let more = all.iter().skip(1).filter(|x| !x.2.answered).count();
+    all.into_iter().next().map(|(at, id, a)| (id, Ask { age_s: Some((v.now - at).max(0.0)), more, ..a }))
+}
+
+/// The main agent's call was turned down: it never ran, and the turn is over.
+fn declined(vm: &mut ViewModel, s: &Session, v: &ViewState) {
+    let no = |w: &&crate::model::Wait| v.answered.iter().any(|x| x.declined && x.agent == MAIN && x.ts == w.ts);
+    for w in s.main().waits.iter().filter(no) {
+        vm.steps.retain(|r| r.state != "running" || r.text != w.call);
+        vm.running = vm.running.take().filter(|c| c.summary != w.call);
+        if vm.header.state == "working" {
+            vm.header.state = "your_turn".into();
+            (vm.header.alive, vm.header.quiet_s) = (false, None);
+        }
+    }
+}
+
+/// An agent that a prompt of Claude Code's holds up says so wherever it is shown, `own`
+/// being the one the header and the now card are about.
+fn prompted(vm: &mut ViewModel, s: &Session, v: &ViewState, own: &str) {
+    for (a, w) in crate::prompts::up(s, &v.answered, v.now) {
+        let held = |steps: &mut Vec<StepRow>| {
+            if let Some(r) = steps.iter_mut().find(|r| r.state == "running" && r.text == w.call) {
+                r.state = "waiting".into();
+            }
+        };
+        // the user is needed, whoever of them asks
+        if a.id == own || own == MAIN {
+            vm.header.state = "waiting_on_you".into();
+            (vm.header.alive, vm.header.quiet_s) = (false, None);
+        }
+        if a.id == own {
+            held(&mut vm.steps);
+            if let Some(r) = vm.looking.iter_mut().flat_map(|l| &mut l.log).find(|r| r.kind == "running" && r.text == w.call) {
+                (r.kind, r.took_s) = ("waiting".into(), None);
+            }
+            vm.running = vm.running.take().filter(|c| c.summary != w.call);
+        }
+        if let Some(r) = vm.agents.iter_mut().find(|r| r.id == a.id) {
+            held(&mut r.steps);
+            (r.asks, r.state, r.detail) = (true, "waiting".into(), crate::prompts::words(w));
+        }
+    }
 }
 
 fn everyone(s: &Session, now: f64) -> Vec<Who> {
@@ -1226,7 +1284,6 @@ fn pane(s: &Session, v: &ViewState) -> ViewModel {
             .map(|(a, c)| if a.id == MAIN { c.summary.clone() } else { format!("{} › {}", a.short_name(), c.summary) }),
     };
 
-    let ask = ask_of(s).map(|(_, a)| a);
     let retired = crate::fresh::retired(s, now, v.seen_at, &|p| cached(format!("png {p}"), || png_size(p)).map_or(0.0, |x| x.2));
     let retire_of = |id: &str| retired.iter().find(|r| r.owner == MAIN && r.id == id).map(|r| r.how);
 
@@ -1484,7 +1541,7 @@ fn pane(s: &Session, v: &ViewState) -> ViewModel {
         session: s.id.clone(),
         title: v.title.clone(),
         header,
-        ask,
+        ask: None,
         goal: m.text("goal").map(str::to_string),
         doing,
         running,
@@ -1825,6 +1882,98 @@ mod tests {
         let vm = build(&s, &ViewState { now: 3.0, ..Default::default() });
         let a = vm.ask.unwrap();
         assert_eq!((a.question.as_str(), a.who.as_str()), ("Which API?", "lane"));
+    }
+
+    /// A helper is asked whether it may run a command, while the main agent's turn ends.
+    fn prompted_at_10(more: &[Event]) -> Session {
+        let mut all = vec![
+            ev(0.0, MAIN, "prompt", json!({})),
+            st(1.0, MAIN, "doing: Splitting the work"),
+            ev(2.0, "h1", "agent_start", json!({"label": "search lane"})),
+            ev(9.9, "h1", "command_start", json!({"id": "t1", "summary": "Delete the build folder"})),
+            ev(10.0, "h1", "waiting", json!({"tool": "Bash", "summary": "Delete the build folder", "cmd": "rm -rf build"})),
+            ev(10.3, MAIN, "turn_end", json!({})),
+        ];
+        all.extend_from_slice(more);
+        Session::from_events("s", &all)
+    }
+    fn at(s: &Session, now: f64) -> ViewModel {
+        build(s, &ViewState { now, ..Default::default() })
+    }
+
+    #[test]
+    fn a_real_prompt_needs_the_user() {
+        let s = prompted_at_10(&[]);
+        assert_eq!(at(&s, 11.0).ask, None, "one answered at once is no news");
+        let vm = at(&s, 13.0);
+        let a = vm.ask.as_ref().unwrap();
+        assert_eq!((a.who.as_str(), a.question.as_str(), a.age_s, a.prompt), ("search lane", "wants to run: Delete the build folder", Some(3.0), true));
+        assert_eq!(vm.header.state, "waiting_on_you");
+        let row = &vm.agents[0];
+        assert_eq!((row.asks, row.state.as_str(), row.detail.as_str()), (true, "waiting", "wants to run: Delete the build folder"));
+        assert_eq!(row.steps[0].state, "waiting", "its clock stands still");
+        assert_eq!(at(&s, 1000.0).header.quiet_s, None, "it is not quiet, it waits");
+    }
+
+    #[test]
+    fn a_prompt_is_over_when_its_agent_goes_on() {
+        let up = |e: Event| at(&prompted_at_10(&[e]), 60.0).ask.is_some();
+        assert!(!up(ev(15.0, "h1", "command", json!({"id": "t1", "summary": "Delete the build folder"}))));
+        assert!(!up(ev(15.0, "h1", "command", json!({"tool": "Read", "summary": "Read a.rs"}))));
+        assert!(!up(ev(31.0, "h1", "command_start", json!({"id": "t2", "summary": "Another way"}))), "it was turned down");
+        assert!(!up(ev(15.0, "h1", "agent_stop", json!({}))));
+        assert!(!up(ev(15.0, MAIN, "prompt", json!({}))));
+        // others go on
+        assert!(up(ev(15.0, MAIN, "command", json!({"summary": "ls"}))));
+        assert!(up(ev(15.0, "h2", "status", json!({"set": {"doing": "x"}}))));
+        assert!(up(ev(15.0, MAIN, "prompt", json!({"auto": true}))));
+        // a message for it, or a request for its status, is no sign of it
+        assert!(up(ev(15.0, "h1", "message", json!({"id": "m", "text": "hi"}))));
+    }
+
+    /// Calls sent together: one that needs no yes ends while the other's prompt stands.
+    #[test]
+    fn a_call_under_way_ends_and_the_prompt_stands() {
+        let up = |e: Event| at(&prompted_at_10(&[e]), 60.0).ask.is_some();
+        assert!(up(ev(15.0, "h1", "command", json!({"tool": "WebFetch", "summary": "WebFetch x", "took": 6.0}))));
+        assert!(up(ev(10.2, "h1", "command_start", json!({"id": "t2", "summary": "Another"}))));
+        assert!(!up(ev(15.0, "h1", "command", json!({"tool": "WebFetch", "summary": "WebFetch x", "took": 2.0}))));
+    }
+
+    #[test]
+    fn a_prompt_answered_without_an_event_is_over() {
+        let s = prompted_at_10(&[]);
+        let vm = build(&s, &ViewState { now: 60.0, answered: vec![crate::prompts::Answer { agent: "h1".into(), ts: 10.0, declined: false }], ..Default::default() });
+        assert!(vm.ask.is_none() && vm.agents[0].steps[0].state == "running");
+        // turned down with Esc: the turn is over, and the call never ran
+        let s = Session::from_events("s", &[ev(0.0, MAIN, "prompt", json!({})), ev(9.0, MAIN, "command_start", json!({"id": "t", "summary": "Push"})), ev(9.1, MAIN, "waiting", json!({"tool": "Bash", "summary": "Push"}))]);
+        let vm = build(&s, &ViewState { now: 12.0, answered: vec![crate::prompts::Answer { agent: MAIN.into(), ts: 9.1, declined: true }], ..Default::default() });
+        assert!(vm.steps.is_empty() && vm.running.is_none(), "{:?}", vm.steps);
+        assert_eq!((vm.header.state.as_str(), vm.header.alive), ("your_turn", false));
+    }
+
+    #[test]
+    fn the_oldest_question_comes_first_and_the_rest_are_counted() {
+        let s = prompted_at_10(&[st(12.0, MAIN, "ask: Merge?"), ev(13.0, MAIN, "waiting", json!({"tool": "AskUserQuestion", "summary": "AskUserQuestion", "question": "Which fruit?"}))]);
+        let a = at(&s, 60.0).ask.unwrap();
+        assert_eq!((a.who.as_str(), a.more, a.age_s), ("search lane", 2, Some(50.0)));
+        // on another agent's page it is named too, and that page's header is its own
+        let page = build(&s, &ViewState { now: 60.0, agent: Some("h1".into()), ..Default::default() });
+        assert_eq!((page.ask.unwrap().who.as_str(), page.header.state.as_str()), ("", "waiting_on_you"));
+        assert_eq!(page.looking.unwrap().log.iter().find(|r| r.text == "Delete the build folder").unwrap().kind, "waiting");
+        // the user's reply may have answered the posted one; what stands comes first
+        let s = Session::from_events("s", &[st(1.0, MAIN, "ask: Merge?"), ev(2.0, MAIN, "prompt", json!({})), ev(3.0, MAIN, "waiting", json!({"tool": "AskUserQuestion", "question": "Which fruit?"}))]);
+        assert_eq!(at(&s, 60.0).ask.unwrap().question, "Which fruit?");
+    }
+
+    /// A notification names no agent: it is over when any goes on.
+    #[test]
+    fn a_prompt_nobody_is_named_for_ends_with_the_next_event() {
+        let first = [ev(1.0, "h1", "agent_start", json!({"label": "lane"})), ev(2.0, MAIN, "waiting", json!({"summary": "Claude needs your permission"}))];
+        let s = Session::from_events("s", &first);
+        assert_eq!(at(&s, 9.0).ask.unwrap().question, "Claude needs your permission");
+        let s = Session::from_events("s", &[&first[..], &[ev(5.0, "h1", "command", json!({"summary": "curl"}))]].concat());
+        assert_eq!(at(&s, 9.0).ask, None);
     }
 
     #[test]
