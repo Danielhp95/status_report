@@ -42,14 +42,76 @@ fn basename(p: &str) -> &str {
     Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p)
 }
 
-/// The first line of a command that says what it does: our own `export AGENT_STATUS_…`
-/// prefix skipped, `cat > f <<EOF` read as "write f".
+/// Where the shell word that `s` starts with ends: quotes, `$(…)` and escapes are one with it.
+fn word_end(s: &str) -> usize {
+    let (mut quote, mut depth, mut escaped) = (None, 0usize, false);
+    for (i, c) in s.char_indices() {
+        match (c, quote) {
+            _ if escaped => escaped = false,
+            ('\\', q) if q != Some('\'') => escaped = true,
+            (_, Some(q)) => quote = (c != q).then_some(q),
+            ('\'' | '"' | '`', None) => quote = Some(c),
+            ('(' | '{', None) => depth += 1,
+            (')' | '}', None) => depth = depth.saturating_sub(1),
+            _ if depth == 0 && (c.is_whitespace() || matches!(c, ';' | '&' | '|')) => return i,
+            _ => {}
+        }
+    }
+    s.len()
+}
+
+/// Past what ends a command (`;`, `&&`, `|| …` with what it does, a new line), if `s` starts
+/// with that or is at its end.
+fn past_end(s: &str) -> Option<&str> {
+    let s = s.trim_start_matches([' ', '\t']);
+    if let Some(or) = s.strip_prefix("||") {
+        return Some(or.find([';', '\n']).map_or("", |i| &or[i + 1..]));
+    }
+    if s.is_empty() || s == "…" { Some("") } else { s.strip_prefix("&&").or_else(|| s.strip_prefix([';', '\n'])) }
+}
+
+/// A command from its first program on: without the `cd`, the variables, the `sleep` and the
+/// comments before it. One that is only a `cd` names its folder.
+pub fn from_its_program(cmd: &str) -> String {
+    let (mut s, mut folder) = (cmd.trim(), None);
+    loop {
+        s = s.trim_start();
+        if s.starts_with('#') {
+            s = s.split_once('\n').map_or("", |x| x.1);
+            continue;
+        }
+        let first = &s[..word_end(s)];
+        let rest = s[first.len()..].trim_start_matches([' ', '\t']);
+        let assigns = |w: &str| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !k.starts_with(|c: char| c.is_ascii_digit()));
+        let next = match first {
+            "cd" | "sleep" | "set" => {
+                let arg = &rest[..word_end(rest)];
+                if first == "cd" {
+                    folder = Some(arg);
+                }
+                past_end(&rest[arg.len()..])
+            }
+            "export" if assigns(rest) => Some(rest),
+            // before a program, or alone
+            w if assigns(w) => Some(past_end(rest).unwrap_or(rest)),
+            _ => None,
+        };
+        match next {
+            Some(n) if n.len() < s.len() => s = n,
+            _ => break,
+        }
+    }
+    match folder {
+        _ if !s.trim().is_empty() && s.trim() != "…" => s.to_string(),
+        Some(f) => format!("cd {}", basename(f.trim_matches(['"', '\'']))),
+        None => cmd.trim().to_string(),
+    }
+}
+
+/// The first line of a command that says what it does; `cat > f <<EOF` is read as "write f".
 pub fn bash_summary(cmd: &str) -> String {
-    let line = cmd
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with("export AGENT_STATUS_") && !l.starts_with('#'))
-        .unwrap_or("");
+    let cmd = from_its_program(cmd);
+    let line = cmd.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     let words: Vec<&str> = line.split_whitespace().collect();
     if let [cmd0, op, file, rest @ ..] = words.as_slice()
         && (*cmd0 == "cat" || *cmd0 == "tee")
@@ -1131,6 +1193,32 @@ mod tests {
         let s = Session::from_events("s1", &t.store.read_events("s1"));
         let where_now: Vec<_> = s.messages.iter().map(|m| (m.to.as_str(), m.through_main, m.ts, m.read)).collect();
         assert_eq!(where_now, [("a1", true, 2.0, Some(5.0)), ("a1", true, 3.0, Some(5.0))]);
+    }
+
+    #[test]
+    fn a_step_starts_at_its_program() {
+        for (cmd, says) in [
+            ("cd /a/b && cargo test", "cargo test"),
+            ("cd /a/b", "cd b"),
+            ("cd '/a/my b'; ls -la | head", "ls -la | head"),
+            ("cd /p; C=/tmp/x/y\nmagick $C/a.png b.png", "magick $C/a.png b.png"),
+            ("S=$(date +%s; echo x) N=\"a b\"; sleep 20; bash r.sh", "bash r.sh"),
+            ("RUST_LOG=debug cargo run", "cargo run"),
+            ("export A=1 B=2; make", "make"),
+            ("# wait for it\nsleep 5 && tail log", "tail log"),
+            ("cd /p || exit 1; make all", "make all"),
+            ("set -e\ncd /p\n./go", "./go"),
+            ("X=1", "X=1"),
+            ("sleep 30", "sleep 30"),
+            ("cdrecord x", "cdrecord x"),
+            ("Set a=b in the settings", "Set a=b in the settings"),
+            ("cd /home/me/long/folder;…", "cd folder"),
+        ] {
+            assert_eq!(bash_summary(cmd), says, "{cmd}");
+            assert_eq!(bash_summary(says), says, "said again it stays");
+        }
+        assert_eq!(bash_summary("cd /w && cat > notes.md <<'E'\nx\nE"), "write notes.md");
+        assert_eq!(bash_summary("cd /w\nagent-status <<'S'\ndoing: x\nS"), "post status");
     }
 
     /// Recorded from Claude Code 2.1.357: a helper's call that needs a yes. What a hook prints

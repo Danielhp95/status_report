@@ -299,6 +299,13 @@ fn text_of(v: &Value) -> String {
     }
 }
 
+/// What a step says it is; one logged as a bare command starts at its program.
+fn summary_of(d: &Value) -> String {
+    let said = d.get("summary").map(text_of).unwrap_or_default();
+    let bare = ["cd ", "sleep ", "export "].iter().any(|p| said.starts_with(p)) || said.split(' ').next().is_some_and(|w| w.contains('='));
+    if bare { crate::hooks::from_its_program(&said) } else { said }
+}
+
 impl Session {
     pub fn new(id: &str) -> Self {
         let mut s = Session { id: id.to_string(), ..Default::default() };
@@ -344,7 +351,7 @@ impl Session {
         match e.kind.as_str() {
             "waiting" => {
                 let get = |k: &str| e.data.get(k).map(text_of).unwrap_or_default();
-                let (call, question) = (get("summary"), get("question"));
+                let (call, question) = (summary_of(&e.data), get("question"));
                 let a = self.agent_mut(agent_id);
                 a.waits.push(Wait {
                     ts,
@@ -383,7 +390,7 @@ impl Session {
             }
             "command_start" => {
                 let id = e.data.get("id").map(text_of).unwrap_or_default();
-                let summary = e.data.get("summary").map(text_of).unwrap_or_default();
+                let summary = summary_of(&e.data);
                 let a = self.agent_mut(agent_id);
                 a.first_ts.get_or_insert(ts);
                 a.last_activity = Some(ts);
@@ -402,7 +409,7 @@ impl Session {
                 let error = d.get("error").map(text_of).filter(|e| !e.trim().is_empty());
                 let mut started = None;
                 {
-                    let summary = d.get("summary").map(text_of).unwrap_or_default();
+                    let summary = summary_of(d);
                     let a = self.agent_mut(agent_id);
                     let pos = if id.is_empty() {
                         a.running_cmds.iter().position(|(_, _, s)| *s == summary)
@@ -418,7 +425,7 @@ impl Session {
                     }
                 }
                 let ok = d.get("ok").and_then(Value::as_bool).unwrap_or(true);
-                let summary = text_of(d.get("summary").unwrap_or(&Value::Null));
+                let summary = summary_of(d);
                 let tool = text_of(d.get("tool").unwrap_or(&Value::Null));
                 let a = self.agent_mut(agent_id);
                 // Claude Code reports a failed call twice, as failed and as finished: one
@@ -621,7 +628,7 @@ impl Session {
             }
             match e.kind.as_str() {
                 "command" => {
-                    let summary = e.data.get("summary").map(text_of).unwrap_or_default();
+                    let summary = summary_of(&e.data);
                     if let Some(i) = a.waits.iter().position(|w| w.call == summary) {
                         a.waits.remove(i);
                         continue;

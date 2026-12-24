@@ -321,6 +321,9 @@ fn cmd_line(glyph: &str, c: &Cmd, verb: &str, t: &Theme) -> Line<'static> {
     ])
 }
 
+/// Below this many cells a step that is cut goes without its time.
+const NARROW_STEP: usize = 48;
+
 /// One of an agent's last steps, in at most `rows` lines: what it was, and how long it took
 /// or has been running.
 fn step_lines(lead: Span<'static>, r: &crate::viewmodel::StepRow, width: usize, rows: usize, t: &Theme) -> Vec<Line<'static>> {
@@ -334,6 +337,10 @@ fn step_lines(lead: Span<'static>, r: &crate::viewmodel::StepRow, width: usize, 
     let old = st(mix(t.dim, t.bg, 0.4));
     let (text, took) = if r.before { (old, old) } else { (text, took) };
     let mut right: Vec<Span<'static>> = r.took_s.map(|s| Span::styled(if r.state == "waiting" { "waits for you".into() } else { format!("{:>4}", ago(s)) }, took)).into_iter().collect();
+    // in a narrow column the words need the time's cells
+    if width < NARROW_STEP && r.state != "waiting" && w(&r.text) + 12 > width * rows {
+        right.clear();
+    }
     let used = w(&lead.content) + 2 + if right.is_empty() { 0 } else { 2 + w(&right[0].content) };
     wrap(&r.text, width.saturating_sub(used).max(8), rows)
         .into_iter()
