@@ -348,9 +348,6 @@ fn header(vm: &ViewModel, frame: usize, width: usize, t: &Theme) -> Block {
     let wide = width >= 80 && ended.is_none();
     // the pulse: who is at work and how recently anything ran; quiet when nothing has
     let mut pulse: Vec<Span<'static>> = Vec::new();
-    if let Some(f) = h.failure.as_ref().filter(|_| ended.is_none()) {
-        pulse.push(Span::styled(format!("✗ {} ", clean(f)), st(t.error)));
-    }
     match (h.quiet_s, h.last_step_s) {
         // a finished helper's page: when that was, and how long it took
         _ if ended.is_some() => {
@@ -378,8 +375,22 @@ fn header(vm: &ViewModel, frame: usize, width: usize, t: &Theme) -> Block {
         Some(p) => format!("posted {} ago", ago(p)),
         None => "no status yet".into(),
     };
-    let pw: usize = pulse.iter().map(|s| w(&s.content)).sum();
-    let rw = if wide { w(&right) } else { 0 };
+    let mut rw = if wide { w(&right) } else { 0 };
+    let cells = |spans: &[Span]| spans.iter().map(|s| w(&s.content)).sum::<usize>();
+    if let Some(f) = h.failure.as_ref().filter(|_| ended.is_none()) {
+        // cut to the room there is: for some of it the last post's age gives way, then the pulse
+        let room = |beside: usize| width.saturating_sub(cells(&left) + beside + 6);
+        if room(cells(&pulse) + rw + 2) < 24 {
+            rw = 0;
+        }
+        if room(cells(&pulse)) < 12 {
+            pulse.clear();
+        }
+        let most = room(cells(&pulse) + if rw > 0 { rw + 2 } else { 0 });
+        let f = fit(Line::from(clean(f)), most).spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+        pulse.insert(0, Span::styled(format!("✗ {f} "), st(t.error)));
+    }
+    let pw = cells(&pulse);
     let left = fit(Line::from(left), width.saturating_sub(pw + rw + if pw > 0 { 3 } else { 1 }).max(width.min(12)));
     let lw = line_width(&left);
     let mut spans = left.spans.clone();
@@ -390,7 +401,7 @@ fn header(vm: &ViewModel, frame: usize, width: usize, t: &Theme) -> Block {
         spans.push(Span::raw(" ".repeat(gap)));
         spans.extend(pulse);
     }
-    if wide {
+    if rw > 0 {
         let used: usize = spans.iter().map(|s| w(&s.content)).sum();
         if used + 2 + rw <= width {
             spans.push(Span::raw(" ".repeat(width - used - rw)));
@@ -2167,6 +2178,23 @@ mod tests {
             // and its earlier steps, where free rows show them
             let steps = text.iter().position(|l| l.starts_with("▌ EARLIER STEPS")).map_or(0..0, |r| r + 1..text.len());
             assert!(rows.iter().filter(|r| !steps.contains(r)).copied().eq(top..=end), "{height}: {rows:?} {text:#?}");
+        }
+    }
+
+    /// A long failure is cut, and pushes out neither the title nor who is at work.
+    #[test]
+    fn a_failure_in_the_header_leaves_the_rest_its_room() {
+        let mut vm = busy();
+        (vm.header.active_agents, vm.header.last_step_s, vm.header.quiet_s) = (8, Some(3.0), None);
+        let top = |vm: &ViewModel, w: usize| text(&frame(vm, &Ui::default(), 0, 0, w, 40, &Theme::default(), &TextOnly).lines).swap_remove(0);
+        for width in [44, 60, 79, 80, 88, 107, 130, 211] {
+            vm.header.failure = None;
+            let without = top(&vm, width);
+            vm.header.failure = Some("Polish: largest text, l… › Look at normal text on its side with three buttons".into());
+            let line = top(&vm, width);
+            assert!(line.contains("videos") && line.contains("✗ Polish") && w(line.trim_end()) <= width, "{width}: {line:?}");
+            assert!(line.contains("8 helpers") || width < 60, "{width}: {line:?}");
+            assert_eq!(line.contains("posted"), without.contains("posted") && width > 100, "{width}: {line:?}");
         }
     }
 
