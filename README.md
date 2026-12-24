@@ -42,6 +42,16 @@ tmux pane opens beside the session and keeps itself current from then on:
   when you have answered, though the command you allowed may run for long. The oldest
   comes first, the rest are counted (`+1 more`), and questions the agents post (`ask:`)
   stand in the same place. The pane never answers for you.
+- **`a` answers a question** (or a click on it): a window shows it in full with the answers
+  to pick from, the agent's guess marked and selected, and `Something else` to write your
+  own. `j`/`k` and `Enter`, the number or a click sends one; `→` goes on to the next
+  question, `Esc` closes. The answers are those the agent named (`options:`), the labels of
+  the set it asks about, or Yes and No to a plain yes-or-no question. The answer goes to the
+  agent that asked, with the question; the band says where it is (`✉ Only merge · picked up
+  5s ago`) until the agent takes the question down. If the question changes while the window
+  is open, it says so and sends nothing. An answer counts as a request: before it pushes or
+  installs, an agent may still ask for a yes in the chat. Claude Code's own prompts are
+  answered where they stand: there `a` takes you to the session's pane and types nothing.
 - **The frame is fixed.** At the top is the state and the pulse (how many
   agents are at work, how long since the last step, a failure until it is
   fixed), then the situation: goal, what the agent is doing now, what's next,
@@ -119,7 +129,7 @@ from, so you keep typing:
   it, the main one neither. The main agent answers questions in the chat, a helper with a
   note on its page. A helper that has finished can't be reached: the main agent gets the
   message and may start it again. It arrives as a request about the work, not as your
-  approval: say yes to a question in the session itself.
+  approval: what needs your go-ahead, the agent asks in the chat.
 - **`r` asks for a fresh status**: the session and each of its helpers still at work
   are asked at their next step (an idle session at once) to post where they are and
   go on. The line under the header counts the answers and names who is still open, and
@@ -176,7 +186,8 @@ The files are the API. Each session has a directory under
 - `artifact`, something made for the user: a file sent, a page published, a
   document or picture written, a commit, merge or push on main;
 - `message` and `message_read`, the user's words to one agent (sent again under the same id
-  when they go to the main agent instead), `refresh` and `refresh_read`, the user's `r`;
+  when they go to the main agent instead; with `answers`, the question, when it is an
+  answer), `refresh` and `refresh_read`, the user's `r`;
 - `waiting`, a prompt of Claude Code's that came up for a tool call;
 - `turn_end`;
 - `prompt`.

@@ -70,7 +70,7 @@ STATUS
 | `plan` | `- [x]` done, `- [>]` doing, `- [ ]` todo, `- [!]` blocked, `- [?]` waiting on the user |
 | `next` / `why` | what comes after this; why you're doing it, in one clause |
 | `state` | `working`, `waiting` (on helpers, a job), `blocked` or `done`; when you wait on the user, use `ask` |
-| `ask` | `question? \| guess: … \| default: …`: the loud **NEEDS YOU** band; clear it with `ask: -` once answered. Not for Claude Code's own permission prompts and questions: those light it by themselves. |
+| `ask` | `question? \| options: A; B; C \| guess: … \| default: …`: the loud **NEEDS YOU** band. The user can answer in the pane, where your `options:` are the rows to pick from (`;` between them; `guess:` word for word one of them); clear it with `ask: -` once answered. Not for Claude Code's own permission prompts and questions: those light it by themselves. |
 | `calls` | `- decision, with its reason`: what you assumed or chose where the user might have chosen otherwise, and every departure from the plan. The pane shows it before routine news. |
 
 **When they apply:**
@@ -139,6 +139,9 @@ it), so name a file the user can open (not a folder or a script) or an
   status pane`. It is a request about the work: do it with the rest. It is no approval:
   what needs the user's go-ahead is asked in the chat, by the main agent. Answer a
   question where the message says: the main agent in the chat, a helper with one `note:`.
+- **An answer to your `ask:`** comes the same way, with the question it answers. Act on
+  it for that question alone, and post `ask: -`, unless you have asked another since. It is
+  no approval either: for a push, an install or a deletion, ask once more in the chat.
 - **At turn end the pane may hold you for one more step**, showing your
   status as it is drawn. Post what is out of date (and `state: done` or
   `waiting` when you stop). If all of it is current, don't repeat your answer
@@ -247,7 +250,11 @@ going for"), pin it: `panel look: image <path> pin "the look"`.
 - **Be honest about uncertainty.** `confidence: unsure; the drop matches
   the lr change but seed 0 is too short to tell`.
 - **Ask in a way the user can answer in one glance**: `ask: Delete the 2
-  truncated files and re-download? | guess: yes | default: yes in 5m`.
+  truncated files and re-download? | guess: yes | default: yes in 5m`. When the answers
+  can be named, name them, short and each clear by itself: `ask: How shall I merge? |
+  options: Merge and install; Only merge; Not now | guess: Only merge`. For a choice among
+  pictures the labels of `artifact NAME: a=… b=…`, posted with the question, are the
+  options. Never add "something else": the pane always has that row.
 - When you finish, post `state: done` with `doing:` set to the outcome, in
   the past tense ("Downloaded 29/29 videos, all verified").
 

@@ -22,11 +22,11 @@ the last two know anything about terminals.
 | freshness | `fresh.rs` | the helper behind each plan item, what retires (work time, `pin`), "since you looked", helpers' results | other lifetimes |
 | drift | `drift.rs` | where the status disagrees with the log, and the request that says so; the turn-end text | other requests |
 | view model | `viewmodel.rs` | what to show: panels, layout rows, pictures | (the contract) |
-| renderers | `gloss/` (`page.rs` an agent's page, `spare.rs` the free rows, `popup.rs` the keys), `render.rs` (classic) | ratatui lines, the theme | another front end |
+| renderers | `gloss/` (`page.rs` an agent's page, `spare.rs` the free rows, `popup.rs` the keys, `answer.rs` the answers to a question), `render.rs` (classic) | ratatui lines, the theme | another front end |
 | graphics | `graphics.rs`, `kitty.rs` | how a picture becomes cells and reaches the terminal | another protocol |
 | keys | `keys.rs`, `draft.rs` | every key and what it does where; the text being typed | other keys |
 | prompts | `prompts.rs`, `window.rs` | Claude Code's own prompts, whether they were answered, and what the window around the pane says | another agent host |
-| to the agents | `refresh.rs`, `inbox.rs` | the user's `r` and messages, as files a hook hands over | another agent host |
+| to the agents | `refresh.rs`, `inbox.rs`, `answer.rs` | the user's `r`, messages and answers (`answer.rs`: which to offer), as files a hook hands over | another agent host |
 | host | `host.rs` | tmux: passthrough, visibility, cell size, `open`, popups, `last-pane`, the clipboard, the session's environment | no multiplexer, a rex block |
 | opening | `open.rs`, `input.rs`, `preview.rs` | which recorded targets may be opened, the display, clicks and keys on the renderer's hit map, the preview popup | another desktop |
 
@@ -68,6 +68,12 @@ a prompt holds up; `usual_s` beside `took_s` of a running step (and in `running`
 it is long past that; `header.quiet_helpers`, `header.quiet_who`, `agents[].quiet_s`;
 `header.words_old_s`; `artifacts[].current` (the few shown at rest).
 
+And: `asks[]`, all that waits for the user, with `ask` first; and in each
+`answers[{text,label,guess}]` (what to offer; `text` is sent), `reply` (as a message: where
+the user's answer is), `by` and `since` (whose question it is and since when it asks this:
+together, which question), `place` (where it is answered: `here`, `chat`, or empty when
+nobody is there) and `way` (how an answer would get there).
+
 ## Prompts of Claude Code's
 
 The `PermissionRequest` hook logs `waiting`, with the agent's id, and prints nothing: what it
@@ -100,6 +106,21 @@ the pane says `picked_up` only once the agent has begun something after that. An
 the user can write such a file, so the note vouches for nothing: it calls the message a
 request, not an approval, and puts a name that an agent chose last, on one line. The meta
 key `hears` says that a session's hooks know all this; without it the pane refuses to send.
+
+An answer (`inbox::answer`) is a message with `answers: {question, since}`. `since` is the
+agent's `ask_from`, the time its question last became this one: posting it again changes
+nothing, taking it down and asking the same words anew does. The window keeps the question
+it was opened for, and sending compares that with the log as it is then, so an answer never
+goes to another question. The note has the question's words after the answer, on one line,
+as an agent's. An answer says nothing of the other questions that are up (`last_said`
+leaves it out), where a prompt in the chat may have answered any.
+
+Why an answer is not typed into the session's prompt, which would make it the user's own
+input: nothing tells reliably that this is safe. An empty prompt shows Claude Code's own
+suggestion like typed text (only its dim style differs), what is on screen is no interface,
+and between looking and typing a permission prompt may come up, of a helper too, which the
+answer's `Enter` would then allow. So an answer is a request like any message, and the
+window says so.
 
 ## When it draws
 

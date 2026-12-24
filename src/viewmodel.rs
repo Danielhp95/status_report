@@ -1334,7 +1334,7 @@ fn gets_there(s: &Session, a: &Agent, now: f64) -> String {
     let main = a.id == MAIN;
     match a.running_now(now) {
         _ if main && s.idle() => "idle: this wakes it".into(),
-        _ if !main && !a.running() => return "finished: the main agent gets this, and may start it again".into(),
+        _ if !main && !a.running() => "finished: the main agent gets this, and may start it again".into(),
         Some((_, began, _)) => format!("it gets this when its step ends, {} so far", crate::render::ago(now - began)),
         None => "it gets this at its next step".into(),
     }
