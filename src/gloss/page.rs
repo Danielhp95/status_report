@@ -570,7 +570,7 @@ mod tests {
         let way = |evs: &[Event], id: &str| look(evs, id, 100.0).looking.unwrap().way;
         assert_eq!(way(&evs, MAIN), "it gets this at its next step · questions are answered in the chat");
         assert_eq!(way(&evs, "h2"), "it gets this at its next step");
-        assert_eq!(way(&evs, "h0"), "finished: the main agent gets this, and starts it again with it");
+        assert_eq!(way(&evs, "h0"), "finished: the main agent gets this, and may start it again");
         let idle = [&evs[..], &[ev(90.0, MAIN, "turn_end", json!({}))]].concat();
         assert!(way(&idle, MAIN).starts_with("idle: this wakes it · "));
         // where the last one is, in the overview too

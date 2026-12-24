@@ -1029,7 +1029,7 @@ fn message_row(s: &Session, m: &crate::model::Message, now: f64) -> MessageRow {
         Some(t) if !went_on(s, by, t) => ("handed", format!("handed over {} ago, no step since", ago(t))),
         Some(t) if m.through_main => match to.and_then(|a| a.started).filter(|again| *again > t) {
             Some(again) => ("passed_on", format!("passed on: it started again {} ago", ago(again))),
-            None => ("with_main", "the main agent has it, to pass on".into()),
+            None => ("with_main", "the main agent has it, and may pass it on".into()),
         },
         Some(t) => ("picked_up", format!("picked up {} ago", ago(t))),
         None => {
@@ -1118,7 +1118,7 @@ fn way_to(s: &Session, a: &Agent, now: f64) -> String {
     let main = a.id == MAIN;
     let how = match a.running_now(now) {
         _ if main && s.idle() => "idle: this wakes it".into(),
-        _ if !main && !a.running() => return "finished: the main agent gets this, and starts it again with it".into(),
+        _ if !main && !a.running() => return "finished: the main agent gets this, and may start it again".into(),
         Some((_, began, _)) => format!("it gets this when its step ends, {} so far", crate::render::ago(now - began)),
         None => "it gets this at its next step".into(),
     };
@@ -2205,7 +2205,7 @@ mod tests {
         assert_eq!(says(std::slice::from_ref(&pass), "h2", 90.0), is("waiting", "waiting for the main agent, which passes it on"));
         assert_eq!(says(&[pass.clone(), read(82.0, MAIN)], "h2", 90.0).0, "handed");
         let steps = step(83.0, 83.5, MAIN);
-        assert_eq!(says(&[&[pass.clone(), read(82.0, MAIN)], &steps[..]].concat(), "h2", 90.0), is("with_main", "the main agent has it, to pass on"));
+        assert_eq!(says(&[&[pass.clone(), read(82.0, MAIN)], &steps[..]].concat(), "h2", 90.0), is("with_main", "the main agent has it, and may pass it on"));
         assert_eq!(says(&[&[pass, read(82.0, MAIN)], &steps[..], &[ev(84.0, "h2", "agent_start", json!({}))]].concat(), "h2", 90.0), is("passed_on", "passed on: it started again 6s ago"));
         // one that its helper did not read in time, typed long before the main agent has it
         let late = [sent(65.0, "h1"), ev(85.0, "h1", "agent_stop", json!({})), ev(86.0, MAIN, "turn_end", json!({})), ev(85.0, MAIN, "message", json!({"id": "m", "text": "Skip it", "pass_to": {"id": "h1", "name": "search lane"}}))];
