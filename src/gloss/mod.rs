@@ -833,8 +833,12 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
         body.push(flush(left, meta(&g.who, g.age_s, g.temporary), iw));
     }
     let hidden = || vm.artifacts.iter().filter(|g| !listed(g, cx));
-    let more = hidden().count();
-    if more > 0 {
+    let scratch = hidden().find(|g| g.scratch);
+    let more = hidden().count() - usize::from(scratch.is_some());
+    if let Some(g) = scratch.filter(|_| more == 0) {
+        hits.push((body.len(), None, HitTarget::Earlier));
+        body.push(Line::from(Span::styled(format!("… {} pictures made to check something", g.items.len()), st(t.dim))));
+    } else if more > 0 {
         let new = hidden().filter(|g| g.new).count();
         let what = if new > 0 { format!("… {more} more, {new} new") } else { format!("… {more} earlier") };
         let here = cx.ui.cursor == Some(HitTarget::Earlier);
@@ -868,7 +872,7 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
         hits.insert(0, (0, 0..width, HitTarget::Earlier));
     }
     let at = set_rows.iter().map(|(r, _)| r + top).chain([lines.len() - usize::from(more > 0)]).collect();
-    let list = Some(List { lines: lines.clone(), hits: hits.clone(), at, all: vm.artifacts.len(), last: lines.last().filter(|_| more > 0).cloned(), more: if cx.ui.all { HitTarget::Agent(0) } else { HitTarget::Earlier }, width });
+    let list = Some(List { lines: lines.clone(), hits: hits.clone(), at, all: vm.artifacts.len(), last: lines.last().filter(|_| more > 0 || scratch.is_some()).cloned(), more: if cx.ui.all { HitTarget::Agent(0) } else { HitTarget::Earlier }, width });
     Some(Block { lines: [lines, vec![Line::default()]].concat(), min: top, keep: if folds { 235 } else { 110 }, list, hits, ..Default::default() })
 }
 
@@ -888,14 +892,14 @@ fn divider_before_older(vm: &ViewModel) -> bool {
     vm.older.first().is_some_and(|r| r.kind != "divider")
 }
 
-/// Since you looked: at rest (`scroll` 0) its title and one new entry, a failure or else the
-/// last; scrolled, the list from row `scroll` on, in half the pane or more when more is free.
+/// Since you looked: at rest (`scroll` 0) its title and one new entry: a failure, else a
+/// decision made for the user, else the last; scrolled, the list from row `scroll` on, in half the pane or more when more is free.
 /// Only what can be on screen is drawn.
 fn since(vm: &ViewModel, scroll: usize, height: usize, width: usize, t: &Theme) -> Block {
     let limit = if scroll > 0 { height } else { vm.since.len().min(1) };
     let total = since_len(vm);
     let start = match scroll {
-        0 => vm.since.iter().position(|r| r.kind == "failure").unwrap_or(0),
+        0 => ["failure", "call"].iter().find_map(|k| vm.since.iter().position(|r| r.kind == *k)).unwrap_or(0),
         n => (n - 1).min(total.saturating_sub(1)),
     };
     let older_at = vm.since.len() + usize::from(divider_before_older(vm));
@@ -1844,6 +1848,26 @@ mod tests {
         }
         let whole = counts.iter().position(|n| *n == 12).unwrap();
         assert_eq!(counts[whole - 4..whole], [7, 8, 9, 10], "{counts:?}");
+    }
+
+    #[test]
+    fn a_decision_comes_before_routine_news() {
+        let evs = [
+            stv(1.0, MAIN, "doing: x\nplan:\n- [>] a\n- [ ] b\n- [ ] c"),
+            stv(50.0, MAIN, "calls: Kept the old file format"),
+            stv(60.0, MAIN, "done: a"),
+            stv(70.0, MAIN, "done: b"),
+        ];
+        let at_rest = |evs: &[Event], seen: f64| {
+            let vm = crate::viewmodel::build(&Session::from_events("s", evs), &ViewState { now: 100.0, seen_at: Some(seen), ..Default::default() });
+            let out = text(&view_lines(&vm, 0, 0, 80, 40, &Theme::default()));
+            let i = out.iter().position(|l| l.contains("SINCE YOU LOOKED")).unwrap();
+            out[i + 1].clone()
+        };
+        assert!(at_rest(&evs, 10.0).contains("◆ Kept the old file format"), "{}", at_rest(&evs, 10.0));
+        assert!(at_rest(&evs, 55.0).contains("✓ b"), "seen: {}", at_rest(&evs, 55.0));
+        let failed = [&evs[..], &[ev(80.0, MAIN, "command", json!({"summary": "Run the tests", "ok": false}))]].concat();
+        assert!(at_rest(&failed, 10.0).contains("✗"), "{}", at_rest(&failed, 10.0));
     }
 
     /// 96 artifacts, one of them new: a few rows, and one line for the rest, which opens them.
