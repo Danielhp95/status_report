@@ -109,6 +109,11 @@ struct List {
     at: Vec<usize>,
     /// How many entries there are, drawn or not.
     all: usize,
+    /// The last line when every entry fits and there are others, and what it and the one
+    /// that counts more of them stand for.
+    last: Option<Line<'static>>,
+    more: HitTarget,
+    width: usize,
 }
 
 impl List {
@@ -135,7 +140,9 @@ impl List {
         self.lines.truncate(end);
         self.hits.retain(|h| h.0 < end);
         if shown > 0 && shown < self.all {
-            self.lines.push(Line::from(Span::styled(format!("  … {} more", self.all - shown), dim)));
+            let more = || Line::from(Span::styled(format!("  … {} more{}", self.all - shown, if self.more == HitTarget::Earlier { "" } else { ", on the main session's page" }), dim));
+            self.lines.push(self.last.take().filter(|_| shown == n).unwrap_or_else(more));
+            self.hits.push((end, 0..self.width, self.more));
         }
         (self.lines, self.hits)
     }
@@ -152,6 +159,8 @@ pub enum HitTarget {
     Overview,
     /// The line of a page to write to its agent in, and the box it opens.
     Write,
+    /// The line that stands for the artifacts not shown at rest: all of them, or the few again.
+    Earlier,
 }
 
 impl HitTarget {
@@ -196,6 +205,8 @@ pub struct Ui {
     pub open: Vec<String>,
     /// Sets the owner closed.
     pub closed: Vec<String>,
+    /// All artifacts are listed, not only the current ones.
+    pub all: bool,
     /// Where an agent's page is scrolled to, in rows from its end; None at its top.
     pub from_end: Option<usize>,
     /// Why `r` asked nobody, for a moment.
@@ -698,9 +709,15 @@ fn set_open(g: &crate::viewmodel::ArtifactGroupRow, gi: usize, cx: &Cx) -> bool 
     !cx.ui.closed.contains(&g.name) && (by_hand || (g.new || g.asked || g.pinned) && cx.elsewhere != Some(gi) && sure())
 }
 
+/// Whether the artifacts have a row for it: at rest the few that are current, and what the
+/// user opened.
+fn listed(g: &crate::viewmodel::ArtifactGroupRow, cx: &Cx) -> bool {
+    cx.everything || cx.ui.all || g.current || cx.ui.open.contains(&g.name)
+}
+
 /// Whether the artifacts draw this set's pictures under its row.
 fn drawn_open(g: &crate::viewmodel::ArtifactGroupRow, gi: usize, cx: &Cx) -> bool {
-    set_open(g, gi, cx) && gi < 3 && !g.scratch && (g.items.len() > 1 || g.title.is_some()) && !g.items.is_empty() && g.items.iter().all(|i| i.picture.is_some())
+    listed(g, cx) && set_open(g, gi, cx) && (gi < 3 || g.current) && !g.scratch && (g.items.len() > 1 || g.title.is_some()) && !g.items.is_empty() && g.items.iter().all(|i| i.picture.is_some())
 }
 
 fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) -> Option<Block> {
@@ -739,10 +756,7 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
         v.push(Span::styled(format!(" {:>5}", ago(age)), st(t.dim)));
         v
     };
-    // a page scrolls: all of them; here the last row is what the helpers made for themselves
-    let most = if page { usize::MAX } else { 8 - usize::from(theirs) };
-    let mut more = 0;
-    for (gi, g) in vm.artifacts.iter().enumerate() {
+    for (gi, g) in vm.artifacts.iter().enumerate().filter(|(_, g)| listed(g, cx)) {
         if g.scratch {
             let last = g.items.first().map(|i| format!("  last: {}", clean(&i.name))).unwrap_or_default();
             hits.push((body.len(), None, HitTarget::Artifact { group: gi, item: None }));
@@ -758,10 +772,6 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
                     body.push(Line::from(Span::styled(format!("    … {} older, on their helpers' pages", g.items.len() - 8), st(t.dim))));
                 }
             }
-            continue;
-        }
-        if body.len() >= most {
-            more += 1;
             continue;
         }
         let dot = if g.new { Span::styled("• ", st(t.accent).add_modifier(Modifier::BOLD)) } else { Span::raw("  ") };
@@ -822,9 +832,18 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
         set_rows.push((body.len(), gi));
         body.push(flush(left, meta(&g.who, g.age_s, g.temporary), iw));
     }
+    let hidden = || vm.artifacts.iter().filter(|g| !listed(g, cx));
+    let more = hidden().count();
     if more > 0 {
-        body.push(Line::from(Span::styled(format!("… {more} more"), st(t.dim))));
+        let new = hidden().filter(|g| g.new).count();
+        let what = if new > 0 { format!("… {more} more, {new} new") } else { format!("… {more} earlier") };
+        let here = cx.ui.cursor == Some(HitTarget::Earlier);
+        hits.push((body.len(), None, HitTarget::Earlier));
+        body.push(Line::from(Span::styled(what, if here { st(t.accent) } else { st(t.dim) })));
     }
+    // all of them are listed: the title is the way back
+    let folds = cx.ui.all && !page;
+    let right = if folds { format!("{right} · fewer ▴") } else { right };
     let mut lines = section("ARTIFACTS", &right, body, width, t);
     // the gutter numbers each set (1–9 open it here, and in `agent-status menu`) and points
     // at the cursor's
@@ -844,10 +863,13 @@ fn artifacts(vm: &ViewModel, width: usize, cx: &Cx, out: &mut Vec<Placement>) ->
         lines.insert(1, l.clone());
     }
     // the section's title is line 0 and indents the body by two columns
-    let hits: Vec<BlockHit> = hits.into_iter().map(|(r, cols, h)| (r + top, cols.map_or(0..width, |c| (c.start + 2).min(width)..(c.end + 2).min(width)), h)).collect();
+    let mut hits: Vec<BlockHit> = hits.into_iter().map(|(r, cols, h)| (r + top, cols.map_or(0..width, |c| (c.start + 2).min(width)..(c.end + 2).min(width)), h)).collect();
+    if folds {
+        hits.insert(0, (0, 0..width, HitTarget::Earlier));
+    }
     let at = set_rows.iter().map(|(r, _)| r + top).chain([lines.len() - usize::from(more > 0)]).collect();
-    let list = Some(List { lines: lines.clone(), hits: hits.clone(), at, all: vm.artifacts.len() });
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: top, keep: 110, list, hits, ..Default::default() })
+    let list = Some(List { lines: lines.clone(), hits: hits.clone(), at, all: vm.artifacts.len(), last: lines.last().filter(|_| more > 0).cloned(), more: if cx.ui.all { HitTarget::Agent(0) } else { HitTarget::Earlier }, width });
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: top, keep: if folds { 235 } else { 110 }, list, hits, ..Default::default() })
 }
 
 /// Rows "since you looked" scrolls through: the new ones, a divider, the older ones.
@@ -938,6 +960,8 @@ struct Cx<'a> {
     steps: Steps,
     /// The set whose pictures go in the rows nothing else needs, not under its own row.
     elsewhere: Option<usize>,
+    /// It scrolls: no artifact is left out.
+    everything: bool,
 }
 
 /// How many steps are drawn under what the main agent says it is doing, and under each
@@ -1016,9 +1040,9 @@ pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize,
 fn overview(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize, height: usize, t: &Theme, gfx: &dyn Graphics) -> Frame {
     // the picture being worked on goes where rows are free, and in the row of its set if none are
     let first = spare::pictures(vm, ui).next().map(|p| p.0);
-    let (mut f, drew) = whole(vm, scroll, frame, width, Cx { t, ui, gfx, height, steps: STEPS[0], elsewhere: first });
+    let (mut f, drew) = whole(vm, scroll, frame, width, Cx { t, ui, gfx, height, steps: STEPS[0], elsewhere: first, everything: false });
     if drew != first {
-        f = whole(vm, scroll, frame, width, Cx { t, ui, gfx, height, steps: STEPS[0], elsewhere: None }).0;
+        f = whole(vm, scroll, frame, width, Cx { t, ui, gfx, height, steps: STEPS[0], elsewhere: None, everything: false }).0;
     }
     // the blank line under the header, while there is room for one
     if let Some(l) = f.lines.get_mut(1).filter(|l| line_width(l) == 0) {
@@ -1807,19 +1831,44 @@ mod tests {
         let vm = many_artifacts();
         let mut counts = Vec::new();
         for h in 14..60 {
-            let f = frame(&vm, &Ui::default(), 0, 0, 60, h, &Theme::default(), &TextOnly);
+            let f = frame(&vm, &Ui { all: true, ..Default::default() }, 0, 0, 60, h, &Theme::default(), &TextOnly);
             let (out, rows) = (text(&f.lines), artifact_rows(&text(&f.lines)));
-            let shown = rows.iter().filter(|l| l.contains("file-")).count();
+            let shown = rows.iter().filter(|l| l.contains(".md")).count();
             let more = rows.iter().find_map(|l| l.trim().strip_prefix("… ")?.split(' ').next()?.parse::<usize>().ok());
             assert!(shown == 0 || shown + more.unwrap_or(0) == 12, "height {h}: {rows:#?}");
             assert_eq!(artifact_hits(&f).len(), shown, "height {h}: each one drawn can be clicked");
             // one free row is too few for an entry and for how many more there are
             let blank = out.iter().rev().take_while(|l| l.trim().is_empty()).count();
-            assert!(shown == 8 || blank <= 1, "height {h}: {blank} blank rows, {shown} shown\n{out:#?}");
+            assert!(shown == 12 || blank <= 1, "height {h}: {blank} blank rows, {shown} shown\n{out:#?}");
             counts.push(shown);
         }
-        let whole = counts.iter().position(|n| *n == 8).unwrap();
-        assert_eq!(counts[whole - 4..whole], [4, 5, 6, 7], "{counts:?}");
+        let whole = counts.iter().position(|n| *n == 12).unwrap();
+        assert_eq!(counts[whole - 4..whole], [7, 8, 9, 10], "{counts:?}");
+    }
+
+    /// 96 artifacts, one of them new: a few rows, and one line for the rest, which opens them.
+    #[test]
+    fn at_rest_a_few_artifacts_are_shown() {
+        let docs: String = (0..95).map(|i| format!("artifact: /p/file-{i}.md\n")).collect();
+        let evs = [stv(1.0, MAIN, &format!("doing: x\n{docs}")), stv(9000.0, MAIN, "artifact: /p/fresh.md")];
+        let vm = crate::viewmodel::build(&Session::from_events("s", &evs), &ViewState { now: 9100.0, seen_at: Some(8000.0), ..Default::default() });
+        let drawn = |ui: &Ui, h: usize| {
+            let f = frame(&vm, ui, 0, 0, 80, h, &Theme::default(), &TextOnly);
+            (artifact_rows(&text(&f.lines)), f)
+        };
+        let (rows, f) = drawn(&Ui::default(), 45);
+        assert!(rows.len() == 2 && rows[0].contains("fresh.md") && rows[1].trim() == "… 95 earlier", "{rows:#?}");
+        let line = f.hits.iter().find(|h| h.target == HitTarget::Earlier).unwrap();
+        assert!(text(&f.lines)[line.row as usize].contains("95 earlier"));
+        // opened: as many as fit, and where the others are
+        let (rows, f) = drawn(&Ui { all: true, ..Default::default() }, 45);
+        assert!(rows.len() > 25 && rows.last().unwrap().contains("more, on the main session's page"), "{rows:#?}");
+        assert!(text(&f.lines).iter().any(|l| l.starts_with("▌ ARTIFACTS") && l.contains("fewer ▴")));
+        // a set the user opened stays in sight, and nothing current is still one line
+        let old = Session::from_events("s", &evs[..1]);
+        let vm = crate::viewmodel::build(&old, &ViewState { now: 9100.0, seen_at: Some(8000.0), ..Default::default() });
+        let out = text(&frame(&vm, &Ui::default(), 0, 0, 80, 45, &Theme::default(), &TextOnly).lines);
+        assert_eq!(artifact_rows(&out).iter().map(|l| l.trim()).collect::<Vec<_>>(), ["… 95 earlier"], "{out:#?}");
     }
 
     /// What helpers made to check something is one line, there however much was made for the
@@ -1842,18 +1891,19 @@ mod tests {
             let t = text(&f.lines);
             (artifact_rows(&t), t, f.hits)
         };
-        let (rows, all, hits) = drawn(&vm, &Ui::default(), 60);
-        assert_eq!(rows.len(), 9, "{rows:#?}");
-        assert!(rows[..7].iter().all(|l| l.contains("file-")) && rows[8].trim() == "… 5 more", "{rows:#?}");
-        assert!(rows[7].starts_with("    scratch 12 pictures  last: frame-11.png") && rows[7].contains("2 helpers"), "{}", rows[7]);
+        let every = Ui { all: true, ..Default::default() };
+        let (rows, all, hits) = drawn(&vm, &every, 60);
+        assert_eq!(rows.len(), 13, "{rows:#?}");
+        assert!(rows[..12].iter().all(|l| l.contains(".md") || l.contains(".png")), "{rows:#?}");
+        assert!(rows[12].starts_with("    scratch 12 pictures  last: frame-11.png") && rows[12].contains("2 helpers"), "{}", rows[12]);
         assert!(all.iter().any(|l| l.starts_with("▌ ARTIFACTS  12 · 12 new")), "counted without them: {all:#?}");
         assert_eq!(hits.iter().filter(|h| h.target.group() == Some(fold)).map(|h| h.target.item()).collect::<Vec<_>>(), [None], "one target, itself");
         // a row short, it goes before what was made for the user
-        let short = (14..60).rev().find(|h| drawn(&vm, &Ui::default(), *h).0.len() < 9).unwrap();
-        let (rows, ..) = drawn(&vm, &Ui::default(), short);
-        assert!(rows.iter().filter(|l| l.contains("file-")).count() == 7 && !rows.iter().any(|l| l.contains("scratch")) && rows[7].trim() == "… 6 more", "{rows:#?}");
+        let short = (14..60).rev().find(|h| drawn(&vm, &every, *h).0.len() < 13).unwrap();
+        let (rows, ..) = drawn(&vm, &every, short);
+        assert!(rows.iter().filter(|l| l.contains("file-")).count() >= 9 && !rows.iter().any(|l| l.contains("scratch")) && rows.last().unwrap().contains(" more, on"), "{rows:#?}");
         // opened by hand: the newest, whose each is, and how many more
-        let open = Ui { open: vec!["scratch".into()], ..Default::default() };
+        let open = Ui { open: vec!["scratch".into()], all: true, ..Default::default() };
         let (rows, _, hits) = drawn(&vm, &open, 80);
         let at = rows.iter().position(|l| l.contains("scratch")).unwrap();
         assert!(rows[at + 1].trim_start().starts_with("frame-11.png  /tmp/x") && rows[at + 1].contains("Tests"), "{rows:#?}");

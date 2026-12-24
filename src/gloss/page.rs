@@ -43,7 +43,7 @@ pub(super) fn frame(vm: &ViewModel, l: &Looking, ui: &Ui, frame_no: usize, width
     head.truncate(height.saturating_sub(least.max(if ui.writing { foot.len() } else { 0 })).max(1));
     head_hits.retain(|h| h.0 < head.len());
     let room = height.saturating_sub(head.len() + foot.len());
-    let cx = Cx { t, ui, gfx, height: room, steps: Steps { main: 0, helper: 2, rows: 2 }, elsewhere: None };
+    let cx = Cx { t, ui, gfx, height: room, steps: Steps { main: 0, helper: 2, rows: 2 }, elsewhere: None, everything: true };
     let mut placements = Vec::new();
     let (lines, hits) = document(vm, l, width, &cx, &mut placements);
     let len = lines.len() + l.gone as usize;

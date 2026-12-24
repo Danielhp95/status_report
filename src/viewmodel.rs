@@ -224,6 +224,9 @@ pub struct ArtifactGroupRow {
     pub asked: bool,
     pub temporary: bool,
     pub pinned: bool,
+    /// One of the few to show at rest: a question about it is up, it is pinned, it is new,
+    /// or it was made for the user a short while ago.
+    pub current: bool,
     /// The temporary pictures helpers made to check something, all in one, the last row.
     pub scratch: bool,
     pub items: Vec<ArtifactRow>,
@@ -783,6 +786,10 @@ fn all_finished(s: &Session, names: &str) -> bool {
     })
 }
 
+/// How many artifacts are shown at rest, and how long one made for the user is recent.
+const CURRENT: usize = 3;
+const RECENT_SECS: f64 = 1800.0;
+
 /// The name of the row that holds what helpers made for themselves.
 const SCRATCH: &str = "scratch";
 
@@ -855,6 +862,7 @@ fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f6
                 asked: !scratch && s.last_prompt.is_none_or(|p| ts > p) && newest.as_ref().is_some_and(|a| asking(&a.agent)),
                 temporary: g.items.iter().all(|a| a.temporary),
                 pinned: g.pinned,
+                current: false,
                 scratch,
                 items: g
                     .items
@@ -889,6 +897,20 @@ fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f6
         _ => 2,
     };
     rows.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.age_s.total_cmp(&b.age_s)));
+    let made = |g: &ArtifactGroupRow| g.items.iter().any(|i| i.given || !i.temporary);
+    let why = |g: &ArtifactGroupRow| match () {
+        _ if g.scratch => None,
+        _ if g.asked => Some(0),
+        _ if g.pinned => Some(1),
+        _ if g.new && made(g) => Some(2),
+        _ if g.new => Some(3),
+        _ if made(g) && g.age_s < RECENT_SECS => Some(4),
+        _ => None,
+    };
+    // stable: among equals the order above stands
+    let mut few: Vec<(usize, i32)> = rows.iter().enumerate().filter_map(|(i, g)| Some((i, why(g)?))).collect();
+    few.sort_by_key(|x| x.1);
+    few.iter().take(CURRENT).for_each(|(i, _)| rows[*i].current = true);
     rows
 }
 
@@ -1896,6 +1918,22 @@ mod tests {
         let vm = build(&s, &ViewState { now: 3.0, ..Default::default() });
         let a = vm.ask.unwrap();
         assert_eq!((a.question.as_str(), a.who.as_str()), ("Which API?", "lane"));
+    }
+
+    #[test]
+    fn a_few_artifacts_are_current() {
+        let doc = |ts: f64, name: &str| st(ts, MAIN, &format!("artifact: /p/{name}.md"));
+        let all = [doc(1.0, "old"), doc(2.0, "older"), doc(5000.0, "recent"), st(3.0, MAIN, "pin: artifact old")];
+        let current = |evs: &[Event], seen: f64| -> Vec<String> {
+            let vm = build(&Session::from_events("s", evs), &ViewState { now: 6000.0, seen_at: Some(seen), ..Default::default() });
+            vm.artifacts.iter().filter(|g| g.current).map(|g| g.name.clone()).collect()
+        };
+        assert_eq!(current(&all[..3], 5500.0), ["recent.md"]);
+        assert_eq!(current(&all[..2], 5500.0), [""; 0]);
+        // what is new goes before what is only recent; three at most
+        let many: Vec<Event> = (0..9).map(|i| doc(5000.0 + i as f64, &format!("d{i}"))).collect();
+        assert_eq!(current(&many, 5000.5).len(), 3);
+        assert_eq!(current(&many, 5007.5), ["d8.md", "d7.md", "d6.md"]);
     }
 
     /// A helper is asked whether it may run a command, while the main agent's turn ends.

@@ -499,7 +499,7 @@ mod tests {
         evs.extend([ev(20.0, "h9", "agent_start", json!({"label": long})), post(30.0, "h9", "plan:\n- [x] a\n- [ ] b")]);
         let (vm, theme, ui) = (at(&evs), Theme::default(), Ui::default());
         for width in 24..90 {
-            let cx = super::Cx { t: &theme, ui: &ui, gfx: &TextOnly, height: 40, steps: super::super::STEPS[0], elsewhere: None };
+            let cx = super::Cx { t: &theme, ui: &ui, gfx: &TextOnly, height: 40, steps: super::super::STEPS[0], elsewhere: None, everything: false };
             let (lines, _) = super::Spare::new(&vm, &cx).bars(width, 20).unwrap();
             for l in &lines[1..] {
                 let l: String = l.spans.iter().map(|s| s.content.as_ref()).collect();

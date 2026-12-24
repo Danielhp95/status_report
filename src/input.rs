@@ -138,6 +138,8 @@ pub struct Controller {
     footer: Option<(String, Instant, Duration)>,
     open: Vec<String>,
     closed: Vec<String>,
+    /// All artifacts are listed, until the user is done with the pane.
+    all: bool,
     opened: HashMap<String, Instant>,
     /// A set picked by its digit: its pictures answer to their letters, for one key.
     picked: Option<usize>,
@@ -197,6 +199,7 @@ impl Controller {
             footer: self.footer.as_ref().filter(|(_, at, d)| now.duration_since(*at) < *d).map(|(s, ..)| s.clone()),
             open: self.open.clone(),
             closed: self.closed.clone(),
+            all: self.all,
             from_end: self.from_end,
             help: self.help,
             draft: self.page().and_then(|p| self.drafts.get(p)).cloned(),
@@ -300,7 +303,7 @@ impl Controller {
                 self.cursor = None;
                 self.press = None;
                 // a pane left scrolled, or under the keys, would hide what is new
-                self.help = None;
+                (self.help, self.all) = (None, false);
                 Outcome::Top
             }
             Event::Mouse(m) => {
@@ -350,7 +353,7 @@ impl Controller {
         let on = match t {
             _ if self.help.is_some() => return keys::POPUP,
             None => keys::FREE,
-            Some(HitTarget::Artifact { .. }) => keys::ARTIFACT,
+            Some(HitTarget::Artifact { .. } | HitTarget::Earlier) => keys::ARTIFACT,
             Some(HitTarget::Agent(_) | HitTarget::Overview) => keys::AGENT,
             Some(HitTarget::Write) => keys::LINE,
         };
@@ -452,6 +455,13 @@ impl Controller {
                 self.left = from;
                 return out;
             }
+            (Act::Open | Act::Fold, Some(HitTarget::Earlier)) => {
+                self.all = !self.all;
+                // on to the first of those that were not there
+                let first = vm.artifacts.iter().position(|g| !g.current && !self.open.contains(&g.name)).filter(|_| self.all && self.cursor.is_some());
+                self.cursor = first.map(|group| HitTarget::Artifact { group, item: (!set(group)).then_some(0) });
+            }
+            (Act::Preview | Act::Copy, Some(HitTarget::Earlier)) => return Outcome::Nothing,
             (Act::Open | Act::Picture | Act::Preview, Some(t)) => {
                 if !came {
                     self.cursor = Some(t);
@@ -1296,6 +1306,27 @@ mod tests {
         let once = b[(3, 5)].symbol().to_string();
         link_cells(&mut b, &hits, &|t| link_for(&vm, t, "h"));
         assert_eq!(b[(3, 5)].symbol(), once);
+    }
+
+    #[test]
+    fn the_line_for_earlier_artifacts_opens_them_until_the_pane_is_left() {
+        let (_d, mut vm, _) = fixture();
+        vm.artifacts[0].current = true;
+        let hits = [Hit { row: 5, cols: 0..60, target: HitTarget::Earlier, again: false }];
+        let (mut c, mut fx, now) = (Controller::new(), Rec::default(), Instant::now());
+        click(&mut c, &vm, &hits, &mut fx, MouseButton::Left, 3, 5, now);
+        assert!(c.ui(now).all);
+        click(&mut c, &vm, &hits, &mut fx, MouseButton::Left, 3, 5, now);
+        assert!(!c.ui(now).all);
+        // with the keys, on to the first that was not there
+        c.handle(&Event::FocusGained, &vm, &hits, now, &mut fx);
+        c.handle(&key(KeyCode::Tab), &vm, &hits, now, &mut fx);
+        assert_eq!(c.ui(now).cursor, Some(HitTarget::Earlier));
+        c.handle(&key(KeyCode::Char('y')), &vm, &hits, now, &mut fx);
+        c.handle(&key(KeyCode::Enter), &vm, &hits, now, &mut fx);
+        assert_eq!((c.ui(now).all, c.ui(now).cursor.and_then(HitTarget::group)), (true, Some(1)));
+        c.handle(&Event::FocusLost, &vm, &hits, now, &mut fx);
+        assert!(!c.ui(now).all);
     }
 
     #[test]
