@@ -59,8 +59,8 @@ tmux pane opens beside the session and keeps itself current from then on:
   the pane folds it. You have looked once you leave the pane, or send a prompt.
 - **Free rows are put to use**, with no layout asked for. A pane 130 columns wide or
   more has the work beside the rest; under a column that ends early, and at the foot,
-  come the picture being worked on (what was made for you or by the main session in
-  the last 15 minutes, else the newest), a bar for each helper at work, and the last
+  come the picture being worked on (one posted or sent, or made from the project's own
+  files; of the last 15 minutes, else the newest), a bar for each helper at work, and the last
   steps. They only take rows nothing else needs. `hide: spare` leaves them empty,
   `hide: picture` or `hide: bars` leaves out one.
 - **Too short a pane** for everything drops the steps under what it is doing first,
@@ -97,6 +97,14 @@ from, so you keep typing:
   session's too. It has all the agent did, step by step with the times, its plan and
   artifacts unfolded, what it was asked to do, and its report. `j`/`k`, `Space`
   and the wheel scroll it, `Esc` goes back.
+- **Write to one agent**: `m`, `Enter` or a click on the last line of its page opens a box
+  (`m` on a highlighted agent goes there). `Enter` sends, `Alt+Enter` starts a new line,
+  `Esc` puts it aside and keeps what you typed. The agent gets it at its next step, an idle
+  main session at once; its row says `✉ waiting`, then `✉ picked up`. No other agent sees
+  it, the main one neither. The main agent answers questions in the chat, a helper with a
+  note on its page. A helper that has finished can't be reached: the main agent gets the
+  message and may start it again. It arrives as a request about the work, not as your
+  approval: say yes to a question in the session itself.
 - **`r` asks for a fresh status**: the session and each of its helpers still at work
   are asked at their next step (an idle session at once) to post where they are and
   go on. The line under the header counts the answers and names who is still open, and
@@ -140,6 +148,7 @@ The files are the API. Each session has a directory under
 |---|---|
 | `events.jsonl` | append-only, one event per line: `{"v":2,"ts","session","agent","kind","data"}` |
 | `meta.json` | cwd, transcript, tmux and view panes, last post, drift requests (`drift_at_<agent>`, `drift_checked_<agent>`), the turn-end hold (`held_at`), ask (`asked_at`, `ask_pending`, `ask_watch`) and seen times, previous/next conversation |
+| `inbox/<agent>/` | messages typed in the pane that this agent has not taken yet |
 | `view.alive` | the running view's heartbeat |
 
 **Event kinds:**
@@ -150,6 +159,8 @@ The files are the API. Each session has a directory under
   report: its handback's or last message's first line);
 - `artifact`, something made for the user: a file sent, a page published, a
   document or picture written, a commit, merge or push on main;
+- `message` and `message_read`, the user's words to one agent (sent again under the same id
+  when they go to the main agent instead), `refresh` and `refresh_read`, the user's `r`;
 - `turn_end`;
 - `prompt`.
 
@@ -184,7 +195,8 @@ An agent's status is the fold of its `status` patches.
 
 **Speed:**
 - A hook takes about 0.5 ms.
-- The view redraws about 50 ms after a write. It watches with inotify and
+- The view redraws about 50 ms after a write, at most four times a second, and when
+  nothing happens only as often as its ages change. It watches with inotify and
   reads `events.jsonl` incrementally.
 
 ## Commands

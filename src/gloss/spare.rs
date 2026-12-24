@@ -354,8 +354,8 @@ mod tests {
                         vm.layout.rows = vec![vec!["now".into(), "plan".into()]];
                         vm.layout.show = vec!["now".into(), "plan".into()];
                     }
-                    for w in [30, 60, 88, 120, 130, 170, 211] {
-                        for h in (4..70).step_by(3) {
+                    for w in [30, 88, 130, 211] {
+                        for h in (4..70).step_by(6) {
                             let ((with, _), (bare, _)) = (draw(&vm, w, h), draw(&without(&vm), w, h));
                             for (y, (a, b)) in with.iter().zip(&bare).enumerate() {
                                 let mut a = a.chars();

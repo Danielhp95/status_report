@@ -24,7 +24,9 @@ its arguments. Then, typed into the client as kitty would send them:
    and shown, stays new while the pane has the focus, and is seen once it is left;
 8. `?` in the focused pane opens the window with every key and closes it; `→` opens an
    agent's page and `esc` leaves it; `r` leaves the session and its running helper one
-   request each, a second `r` no more of them, and the count goes up as they post.
+   request each, a second `r` no more of them, and the count goes up as they post;
+9. on the helper's page a click on its last line opens the box: what is typed and pasted
+   there, `q` and `?` too, goes on ⏎ to that helper alone, whose next hook hands it over.
 
 usage: nix develop -c cargo build && python3 -I dogfood/click-check.py
 Touches nothing outside a temporary folder and its own tmux server.
@@ -310,6 +312,12 @@ try:
         box = os.path.join(store, "check", "inbox")
         return sorted(a for a in os.listdir(box) if os.path.exists(os.path.join(box, a, "refresh"))) if os.path.isdir(box) else []
 
+    def step(**who):
+        event = {"session_id": "check", "cwd": work, "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "t9", "tool_input": {"command": "true"}, "tool_response": {}, **who}
+        return subprocess.run([os.path.join(BIN, "agent-status"), "hook", "PostToolUse"], input=json.dumps(event), text=True, env=env, capture_output=True).stdout
+
+    # the session's own hooks say that it can be reached
+    step()
     # a helper that has been at work for a while, and a main session that posted long ago
     with open(events, "r+") as f:
         old = [json.loads(l) for l in f]
@@ -341,6 +349,25 @@ try:
     check("8. one post counts as one answer", until(shown("asked 2 agents, 1 answered", "not yet: main")), "\n".join(screen()))
     said_by("main", "doing: still checking")
     check("8. and the last one as all", until(shown("asked 2 agents, all answered")), "\n".join(screen()))
+
+    def mail(agent):
+        box = os.path.join(store, "check", "inbox", agent)
+        return [json.load(open(os.path.join(box, f)))["text"] for f in sorted(os.listdir(box)) if f[0].isdigit()] if os.path.isdir(box) else []
+
+    os.write(fd, b"\x1b[C\x1b[C")
+    until(shown("2 of 2", "write to"))
+    press(0, 12, next(i for i, l in enumerate(screen()) if "write to" in l))
+    check("9. a click on the line opens the box", until(shown("⏎ send", "at its next step")), "\n".join(screen()))
+    os.write(fd, b"any corks? q")
+    os.write(fd, b"\x1b[200~\none two\x1b[201~")
+    check("9. every key is text there", until(shown("any corks? q", "one two")), "\n".join(screen()))
+    os.write(fd, b"\r")
+    check("9. ⏎ sends it to that agent alone", until(lambda: mail("h1") == ["any corks? q\none two"]) and not mail("main"), f"{mail('h1')} {mail('main')}")
+    check("9. the page says it waits", until(shown("✉ any corks? q")) and until(shown("waiting for its next step")), "\n".join(screen()))
+    check("9. the main agent's step doesn't get it", "corks" not in step())
+    check("9. the helper's next step does", "any corks? q" in step(agent_id="h1", agent_type="general-purpose") and not mail("h1"))
+    said_by("h1", "note: two corks")
+    check("9. the page says it was picked up", until(shown("picked up")), "\n".join(screen()))
 finally:
     subprocess.run(["tmux", "-L", SOCK, "kill-server"], capture_output=True, env={**os.environ, "TMUX_TMPDIR": tmp})
     try:

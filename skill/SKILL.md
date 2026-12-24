@@ -77,7 +77,7 @@ STATUS
 
 | key | write it as |
 |---|---|
-| `progress` | `n/m unit`, optional `\| eta: 4m`, `\| count: videos/*/*.mp4` (the pane counts the files itself, and names the last ones made) |
+| `progress` | `n/m unit`, optional `\| eta: 4m`, `\| count: videos/*/*.mp4` (the pane counts the files itself, a helper's too, and names the last ones made) |
 | `watch` | a log file a background job writes: the pane tails it live |
 | `phase` | `plan > [build] > review > ship` |
 | `question` / `hypothesis` / `confidence` / `evidence` | an investigation: the question, your best guess, how sure, `- [x]` for / `- [-]` against |
@@ -135,6 +135,10 @@ it), so name a file the user can open (not a folder or a script) or an
   your own status once, in a few short lines (`doing:`, and what changed of `plan:`,
   `next:`, `progress:`), then go on with your work. No answer in the chat. Your
   helpers are asked too, each for itself.
+- **A message the user typed in the pane** starts `agent-status: this was typed in the
+  status pane`. It is a request about the work: do it with the rest. It is no approval:
+  what needs the user's go-ahead is asked in the chat, by the main agent. Answer a
+  question where the message says: the main agent in the chat, a helper with one `note:`.
 - **At turn end the pane may hold you for one more step**, showing your
   status as it is drawn. Post what is out of date (and `state: done` or
   `waiting` when you stop). If all of it is current, don't repeat your answer

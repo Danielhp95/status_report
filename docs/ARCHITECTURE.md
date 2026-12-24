@@ -22,8 +22,10 @@ the last two know anything about terminals.
 | freshness | `fresh.rs` | the helper behind each plan item, what retires (work time, `pin`), "since you looked", helpers' results | other lifetimes |
 | drift | `drift.rs` | where the status disagrees with the log, and the request that says so; the turn-end text | other requests |
 | view model | `viewmodel.rs` | what to show: panels, layout rows, pictures | (the contract) |
-| renderers | `gloss/`, `render.rs` (classic) | ratatui lines, the theme | another front end |
+| renderers | `gloss/` (`page.rs` an agent's page, `spare.rs` the free rows, `popup.rs` the keys), `render.rs` (classic) | ratatui lines, the theme | another front end |
 | graphics | `graphics.rs`, `kitty.rs` | how a picture becomes cells and reaches the terminal | another protocol |
+| keys | `keys.rs`, `draft.rs` | every key and what it does where; the text being typed | other keys |
+| to the agents | `refresh.rs`, `inbox.rs` | the user's `r` and messages, as files a hook hands over | another agent host |
 | host | `host.rs` | tmux: passthrough, visibility, cell size, `open`, popups, `last-pane`, the clipboard, the session's environment | no multiplexer, a rex block |
 | opening | `open.rs`, `input.rs`, `preview.rs` | which recorded targets may be opened, the display, clicks and keys on the renderer's hit map, the preview popup | another desktop |
 
@@ -45,9 +47,41 @@ it has said so, and its steps since); `agents[].doing` and `agents[].steps`; pla
 `items[].since_s` (since when an item is done, or being done);
 `agents[].result`, `agents[].new` and `agents_earlier` (finished helpers are listed only
 while new); `artifacts[{name,title,kind,who,age_s,new,temporary,pinned,items[{kind,name,
-target,what,age_s,new,temporary,picture}]}]`; `since[]` and `older[]` (`{age_s,who,kind,
+target,what,who,age_s,new,temporary,given,own,picture}]}]` (`given`: posted or sent; `own`:
+surely the session's work, the only pictures drawn large unasked), `artifacts[].scratch`
+(helpers' working pictures, one row for all); `since[]` and `older[]` (`{age_s,who,kind,
 text}`, kind `note call plan_done result failure merge retired divider`); `retired[]`. It
 removed `activity`, `history` and `previous_history`.
+
+Also in version 3: `steps[].age_s` and `earlier[]` (the main agent's steps before `steps`,
+for free rows); `agents[].progress` (its own count); `everyone[{id,name,running,known,
+ended_s}]` (every agent that has a page); `message`, `agents[].message` and
+`looking.message` (`{text,age_s,state,says}`, the user's last message to it; state `waiting
+handed picked_up with_main passed_on unread`); `asked` and `agents[].asked` (why it has not
+answered `r` yet) and `refresh` (the count of answers); and `looking`, set when the snapshot
+is an agent's page: `{id,name,by,running,ended_s,steps,failed,gone,log[{kind,text,age_s,
+took_s,more}],message,way}` (`way`: how a message typed now would get there).
+
+## Requests and messages from the pane
+
+The pane never types into a session. `r` (`refresh.rs`) and a message (`inbox.rs`) are files
+in the session's directory, a message under `inbox/<agent>/`. Claude Code gives a hook's note
+to the agent whose step ran that hook, so the agent's own hook takes the file and hands it
+over; nobody else sees it. An idle main agent is woken through its `FileChanged` hook. A
+helper that has finished runs no hooks: its messages go to the main agent's inbox with
+`pass_to`, and the main agent decides whether to start it again.
+
+A message is logged when it is sent (`message`) and when a hook takes it (`message_read`);
+the pane says `picked_up` only once the agent has begun something after that. Any program of
+the user can write such a file, so the note vouches for nothing: it calls the message a
+request, not an approval, and puts a name that an agent chose last, on one line. The meta
+key `hears` says that a session's hooks know all this; without it the pane refuses to send.
+
+## When it draws
+
+`rhythm.rs` decides: at once for what the user does, at most four times a second for a log
+that changes, every second while something shown counts seconds, else every five. In between
+only the header's wheel turns, in the lines kept from the last frame.
 
 Panels: `id`, `owner`, `kind` (`text kv bars chart checklist table tail image`),
 `title`, `age_s`, `lines`, `series[{name,points}]`, `images[{label,path,w,h,mtime}]`,
@@ -109,12 +143,15 @@ nothing above the host changing.
 
 ## Opening artifacts
 
-`gloss::frame` returns, beside the lines and the pictures, a **hit map**: for each
-artifact drawn, the row and columns its cells cover (`Hit`, its target an index into
-`vm.artifacts`, never text read back off the screen). Blocks carry their hits through
+`gloss::frame` returns, beside the lines and the pictures, a **hit map**: for each artifact
+and agent drawn, the row and columns its cells cover (`Hit`, its target an index into
+`vm.artifacts` or `vm.everyone`, never text read back off the screen). `again` marks one that
+free rows repeat: for the mouse only. Blocks carry their hits through
 stacking, columns and every shrink step, so a target never points at a row that now
 shows something else.
 
+- `keys::TABLE` is every key and click, where it works and what it does: `input` looks up
+  there, the `?` window and `--help` print it.
 - `input::Controller` turns a key, a click or focus into an action on the last frame's
   hits; the world sits behind `input::Effects` (`Live` in the view, a recorder in tests).
 - `open::target` is the safety filter: an `http(s)` link, or an absolute path to a regular
