@@ -310,6 +310,11 @@ fn wrapped(prefix: Span<'static>, text: &str, style: Style, width: usize, max: u
         .collect()
 }
 
+/// `4m`, and of a step long past what it takes: `4m · usually 40s`.
+fn past_usual(took: f64, usual: Option<f64>) -> String {
+    ago(took) + &usual.map(|u| format!(" · usually {}", ago(u))).unwrap_or_default()
+}
+
 fn cmd_line(glyph: &str, c: &Cmd, verb: &str, t: &Theme) -> Line<'static> {
     let who = if c.who.is_empty() { String::new() } else { format!("{} › ", c.who) };
     let (gs, ts) = if c.ok { (st(t.accent), st(t.fg)) } else { (st(t.error), st(t.error)) };
@@ -317,7 +322,7 @@ fn cmd_line(glyph: &str, c: &Cmd, verb: &str, t: &Theme) -> Line<'static> {
         Span::styled(format!("{glyph} "), gs),
         Span::styled(clean(&who), st(t.dim)),
         Span::styled(clean(&c.summary), ts),
-        Span::styled(format!("  {verb}{}", ago(c.age_s)), st(t.dim)),
+        Span::styled(format!("  {verb}{}", past_usual(c.age_s, c.usual_s)), st(if c.usual_s.is_some() { t.gold } else { t.dim })),
     ])
 }
 
@@ -336,9 +341,9 @@ fn step_lines(lead: Span<'static>, r: &crate::viewmodel::StepRow, width: usize, 
     // from before it said what it is doing now
     let old = st(mix(t.dim, t.bg, 0.4));
     let (text, took) = if r.before { (old, old) } else { (text, took) };
-    let mut right: Vec<Span<'static>> = r.took_s.map(|s| Span::styled(if r.state == "waiting" { "waits for you".into() } else { format!("{:>4}", ago(s)) }, took)).into_iter().collect();
+    let mut right: Vec<Span<'static>> = r.took_s.map(|s| Span::styled(if r.state == "waiting" { "waits for you".into() } else { format!("{:>4}", past_usual(s, r.usual_s)) }, if r.usual_s.is_some() { st(t.gold) } else { took })).into_iter().collect();
     // in a narrow column the words need the time's cells
-    if width < NARROW_STEP && r.state != "waiting" && w(&r.text) + 12 > width * rows {
+    if width < NARROW_STEP && r.state != "waiting" && r.usual_s.is_none() && w(&r.text) + 12 > width * rows {
         right.clear();
     }
     let used = w(&lead.content) + 2 + if right.is_empty() { 0 } else { 2 + w(&right[0].content) };

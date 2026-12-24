@@ -142,6 +142,8 @@ pub struct LogRow {
     pub age_s: f64,
     /// How long a step took, or has been running.
     pub took_s: Option<f64>,
+    /// As a step's.
+    pub usual_s: Option<f64>,
     /// Why a step failed; where a message is.
     pub more: Option<String>,
 }
@@ -609,6 +611,8 @@ pub struct Cmd {
     pub summary: String,
     pub ok: bool,
     pub age_s: f64,
+    /// As a step's.
+    pub usual_s: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -732,6 +736,8 @@ pub struct StepRow {
     /// How long it took, or has been running; None for under a second, or when the log
     /// doesn't say.
     pub took_s: Option<f64>,
+    /// What the same step took before, when this one has been running for far longer.
+    pub usual_s: Option<f64>,
     /// How long ago it ended; 0 while it runs.
     pub age_s: f64,
     /// From before the agent said what it is doing now.
@@ -959,7 +965,7 @@ fn steps_of(a: &Agent, most: usize, now: f64) -> Vec<StepRow> {
         .iter()
         .rev()
         .filter(|(_, ts, _)| now - ts >= 2.0 && now - ts < 3600.0)
-        .map(|(_, ts, what)| StepRow { text: what.clone(), state: "running".into(), took_s: Some(now - ts), age_s: 0.0, before: *ts < said })
+        .map(|(_, ts, what)| StepRow { text: what.clone(), state: "running".into(), took_s: Some(now - ts), usual_s: None, age_s: 0.0, before: *ts < said })
         .collect();
     // the group the last row stands for: its tool, when it names files, and what it names,
     // oldest first
@@ -977,7 +983,7 @@ fn steps_of(a: &Agent, most: usize, now: f64) -> Vec<StepRow> {
                 break;
             }
             group = (tool, Vec::new());
-            out.push(StepRow { text: String::new(), state: state.into(), took_s: c.began.map(|b| c.ts - b).filter(|s| *s >= 1.0), age_s: (now - c.ts).max(0.0), before });
+            out.push(StepRow { text: String::new(), state: state.into(), took_s: c.began.map(|b| c.ts - b).filter(|s| *s >= 1.0), usual_s: None, age_s: (now - c.ts).max(0.0), before });
         }
         count_in(&mut group.1, what);
         if let Some(r) = out.last_mut() {
@@ -1019,6 +1025,7 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
     if page.is_none_or(|p| p == MAIN) {
         declined(&mut vm, s, v);
     }
+    overdue(&mut vm, s);
     prompted(&mut vm, s, v, page.unwrap_or(MAIN));
     vm
 }
@@ -1037,6 +1044,37 @@ fn ask_of<'a>(s: &'a Session, v: &ViewState) -> Option<(&'a str, Ask)> {
     all.sort_by(|x, y| x.2.answered.cmp(&y.2.answered).then(x.0.total_cmp(&y.0)));
     let more = all.iter().skip(1).filter(|x| !x.2.answered).count();
     all.into_iter().next().map(|(at, id, a)| (id, Ask { age_s: Some((v.now - at).max(0.0)), more, ..a }))
+}
+
+/// How often a step must have run before anything is said of what it takes, how many times as
+/// long it must have been running, and how long at least.
+const USUAL_RUNS: usize = 3;
+const USUAL_TIMES: f64 = 3.0;
+const USUAL_FROM_SECS: f64 = 60.0;
+
+/// What a step took before in this session (the median), if it has now been running for far
+/// longer.
+fn usual(s: &Session, what: &str, running: f64) -> Option<f64> {
+    if running <= USUAL_FROM_SECS {
+        return None;
+    }
+    let mut took: Vec<f64> = s.agents.values().flat_map(|a| &a.commands).filter(|c| c.ok && c.summary == what).filter_map(|c| Some(c.ts - c.began?)).collect();
+    took.sort_by(f64::total_cmp);
+    let mid = *took.get(took.len() / 2).filter(|_| took.len() >= USUAL_RUNS)?;
+    (running > USUAL_TIMES * mid).then_some(mid.max(1.0))
+}
+
+/// Say of the steps that run what they usually take, if they are long past it.
+fn overdue(vm: &mut ViewModel, s: &Session) {
+    if let Some(c) = &mut vm.running {
+        c.usual_s = usual(s, &c.summary, c.age_s);
+    }
+    for r in vm.steps.iter_mut().chain(vm.agents.iter_mut().flat_map(|a| &mut a.steps)).filter(|r| r.state == "running") {
+        r.usual_s = usual(s, &r.text, r.took_s.unwrap_or(0.0));
+    }
+    for r in vm.looking.iter_mut().flat_map(|l| &mut l.log).filter(|r| r.kind == "running") {
+        r.usual_s = usual(s, &r.text, r.took_s.unwrap_or(0.0));
+    }
 }
 
 /// The main agent's call was turned down: it never ran, and the turn is over.
@@ -1339,12 +1377,12 @@ fn pane(s: &Session, v: &ViewState) -> ViewModel {
         .map(|d| if header.state == "your_turn" { Doing { text: format!("last: {}", d.text), ..d } } else { d });
 
     // the main agent's own command: a helper's is in its row under AGENTS
-    let running = m.running_now(now).map(|(_, ts, summary)| Cmd { who: String::new(), summary: summary.clone(), ok: true, age_s: now - ts });
+    let running = m.running_now(now).map(|(_, ts, summary)| Cmd { who: String::new(), summary: summary.clone(), ok: true, age_s: now - ts, usual_s: None });
     let latest = m
         .commands
         .back()
         .filter(|c| running.is_none() && m.text("doing").is_some() && m.last_post.is_none_or(|p| c.ts > p + 2.0) && !(s.idle() && state != State::Working))
-        .map(|c| Cmd { who: String::new(), summary: c.summary.clone(), ok: c.ok, age_s: now - c.ts });
+        .map(|c| Cmd { who: String::new(), summary: c.summary.clone(), ok: c.ok, age_s: now - c.ts, usual_s: None });
 
     let at_work = !s.idle() && !matches!(state, State::Done | State::Failed);
     let since = m.doing_since.filter(|_| at_work);
@@ -1937,6 +1975,32 @@ mod tests {
         assert_eq!(old(Some(200.0), 220.0), None, "2 min");
         assert_eq!(old(Some(200.0), 820.0), Some(720.0));
         assert_eq!((old(None, 820.0), old(Some(90.0), 820.0)), (None, None), "it did nothing since");
+    }
+
+    #[test]
+    fn a_step_far_slower_than_usual_says_so() {
+        let ran = |n: usize| -> Vec<Event> {
+            let took = [30.0, 40.0, 100.0];
+            (0..n).flat_map(|i| {
+                let (id, t) = (format!("t{i}"), 200.0 * i as f64);
+                // the third one was a helper's
+                let who = if i == 2 { "h1" } else { MAIN };
+                [ev(t, who, "command_start", json!({"id": id, "summary": "cargo test"})), ev(t + took[i], who, "command", json!({"id": id, "summary": "cargo test"}))]
+            }).collect()
+        };
+        let slow = |n: usize, running: f64| {
+            let mut all = ran(n);
+            all.push(ev(1000.0, MAIN, "command_start", json!({"id": "now", "summary": "cargo test"})));
+            let vm = at(&Session::from_events("s", &all), 1000.0 + running);
+            assert_eq!(vm.running.as_ref().unwrap().usual_s, vm.steps[0].usual_s);
+            vm.steps[0].usual_s
+        };
+        assert_eq!(slow(3, 240.0), Some(40.0), "the median");
+        assert_eq!(slow(3, 110.0), None, "not yet three times that");
+        assert_eq!(slow(2, 240.0), None, "too little to go by");
+        let quick: Vec<Event> = (0..3).flat_map(|i| [ev(i as f64 * 9.0, MAIN, "command_start", json!({"id": i, "summary": "ls"})), ev(i as f64 * 9.0 + 0.2, MAIN, "command", json!({"id": i, "summary": "ls"}))]).collect();
+        let s = Session::from_events("s", &[&quick[..], &[ev(100.0, MAIN, "command_start", json!({"id": "x", "summary": "ls"}))]].concat());
+        assert_eq!((at(&s, 150.0).steps[0].usual_s, at(&s, 170.0).steps[0].usual_s), (None, Some(1.0)), "under a minute it is not worth a word");
     }
 
     #[test]

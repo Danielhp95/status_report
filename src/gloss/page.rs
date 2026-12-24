@@ -254,7 +254,7 @@ fn log_lines(r: &LogRow, width: usize, t: &Theme) -> Vec<Line<'static>> {
     };
     let lead = format!("{:>4}  ", if matches!(r.kind.as_str(), "running" | "waiting") { "now".into() } else { ago(r.age_s) });
     let under = " ".repeat(w(&lead) + 2);
-    let mut right: Vec<Span<'static>> = r.took_s.filter(|s| *s >= 1.0).map(|s| Span::styled(format!("{:>4}", ago(s)), dim)).into_iter().collect();
+    let mut right: Vec<Span<'static>> = r.took_s.filter(|s| *s >= 1.0).map(|s| Span::styled(format!("{:>4}", past_usual(s, r.usual_s)), if r.usual_s.is_some() { st(t.gold) } else { dim })).into_iter().collect();
     if r.kind == "waiting" {
         right = vec![Span::styled("waits for you", st(t.gold))];
     }
