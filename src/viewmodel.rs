@@ -923,6 +923,10 @@ fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f6
     let mut few: Vec<(usize, i32)> = rows.iter().enumerate().filter_map(|(i, g)| Some((i, why(g)?))).collect();
     few.sort_by_key(|x| x.1);
     few.iter().take(CURRENT).for_each(|(i, _)| rows[*i].current = true);
+    // a line that stands for one row is no shorter than the row
+    if rows.iter().filter(|g| !g.current).count() == 1 {
+        rows.iter_mut().for_each(|g| g.current = true);
+    }
     rows
 }
 
@@ -2013,6 +2017,7 @@ mod tests {
         };
         assert_eq!(current(&all[..3], 5500.0), ["recent.md"]);
         assert_eq!(current(&all[..2], 5500.0), [""; 0]);
+        assert_eq!(current(&all[..1], 5500.0), ["old.md"], "one alone keeps its row");
         // what is new goes before what is only recent; three at most
         let many: Vec<Event> = (0..9).map(|i| doc(5000.0 + i as f64, &format!("d{i}"))).collect();
         assert_eq!(current(&many, 5000.5).len(), 3);

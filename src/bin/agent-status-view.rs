@@ -302,7 +302,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                     }
                     if let Some(id) = host.window() {
                         tell_window(&id, word);
-                        told = Some(id).filter(|_| !word.is_empty());
+                        told = (!word.is_empty()).then_some(id);
                     }
                 }
                 if ring && agent_status::show::bell_pref(prefs.as_deref()) {
