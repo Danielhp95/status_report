@@ -26,7 +26,10 @@ its arguments. Then, typed into the client as kitty would send them:
    agent's page and `esc` leaves it; `r` leaves the session and its running helper one
    request each, a second `r` no more of them, and the count goes up as they post;
 9. on the helper's page a click on its last line opens the box: what is typed and pasted
-   there, `q` and `?` too, goes on ⏎ to that helper alone, whose next hook hands it over.
+   there, `q` and `?` too, goes on ⏎ to that helper alone, whose next hook hands it over;
+10. `a` opens the window with the answers to the question that is up: a number, a click or
+   words of one's own send one, with the question, to who asked; one that came too late
+   stays; on a prompt of Claude Code's `a` only gives focus to the session's pane.
 
 usage: nix develop -c cargo build && python3 -I dogfood/click-check.py
 Touches nothing outside a temporary folder and its own tmux server.
@@ -368,6 +371,58 @@ try:
     check("9. the helper's next step does", "any corks? q" in step(agent_id="h1", agent_type="general-purpose") and not mail("h1"))
     said_by("h1", "note: two corks")
     check("9. the page says it was picked up", until(shown("picked up")), "\n".join(screen()))
+
+    def answers(agent):
+        box = os.path.join(store, "check", "inbox", agent)
+        got = [json.load(open(os.path.join(box, f))) for f in sorted(os.listdir(box)) if f[0].isdigit()] if os.path.isdir(box) else []
+        return [(m["text"], m.get("answers", {}).get("question")) for m in got]
+
+    os.write(fd, b"\x1b")
+    until(lambda: not shown("esc back")())
+    said_by("h1", "ask: Which lesson first? | options: The short one; The long one, twice | guess: The short one")
+    check("10. the band says how to answer", until(shown("Which lesson first?")) and shown("a to answer")(), "\n".join(screen()))
+    os.write(fd, b"a")
+    check("10. a shows the answers", until(shown("2  The long one, twice")) and shown("› 1  The short one  my guess", "3  Something else")(), "\n".join(screen()))
+    os.write(fd, b"2")
+    check("10. a number sends that one, with the question, to who asked", until(lambda: answers("h1") == [("The long one, twice", "Which lesson first?")]) and not mail("main"), f"{answers('h1')} {mail('main')}")
+    check("10. the band says where it is", until(shown("✉ The long one, twice · waiting for its next step")), "\n".join(screen()))
+    check("10. the helper's next step gets both", (lambda got: "The long one, twice" in got and "Which lesson first?" in got)(step(agent_id="h1", agent_type="general-purpose")))
+    said_by("h1", "ask: -")
+    check("10. and the band goes once it is taken down", until(lambda: not shown("Which lesson first?")()), "\n".join(screen()))
+    said_by("main", "ask: Shall I go on?")
+    until(shown("Shall I go on?"))
+    y = next(i for i, l in enumerate(screen()) if "Shall I go on?" in l)
+    press(0, 12, y)
+    check("10. a click on the band opens it too", until(shown("1  Yes")) and shown("2  No")(), "\n".join(screen()))
+    time.sleep(0.6)
+    press(0, 80, next(i for i, l in enumerate(screen()) if "3  Something else" in l))
+    until(shown("⏎ send · esc back"))
+    os.write(fd, b"a bit later, q")
+    until(shown("a bit later, q"))
+    said_by("main", "ask: Shall I delete it?")
+    check("10. a question that changed meanwhile is said", until(shown("it asks something else by now")), "\n".join(screen()))
+    os.write(fd, b"\r")
+    time.sleep(0.8)
+    check("10. and gets no answer", not mail("main") and shown("a bit later, q")(), f"{mail('main')} " + "\n".join(screen()))
+    os.write(fd, b"\x1b")
+    until(shown("3  Something else  not sent"))
+    time.sleep(0.8)  # tmux takes two of them at once for one key
+    os.write(fd, b"\x1b")
+    until(lambda: not shown("Something else")() and not shown("esc back")())
+    said_by("main", "ask: -")
+    meta = os.path.join(store, "check", "meta.json")
+    with open(meta) as f:
+        m = json.load(f)
+    with open(meta, "w") as f:
+        json.dump({**m, "tmux_pane": left[0]}, f)
+    with open(events, "a") as f:
+        f.write(json.dumps({"v": 2, "ts": time.time(), "session": "check", "agent": "main", "kind": "waiting", "data": {"tool": "Bash", "summary": "Bash", "what": "Push it", "question": ""}}) + "\n")
+    check("10. a real prompt says where it is answered", until(shown("a takes you there to answer")), "\n".join(screen()))
+    typed = subprocess.run(["tmux", "-L", SOCK, "capture-pane", "-p", "-t", left[0]], text=True, capture_output=True, env={**os.environ, "TMUX_TMPDIR": tmp}).stdout
+    os.write(fd, b"a")
+    check("10. a goes there", until(lambda: active() == left[0]), "\n".join(screen()))
+    after = subprocess.run(["tmux", "-L", SOCK, "capture-pane", "-p", "-t", left[0]], text=True, capture_output=True, env={**os.environ, "TMUX_TMPDIR": tmp}).stdout
+    check("10. and types nothing", typed == after, after)
 finally:
     subprocess.run(["tmux", "-L", SOCK, "kill-server"], capture_output=True, env={**os.environ, "TMUX_TMPDIR": tmp})
     try:

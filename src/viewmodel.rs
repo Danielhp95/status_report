@@ -27,6 +27,8 @@ pub struct ViewModel {
     pub title: String,
     pub header: Header,
     pub ask: Option<Ask>,
+    /// All that waits for the user, `ask` first, and what they answered that is still up.
+    pub asks: Vec<Ask>,
     pub goal: Option<String>,
     /// What the agent is doing; `posted` is false when it was inferred (todo, last command).
     pub doing: Option<Doing>,
@@ -159,7 +161,31 @@ pub struct Who {
     pub ended_s: Option<f64>,
 }
 
+impl Ask {
+    /// Whether `o` is this same question.
+    pub fn is(&self, o: &Ask) -> bool {
+        self.by == o.by && (self.since - o.since).abs() < 1e-3 && self.prompt == o.prompt
+    }
+
+    /// The user can answer it in the pane.
+    pub fn here(&self) -> bool {
+        self.place == "here"
+    }
+}
+
 impl ViewModel {
+    /// Why an answer to `a`, which was up a while ago, would be too late. One whose helper
+    /// has finished meanwhile still goes, through the main agent.
+    pub fn gone(&self, a: &Ask) -> Option<&'static str> {
+        let ended = || a.by != MAIN && self.everyone.iter().any(|w| w.id == a.by && !w.running);
+        match self.asks.iter().find(|x| x.by == a.by && !x.prompt) {
+            Some(x) if x.is(a) => None,
+            Some(_) => Some("it asks something else by now"),
+            None if ended() => None,
+            None => Some("it no longer asks this"),
+        }
+    }
+
     /// The agents one pages through, by their place in `everyone`: the main one, the helpers
     /// at work, then the finished ones, the last to finish first.
     pub fn pages(&self) -> Vec<usize> {
@@ -587,8 +613,19 @@ pub struct Ask {
     pub question: String,
     pub guess: Option<String>,
     pub default: Option<String>,
-    /// The user sent a prompt after it was asked: maybe answered.
+    /// The answers to offer, the guess among them.
+    pub answers: Vec<crate::answer::Answer>,
+    /// The user sent a prompt after it was asked (maybe answered), or answered it in the pane.
     pub answered: bool,
+    /// Where that answer is.
+    pub reply: Option<MessageRow>,
+    /// The asking agent, by id, and since when it asks this: together, which question it is.
+    pub by: String,
+    pub since: f64,
+    /// Where the user answers: `here`, `chat` (go to the session), or empty: nobody is there.
+    pub place: String,
+    /// How an answer given here gets there.
+    pub way: String,
     /// Who asks: empty for the main agent, else the helper's short name.
     pub who: String,
     /// It is a prompt of Claude Code's: the agent is stopped until it is answered.
@@ -850,7 +887,7 @@ fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f6
     }
     let last = groups.len();
     // who has a question up that the user hasn't replied to
-    let asking = |id: &str| s.agents.get(id).filter(|a| a.id == MAIN || a.running()).is_some_and(|a| a.text("ask").is_some() && s.last_prompt.is_none_or(|p| a.set_at.get("ask").is_some_and(|t| *t >= p)));
+    let asking = |id: &str| s.agents.get(id).filter(|a| a.id == MAIN || a.running()).is_some_and(|a| a.unanswered(s.last_said));
     let is_new = |ts: f64| seen.is_none_or(|x| ts > x);
     let maker = |a: &Artifact| s.agents.get(&a.agent).map(who).unwrap_or_default();
     let mut rows: Vec<ArtifactGroupRow> = groups
@@ -871,7 +908,7 @@ fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f6
                 },
                 age_s: (now - ts).max(0.0),
                 new: is_new(ts) && !scratch,
-                asked: !scratch && s.last_prompt.is_none_or(|p| ts > p) && newest.as_ref().is_some_and(|a| asking(&a.agent)),
+                asked: !scratch && s.last_said.is_none_or(|p| ts > p) && newest.as_ref().is_some_and(|a| asking(&a.agent)),
                 temporary: g.items.iter().all(|a| a.temporary),
                 pinned: g.pinned,
                 current: false,
@@ -1016,16 +1053,21 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
     let page = own.as_ref().map(|(id, _)| *id);
     vm.refresh = refresh(s, page, v.now);
     vm.asked = owed(s, &s.agents[page.unwrap_or(MAIN)], v.now);
-    vm.ask = ask_of(s, v).map(|(_, a)| a);
+    vm.asks = asks_of(s, v);
     if let Some((id, _)) = own {
-        // whoever asks, the user sees it
-        vm.ask = ask_of(s, v).map(|(by, a)| match by {
-            by if by == id => Ask { who: String::new(), ..a },
-            MAIN => Ask { who: "main session".into(), ..a },
-            _ => a,
-        });
+        // whoever asks, the user sees it; the page's own agent comes first
+        for a in vm.asks.iter_mut() {
+            a.who = match a.by.as_str() {
+                by if by == id => String::new(),
+                MAIN => "main session".into(),
+                _ => std::mem::take(&mut a.who),
+            };
+        }
+        vm.asks.sort_by_key(|a| (a.answered, a.by != id));
         vm.looking = Some(looking(s, &s.agents[id], v.now));
     }
+    let more = vm.asks.iter().skip(1).filter(|a| !a.answered).count();
+    vm.ask = vm.asks.first().map(|a| Ask { more, ..a.clone() });
     if page.is_none_or(|p| p == MAIN) {
         declined(&mut vm, s, v);
     }
@@ -1034,20 +1076,55 @@ pub fn build(s: &Session, v: &ViewState) -> ViewModel {
     vm
 }
 
-/// What waits for the user, and the id of the agent it stops: the oldest of the questions
-/// posted and of Claude Code's prompts, before those they may have answered.
-fn ask_of<'a>(s: &'a Session, v: &ViewState) -> Option<(&'a str, Ask)> {
+/// How long before a question the set it is about was made, at most.
+const SET_SECS: f64 = 120.0;
+
+/// The set `a` asks the user to choose from: its labels, and what each is.
+fn to_choose(s: &Session, a: &Agent, since: f64) -> Vec<(String, String)> {
+    let made = |g: &crate::artifacts::Group| g.items.len() > 1 && g.ts() >= since - SET_SECS && g.items.iter().all(|i| i.given && i.agent == a.id);
+    let set = crate::artifacts::groups(s).into_iter().filter(made).max_by(|a, b| a.ts().total_cmp(&b.ts()));
+    set.map(|g| g.items.into_iter().map(|i| (i.name, i.target)).collect()).unwrap_or_default()
+}
+
+/// What waits for the user: the questions posted and Claude Code's prompts, the oldest first,
+/// and after them those they may have answered.
+fn asks_of(s: &Session, v: &ViewState) -> Vec<Ask> {
+    let place = |here: bool| if v.over { "" } else if here && !v.deaf { "here" } else { "chat" }.to_string();
     let posted = std::iter::once(s.main()).chain(s.helpers().filter(|a| a.running())).filter_map(|a| {
         let at = a.set_at.get("ask").copied().unwrap_or(0.0);
-        let (question, guess, default) = format::ask(a.text("ask")?);
-        Some((at, a.id.as_str(), Ask { question, guess, default, answered: s.last_prompt.is_some_and(|p| p > at), who: who(a), ..Default::default() }))
+        let q = format::ask(a.text("ask")?);
+        let since = a.ask_from.unwrap_or(at);
+        let answers = crate::answer::choices(&q, &to_choose(s, a, since));
+        let reply = a.reply.as_ref().filter(|_| a.replied()).and_then(|r| s.messages.iter().rev().find(|m| m.id == r.id));
+        Some(Ask {
+            answered: !a.unanswered(s.last_said),
+            reply: reply.map(|m| message_row(s, m, v.now)),
+            question: q.text,
+            guess: q.guess,
+            default: q.default,
+            answers,
+            who: who(a),
+            by: a.id.clone(),
+            since,
+            age_s: Some((v.now - at).max(0.0)),
+            place: place(true),
+            way: gets_there(s, a, v.now),
+            ..Default::default()
+        })
     });
-    let prompts = crate::prompts::up(s, &v.answered, v.now);
-    let prompts = prompts.into_iter().map(|(a, w)| (w.ts, a.id.as_str(), Ask { question: crate::prompts::words(w), who: who(a), prompt: true, ..Default::default() }));
-    let mut all: Vec<_> = posted.chain(prompts).collect();
-    all.sort_by(|x, y| x.2.answered.cmp(&y.2.answered).then(x.0.total_cmp(&y.0)));
-    let more = all.iter().skip(1).filter(|x| !x.2.answered).count();
-    all.into_iter().next().map(|(at, id, a)| (id, Ask { age_s: Some((v.now - at).max(0.0)), more, ..a }))
+    let prompts = crate::prompts::up(s, &v.answered, v.now).into_iter().map(|(a, w)| Ask {
+        question: crate::prompts::words(w),
+        who: who(a),
+        prompt: true,
+        by: a.id.clone(),
+        since: w.ts,
+        age_s: Some((v.now - w.ts).max(0.0)),
+        place: place(false),
+        ..Default::default()
+    });
+    let mut all: Vec<Ask> = posted.chain(prompts).collect();
+    all.sort_by(|x, y| x.answered.cmp(&y.answered).then(y.age_s.unwrap_or(0.0).total_cmp(&x.age_s.unwrap_or(0.0))));
+    all
 }
 
 /// How often a step must have run before anything is said of what it takes, how many times as
@@ -1249,14 +1326,18 @@ fn looking(s: &Session, a: &Agent, now: f64) -> Looking {
 }
 
 fn way_to(s: &Session, a: &Agent, now: f64) -> String {
+    let how = gets_there(s, a, now);
+    if a.id == MAIN { format!("{how} · questions are answered in the chat") } else { how }
+}
+
+fn gets_there(s: &Session, a: &Agent, now: f64) -> String {
     let main = a.id == MAIN;
-    let how = match a.running_now(now) {
+    match a.running_now(now) {
         _ if main && s.idle() => "idle: this wakes it".into(),
         _ if !main && !a.running() => return "finished: the main agent gets this, and may start it again".into(),
         Some((_, began, _)) => format!("it gets this when its step ends, {} so far", crate::render::ago(now - began)),
         None => "it gets this at its next step".into(),
-    };
-    if main { format!("{how} · questions are answered in the chat") } else { how }
+    }
 }
 
 /// Why a step failed, in one line: what follows the exit code, if anything does.
@@ -1527,7 +1608,7 @@ fn pane(s: &Session, v: &ViewState) -> ViewModel {
                 _ => detail,
             };
             // a question outranks what it was doing
-            let question = a.text("ask").filter(|_| a.running()).map(|q| format::ask(q).0);
+            let question = a.text("ask").filter(|_| a.running() && !a.replied()).map(|q| format::ask(q).text);
             let waits_on = a.text("waits_on").filter(|_| a.running()).filter(|w| !all_finished(s, w)).map(str::to_string);
             let detail = match (&question, &waits_on) {
                 (Some(q), _) => q.clone(),
@@ -1627,6 +1708,7 @@ fn pane(s: &Session, v: &ViewState) -> ViewModel {
         title: v.title.clone(),
         header,
         ask: None,
+        asks: Vec::new(),
         goal: m.text("goal").map(str::to_string),
         doing,
         running,
@@ -1959,6 +2041,47 @@ mod tests {
         assert_eq!(names, ["running lane", "new lane"]);
         assert_eq!(vm.agents[1].result.as_deref(), Some("7/7 repros pass"));
         assert_eq!(vm.agents_earlier, 1);
+    }
+
+    /// Two questions: what can be answered with, which is next, and where an answer is.
+    #[test]
+    fn questions_come_with_their_answers_one_after_the_other() {
+        let mut evs = vec![
+            ev(1.0, "h1", "agent_start", json!({"label": "lane"})),
+            st(2.0, "h1", "ask: Which API? | options: v1; v2 | guess: v2"),
+            st(3.0, MAIN, "artifact pick: a=/x/a.png b=/x/b.png \"which?\"\nask: Which header?"),
+        ];
+        let at = |evs: &[Event], now: f64| build(&Session::from_events("s", evs), &ViewState { now, ..Default::default() });
+        let vm = at(&evs, 4.0);
+        let rows = |a: &Ask| a.answers.iter().map(|x| (x.text.clone(), x.guess)).collect::<Vec<_>>();
+        let of = |vm: &ViewModel| vm.asks.iter().map(|a| (a.by.clone(), a.since, a.answered)).collect::<Vec<_>>();
+        assert_eq!(of(&vm), [("h1".to_string(), 2.0, false), (MAIN.to_string(), 3.0, false)]);
+        assert_eq!(rows(&vm.asks[0]), [("v1".to_string(), false), ("v2".to_string(), true)]);
+        assert_eq!(rows(&vm.asks[1]), [("a (/x/a.png)".to_string(), false), ("b (/x/b.png)".to_string(), false)]);
+        assert_eq!((vm.ask.unwrap().more, vm.asks[0].place.as_str(), vm.asks[0].way.as_str()), (1, "here", "it gets this at its next step"));
+        // answered: the next one comes first, and this one says where the answer is
+        evs.push(ev(5.0, "h1", "message", json!({"id": "m", "text": "v1", "answers": {"question": "Which API?", "since": 2.0}})));
+        let vm = at(&evs, 6.0);
+        assert_eq!(of(&vm), [(MAIN.to_string(), 3.0, false), ("h1".to_string(), 2.0, true)]);
+        assert_eq!((vm.ask.unwrap().more, vm.asks[1].reply.as_ref().unwrap().state.as_str()), (0, "waiting"));
+        assert!(!vm.agents[0].asks, "nor does its row ask any longer");
+        evs.extend([ev(7.0, "h1", "message_read", json!({"id": "m"})), st(8.0, "h1", "doing: x")]);
+        assert_eq!(at(&evs, 9.0).asks[1].reply.as_ref().unwrap().state, "picked_up");
+        evs.push(st(10.0, "h1", "ask: -"));
+        assert_eq!(at(&evs, 11.0).asks.len(), 1);
+        // a set made long before is about something else
+        evs.push(st(900.0, MAIN, "ask: Which port?"));
+        assert!(at(&evs, 901.0).asks[0].answers.is_empty());
+        // where the hooks are too old the user answers in the chat, and nowhere after the end
+        let place = |deaf, over| build(&Session::from_events("s", &evs), &ViewState { now: 901.0, deaf, over, ..Default::default() }).ask.unwrap().place;
+        assert_eq!((place(true, false).as_str(), place(true, true).as_str()), ("chat", ""));
+    }
+
+    #[test]
+    fn a_page_puts_its_own_agents_question_first() {
+        let evs = [st(1.0, MAIN, "ask: Merge?"), ev(1.0, "h1", "agent_start", json!({"label": "lane"})), st(2.0, "h1", "ask: Which API?")];
+        let vm = build(&Session::from_events("s", &evs), &ViewState { now: 3.0, agent: Some("h1".into()), ..Default::default() });
+        assert_eq!(vm.asks.iter().map(|a| (a.question.as_str(), a.who.as_str())).collect::<Vec<_>>(), [("Which API?", ""), ("Merge?", "main session")]);
     }
 
     #[test]

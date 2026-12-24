@@ -110,6 +110,12 @@ impl Host {
         Some(a)
     }
 
+    /// The tmux command that takes the user's terminal to a pane, wherever it is.
+    pub fn go_args(&self, pane: &str) -> Option<Vec<String>> {
+        let id = pane.strip_prefix('%').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        (self.is_tmux() && id).then(|| ["switch-client", "-t", pane].map(String::from).to_vec())
+    }
+
     /// The tmux window this pane is in now, by its id: that outlives the pane.
     pub fn window(&self) -> Option<String> {
         let Host::Tmux { pane: Some(p) } = self else { return None };
@@ -219,6 +225,12 @@ mod tests {
         assert_eq!(a[14], "'/nix/store/x/bin/agent-status' 'preview' '/tmp/it'\\''s #1.png'");
         assert_eq!(a.len(), 15);
         assert_eq!(h.popup_args(&cmd, "t", false).unwrap()[0], "display-popup");
+        let tmux = Host::Tmux { pane: Some("%9".into()) };
+        assert_eq!(tmux.go_args("%4").unwrap(), ["switch-client", "-t", "%4"]);
+        for odd in ["", "%", "4", "%4;kill-server", "-x"] {
+            assert_eq!(tmux.go_args(odd), None, "{odd:?}");
+        }
+        assert_eq!(Host::Bare.go_args("%4"), None);
         assert_eq!(Host::window_args("@2", "ask"), ["set-option", "-w", "-t", "@2", "@agent_status", "ask"]);
         assert_eq!(Host::window_args("@2", ""), ["set-option", "-w", "-t", "@2", "-u", "@agent_status"]);
         assert_eq!((Host::Bare.window(), Host::Tmux { pane: None }.window()), (None, None));

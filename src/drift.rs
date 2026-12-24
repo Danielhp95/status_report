@@ -129,11 +129,11 @@ pub fn detect(s: &Session, agent: &str, now: f64, at: Moment) -> Option<Request>
     let req = |kind, keys: Vec<&'static str>, body: String| Some(Request { kind, agent: agent.to_string(), keys, text: format!("{PREFIX} {body}") });
     // the user replied while the question was up
     if at != Moment::Step
-        && let (Some(q), Some(&asked), Some(p)) = (a.text("ask"), a.set_at.get("ask"), s.last_prompt)
+        && let (Some(q), Some(&asked), Some(p)) = (a.text("ask"), a.set_at.get("ask"), s.last_said.into_iter().chain(a.reply.as_ref().filter(|_| a.replied()).and_then(|r| r.read)).reduce(f64::max))
         && p > asked
         && !answered(a, &["ask"], p)
     {
-        let (question, _, _) = format::ask(q);
+        let question = format::ask(q).text;
         return req(Kind::AskAnswered, vec!["ask"], format!("the user replied while your question was up ('{}'). Clear it (`ask: -`) or ask again.", quoted(&question)));
     }
     if at == Moment::Prompt {

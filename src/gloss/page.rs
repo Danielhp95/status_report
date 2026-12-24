@@ -74,18 +74,14 @@ pub(super) fn frame(vm: &ViewModel, l: &Looking, ui: &Ui, frame_no: usize, width
 /// What stays in sight: the agent and its state, whose pages are next to its own, and a
 /// question another agent has up.
 fn head(vm: &ViewModel, l: &Looking, ui: &Ui, frame_no: usize, width: usize, t: &Theme) -> Rows {
-    let (beside, hits) = neighbours(vm, l, width, t);
+    let (beside, mut hits) = neighbours(vm, l, width, t);
     let mut lines = vec![header(vm, frame_no, width, t).lines.swap_remove(0), beside];
     lines.extend(asked_line(vm, ui, width, t));
     if let Some(a) = vm.ask.as_ref().filter(|a| !a.who.is_empty()) {
-        lines.push(fit(
-            Line::from(vec![
-                Span::styled(format!("  ? {} needs you  ", clean(&a.who)), st(t.gold).add_modifier(Modifier::BOLD)),
-                Span::styled(clean(&a.question), st(t.gold)),
-                Span::styled(format!("  {}", standing(a)), st(t.dim)),
-            ]),
-            width,
-        ));
+        hits.push((lines.len(), 0..width, HitTarget::Ask));
+        let left = vec![Span::styled(format!("  ? {} needs you  ", clean(&a.who)), st(t.gold).add_modifier(Modifier::BOLD)), Span::styled(clean(&a.question), st(t.gold))];
+        let how = to_answer(a).map(|h| format!(" · {h}")).unwrap_or_default();
+        lines.push(flush(left, vec![Span::styled(format!("{}{how}", standing(a)), st(t.dim))], width));
     }
     (lines, hits)
 }
@@ -147,15 +143,10 @@ fn write_line(l: &Looking, ui: &Ui, width: usize, t: &Theme) -> Line<'static> {
     flush([vec![Span::styled("  › ", st(t.accent))], says].concat(), vec![Span::styled("m", st(t.dim))], width)
 }
 
-/// The box: what is typed, the rows around the cursor, and on its edge how it gets there. In
-/// a pane too short for that, the row with the cursor.
-fn write_box(l: &Looking, ui: &Ui, width: usize, height: usize, t: &Theme) -> Vec<Line<'static>> {
-    let blank = crate::draft::Draft::default();
-    let draft = ui.draft.as_ref().unwrap_or(&blank);
-    let rows = draft.rows(across(width));
+/// The rows of a draft around its cursor, at most `most` of them.
+pub(super) fn typed(draft: &crate::draft::Draft, width: usize, most: usize, focused: bool, t: &Theme) -> Vec<Line<'static>> {
+    let rows = draft.rows(width);
     let (row, _) = draft.cursor(&rows);
-    let framed = height >= 5;
-    let most = if framed { height.saturating_sub(4).clamp(1, BOX) } else { 1 };
     let from = (row + 1).saturating_sub(most).min(rows.len().saturating_sub(most));
     let text = |i: usize| {
         let r = rows[i].clone();
@@ -164,11 +155,21 @@ fn write_box(l: &Looking, ui: &Ui, width: usize, height: usize, t: &Theme) -> Ve
             return Line::from(Span::styled(all[r].to_string(), st(t.fg)));
         }
         let under = all[at..r.end].chars().next().map_or(String::new(), String::from);
-        let lit = if ui.focused { st(t.fg).add_modifier(Modifier::REVERSED) } else { st(t.fg) };
+        let lit = if focused { st(t.fg).add_modifier(Modifier::REVERSED) } else { st(t.fg) };
         let after = all[at + under.len()..r.end].to_string();
         Line::from(vec![Span::styled(all[r.start..at].to_string(), st(t.fg)), Span::styled(if under.is_empty() { " ".into() } else { under }, lit), Span::styled(after, st(t.fg))])
     };
-    let body: Vec<Line<'static>> = (from..(from + most).min(rows.len())).map(text).collect();
+    (from..(from + most).min(rows.len())).map(text).collect()
+}
+
+/// The box: what is typed, the rows around the cursor, and on its edge how it gets there. In
+/// a pane too short for that, the row with the cursor.
+fn write_box(l: &Looking, ui: &Ui, width: usize, height: usize, t: &Theme) -> Vec<Line<'static>> {
+    let blank = crate::draft::Draft::default();
+    let draft = ui.draft.as_ref().unwrap_or(&blank);
+    let framed = height >= 5;
+    let most = if framed { height.saturating_sub(4).clamp(1, BOX) } else { 1 };
+    let body = typed(draft, across(width), most, ui.focused, t);
     if !framed {
         return body;
     }
@@ -177,12 +178,7 @@ fn write_box(l: &Looking, ui: &Ui, width: usize, height: usize, t: &Theme) -> Ve
     let right = if width >= 46 { keys } else { "" };
     let title = format!("to {}", to(width.saturating_sub(w(right) + 13)));
     let mut lines = card(&title, right, body, width, t.accent, st(t.accent).add_modifier(Modifier::BOLD));
-    let says = fit(Line::from(l.way.clone()), width.saturating_sub(6)).spans.iter().map(|s| s.content.as_ref()).collect::<String>();
-    let fill = width.saturating_sub(5 + w(&says));
-    if let Some(edge) = lines.last_mut().filter(|_| width >= 12) {
-        let b = st(t.accent);
-        *edge = fit(Line::from(vec![Span::styled("╰─ ", b), Span::styled(says, st(t.dim)), Span::raw(" "), Span::styled(format!("{}╯", "─".repeat(fill)), b)]), width);
-    }
+    edge(&mut lines, vec![Span::styled(l.way.clone(), st(t.dim))], width, st(t.accent));
     lines
 }
 

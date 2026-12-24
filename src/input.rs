@@ -4,11 +4,11 @@
 //!
 //! What each key and click does is looked up in [`crate::keys`]; here is how it is done.
 
-use crate::gloss::{Hit, HitTarget, Place, Ui};
+use crate::gloss::{Asking, Hit, HitTarget, Place, Ui};
 use crate::draft::Draft;
 use crate::keys::{self, Act, Press};
 use crate::open::{self, Display, Refusal, Target};
-use crate::viewmodel::{ArtifactGroupRow, ArtifactRow, ViewModel};
+use crate::viewmodel::{ArtifactGroupRow, ArtifactRow, Ask, ViewModel};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -37,6 +37,8 @@ pub trait Effects {
     fn copy(&mut self, text: &str);
     /// Give focus back to the pane the click came from.
     fn back(&mut self);
+    /// Give focus to the pane the session itself is in; whether that worked.
+    fn go(&mut self) -> bool;
 }
 
 /// The real world: the desktop's default app, tmux's popup and panes, the clipboard.
@@ -44,6 +46,17 @@ pub struct Live {
     pub desk: open::Desktop,
     /// The `agent-status` binary that draws the popup.
     pub exe: String,
+    /// The tmux pane the session itself is in.
+    pub session: Option<String>,
+}
+
+/// What is typed, or picked, for an agent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Letter {
+    pub to: String,
+    pub text: String,
+    /// The question it answers.
+    pub answers: Option<crate::inbox::Asked>,
 }
 
 impl Effects for Live {
@@ -68,6 +81,10 @@ impl Effects for Live {
         if let Some(a) = self.desk.host.last_pane_args() {
             let _ = self.desk.runner.spawn("tmux", &a, &[]);
         }
+    }
+    fn go(&mut self) -> bool {
+        let args = self.session.as_deref().and_then(|p| self.desk.host.go_args(p));
+        args.and_then(|a| crate::host::tmux::run(&a.iter().map(String::as_str).collect::<Vec<_>>())).is_some_and(|o| o.status.success())
     }
 }
 
@@ -163,6 +180,14 @@ pub struct Controller {
     /// page's own is open.
     drafts: HashMap<String, Draft>,
     writing: bool,
+    /// The window with the answers to a question, and the answer picked there that is to go.
+    asking: Option<Asking>,
+    picked_answer: Option<String>,
+}
+
+/// The rows of a question: its answers, and "something else".
+fn rows(a: &Asking) -> usize {
+    a.ask.answers.len() + 1
 }
 
 /// The artifact `t` stands for: its set's place, the set, and the item (None: the set).
@@ -175,8 +200,8 @@ fn item(vm: &ViewModel, t: HitTarget) -> Option<(usize, &ArtifactGroupRow, Optio
 /// The targets in drawing order, each once: in its own row, not where free space repeats it.
 fn order(hits: &[Hit]) -> Vec<HitTarget> {
     let mut out: Vec<HitTarget> = Vec::new();
-    // the line to write in has a key of its own
-    let mut rows: Vec<&Hit> = hits.iter().filter(|h| !h.again && h.target != HitTarget::Write).collect();
+    // the line to write in and the question have keys of their own
+    let mut rows: Vec<&Hit> = hits.iter().filter(|h| !h.again && !matches!(h.target, HitTarget::Write | HitTarget::Ask | HitTarget::Answer(_))).collect();
     rows.sort_by_key(|h| (h.row, h.cols.start));
     for h in rows {
         if !out.contains(&h.target) {
@@ -184,6 +209,11 @@ fn order(hits: &[Hit]) -> Vec<HitTarget> {
         }
     }
     out
+}
+
+/// The key of what is typed to a question.
+fn about(a: &Ask) -> String {
+    format!("?{} {}", a.by, a.since)
 }
 
 impl Controller {
@@ -202,7 +232,8 @@ impl Controller {
             all: self.all,
             from_end: self.from_end,
             help: self.help,
-            draft: self.page().and_then(|p| self.drafts.get(p)).cloned(),
+            draft: self.addressed().and_then(|k| self.drafts.get(&k)).cloned(),
+            asking: self.asking.clone(),
             writing: self.writing,
             notice: self.notice.as_ref().filter(|(_, at)| now.duration_since(*at) < FOOTER).map(|(s, _)| s.clone()),
         }
@@ -223,12 +254,15 @@ impl Controller {
     pub fn drew(&mut self, place: Option<Place>) {
         match place {
             Some(p) => self.place = p,
-            None => (self.page, self.from_end, self.writing) = (None, None, false),
+            None => (self.page, self.from_end, self.writing) = (None, None, self.writing && self.asking.is_some()),
         }
     }
 
-    /// Where the window with the keys stood in the frame just drawn; None when there was none.
+    /// Where the window over the pane stood in the frame just drawn; None when there was none.
     pub fn popped(&mut self, place: Option<Place>) {
+        if place.is_none() && self.asking.is_some() {
+            self.close();
+        }
         self.help = self.help.filter(|_| place.is_some());
         self.window = place.unwrap_or_default();
     }
@@ -236,30 +270,63 @@ impl Controller {
     /// Open an agent's page at its top, or (None) go back to the pane.
     fn turn(&mut self, to: Option<String>) -> Outcome {
         self.cursor = self.left.take().filter(|_| to.is_none());
-        (self.page, self.from_end, self.writing) = (to, None, false);
+        self.close();
+        (self.page, self.from_end) = (to, None);
         Outcome::Top
     }
 
-    /// What is typed to the page's agent.
-    fn draft(&mut self) -> &mut Draft {
-        self.drafts.entry(self.page.clone().unwrap_or_default()).or_default()
+    /// What a box would be for, as the key of its draft: the question, or the page's agent.
+    fn addressed(&self) -> Option<String> {
+        self.asking.as_ref().map(|a| about(&a.ask)).or(self.page.clone())
     }
 
-    /// What the box says, and to whom.
-    pub fn letter(&self) -> Option<(&str, &str)> {
-        let page = self.page()?;
-        Some((page, self.drafts.get(page)?.text()))
+    /// What is typed there.
+    fn draft(&mut self) -> &mut Draft {
+        self.drafts.entry(self.addressed().unwrap_or_default()).or_default()
+    }
+
+    /// What the box says or the user picked, and to whom.
+    pub fn letter(&self) -> Option<Letter> {
+        let typed = || Some(self.drafts.get(&self.addressed()?)?.text().to_string());
+        let Some(a) = &self.asking else { return Some(Letter { to: self.page.clone()?, text: typed()?, answers: None }) };
+        let answers = Some(crate::inbox::Asked { question: a.ask.question.clone(), since: a.ask.since });
+        Some(Letter { to: a.ask.by.clone(), text: self.picked_answer.clone().or_else(typed)?, answers })
+    }
+
+    /// Open the window for a question, on its guess.
+    fn ask(&mut self, a: &Ask) {
+        let row = a.answers.iter().position(|x| x.guess).unwrap_or(0);
+        (self.asking, self.writing, self.help, self.cursor) = (Some(Asking { ask: a.clone(), row }), false, None, None);
+        self.footer = None;
+    }
+
+    /// Close it; what was typed stays with the question.
+    fn close(&mut self) {
+        (self.asking, self.picked_answer, self.writing) = (None, None, false);
+    }
+
+    /// Close it for the user. Words typed to a question that is gone go along to what the
+    /// agent asks now, or else to the box on its page, where they are seen and not yet sent.
+    fn leave(&mut self, vm: &ViewModel) {
+        if let Some(a) = self.asking.as_ref().filter(|a| vm.gone(&a.ask).is_some()) {
+            let to = vm.asks.iter().find(|x| x.by == a.ask.by && x.here()).map_or(a.ask.by.clone(), about);
+            if let Some(d) = self.drafts.remove(&about(&a.ask)).filter(|d| !d.text().trim().is_empty()) {
+                self.drafts.entry(to).or_insert(d);
+            }
+        }
+        self.close();
     }
 
     /// Say why it can't go; what was typed stays.
     pub fn not_sent(&mut self, why: String, now: Instant) {
+        self.picked_answer = None;
         self.say(why, now);
     }
 
     /// The letter is on its way: the box is done with it.
     pub fn sent(&mut self) {
-        self.writing = false;
-        self.drafts.remove(self.page.as_deref().unwrap_or_default());
+        self.drafts.remove(&self.addressed().unwrap_or_default());
+        self.close();
     }
 
     /// The page `by` places on from this one; the pane comes before the first and after the
@@ -304,6 +371,9 @@ impl Controller {
                 self.press = None;
                 // a pane left scrolled, or under the keys, would hide what is new
                 (self.help, self.all) = (None, false);
+                if !self.writing {
+                    self.close();
+                }
                 Outcome::Top
             }
             Event::Mouse(m) => {
@@ -351,11 +421,13 @@ impl Controller {
     /// Where a press is, for the table: on the pane or a page, with `t` highlighted or clicked.
     fn place_of(&self, t: Option<HitTarget>) -> u16 {
         let on = match t {
+            _ if self.asking.is_some() => return keys::ANSWERS,
             _ if self.help.is_some() => return keys::POPUP,
+            Some(HitTarget::Ask) => return keys::ASKED,
             None => keys::FREE,
             Some(HitTarget::Artifact { .. } | HitTarget::Earlier) => keys::ARTIFACT,
             Some(HitTarget::Agent(_) | HitTarget::Overview) => keys::AGENT,
-            Some(HitTarget::Write) => keys::LINE,
+            Some(HitTarget::Write | HitTarget::Answer(_)) => keys::LINE,
         };
         on & if self.page.is_some() { keys::PAGE } else { keys::PANE }
     }
@@ -402,6 +474,7 @@ impl Controller {
         let t = match act {
             Act::Picture => picture,
             Act::Number => row,
+            Act::Nth => row.and_then(HitTarget::group).map(HitTarget::Answer),
             _ => self.cursor,
         };
         self.act(act, t, None, vm, hits, now, fx)
@@ -514,12 +587,59 @@ impl Controller {
                 self.cursor = None;
                 return Outcome::Top;
             }
-            (Act::Send, _) if self.letter().is_some_and(|l| !l.1.trim().is_empty()) => return Outcome::Send,
+            (Act::Send, _) if self.letter().is_some_and(|l| !l.text.trim().is_empty()) => return Outcome::Send,
             (Act::Send | Act::Shut, _) => self.writing = false,
             (Act::NewLine, _) => self.draft().insert("\n"),
             (Act::Edit(e), _) => {
-                let across = self.place.across;
+                let across = if self.asking.is_some() { self.window.across } else { self.place.across };
                 self.draft().edit(e, across);
+            }
+            (Act::Ask, _) => {
+                if click.is_some() {
+                    // a second click must not fall on an answer
+                    self.turned = Some(now);
+                }
+                match vm.asks.first() {
+                    None => self.notice("no question is up", now),
+                    Some(a) if a.here() => self.ask(a),
+                    Some(a) if a.place.is_empty() => self.notice("this session has ended: nobody is there to read an answer", now),
+                    Some(_) if fx.go() => self.help = None,
+                    Some(_) => self.notice("answer this in the session itself", now),
+                }
+            }
+            (Act::Pick(by), _) => {
+                if let Some(a) = &mut self.asking {
+                    a.row = a.row.saturating_add_signed(by).min(rows(a) - 1);
+                }
+            }
+            (Act::Next(by), _) => {
+                let open: Vec<&Ask> = vm.asks.iter().filter(|a| a.here()).collect();
+                let Some(a) = self.asking.as_ref().filter(|_| !open.is_empty()) else { return Outcome::Nothing };
+                let here = open.iter().position(|x| x.is(&a.ask));
+                let to = here.map_or(0, |i| (i as isize + by).rem_euclid(open.len() as isize) as usize);
+                if here != Some(to) {
+                    self.leave(vm);
+                    self.ask(open[to]);
+                }
+            }
+            (Act::Leave, _) => self.leave(vm),
+            (Act::Choose | Act::Nth, t) => {
+                let Some(a) = &mut self.asking else { return Outcome::Nothing };
+                let row = match t {
+                    Some(HitTarget::Answer(i)) => i,
+                    _ if act == Act::Choose && click.is_none() => a.row,
+                    _ => return Outcome::Nothing,
+                };
+                if row >= rows(a) || vm.gone(&a.ask).is_some() {
+                    return Outcome::Nothing;
+                }
+                a.row = row;
+                let Some(x) = a.ask.answers.get(row) else {
+                    self.writing = true;
+                    return Outcome::Redraw;
+                };
+                self.picked_answer = Some(x.text.clone());
+                return Outcome::Send;
             }
             (Act::Refresh, _) => return Outcome::Refresh,
             (Act::Help, _) => (self.help, self.window) = (if self.help.is_some() { None } else { Some(0) }, Place::default()),
@@ -682,6 +802,10 @@ mod tests {
         }
         fn back(&mut self) {
             self.log.push("back".into());
+        }
+        fn go(&mut self) -> bool {
+            self.log.push("go".into());
+            !self.no_popup
         }
     }
 
@@ -936,7 +1060,7 @@ mod tests {
         press(&mut c, with(KeyCode::Enter, KeyModifiers::SHIFT));
         press(&mut c, Event::Paste("one\r\ntwo".into()));
         press(&mut c, key(KeyCode::Backspace));
-        assert_eq!(c.letter(), Some((to.as_str(), "quit? 2\n\none\ntw")));
+        assert_eq!(c.letter(), Some(Letter { to: to.clone(), text: "quit? 2\n\none\ntw".into(), answers: None }));
         // aside, to another page and back: it is still there, and only there
         press(&mut c, key(KeyCode::Esc));
         assert!(!c.ui(t0).writing && c.page() == Some(to.as_str()));
@@ -957,6 +1081,179 @@ mod tests {
         assert!(!c.ui(t0).writing);
     }
 
+    fn question(by: &str, since: f64, answers: &[&str], guess: usize) -> Ask {
+        let answers = answers.iter().enumerate().map(|(i, a)| crate::answer::Answer { text: a.to_string(), label: a.to_string(), guess: i + 1 == guess }).collect();
+        Ask { question: format!("{by} at {since}?"), answers, by: by.into(), since, place: "here".into(), ..Default::default() }
+    }
+
+    /// As the view does it: every frame tells the controller what it drew.
+    struct Pane {
+        c: Controller,
+        vm: ViewModel,
+        fx: Rec,
+        hits: Vec<Hit>,
+        now: Instant,
+    }
+    impl Pane {
+        fn new(asks: Vec<Ask>) -> Pane {
+            let (_, mut vm, hits) = team();
+            vm.asks = asks;
+            let mut p = Pane { c: Controller::new(), vm, fx: Rec::default(), hits, now: Instant::now() };
+            p.press(Event::FocusGained);
+            p.now += Duration::from_secs(2);
+            p
+        }
+        fn press(&mut self, ev: Event) -> Outcome {
+            let out = self.c.handle(&ev, &self.vm, &self.hits, self.now, &mut self.fx);
+            self.c.drew(self.c.page().map(|_| Place { across: 30, ..Default::default() }));
+            let ui = self.c.ui(self.now);
+            self.c.popped((ui.asking.is_some() || ui.help.is_some()).then(|| Place { across: 30, ..Default::default() }));
+            out
+        }
+        fn keys(&mut self, s: &str) -> Outcome {
+            s.chars().map(|c| self.press(key(match c { '⏎' => KeyCode::Enter, '⎋' => KeyCode::Esc, c => KeyCode::Char(c) }))).last().unwrap()
+        }
+        fn row(&self) -> Option<(String, usize)> {
+            self.c.ui(self.now).asking.map(|a| (a.ask.by, a.row))
+        }
+        fn letter(&self) -> (String, String, f64) {
+            let l = self.c.letter().unwrap();
+            (l.to, l.text, l.answers.unwrap().since)
+        }
+    }
+
+    #[test]
+    fn a_shows_the_answers_and_a_key_sends_one() {
+        let mut p = Pane::new(vec![question("busy", 3.0, &["v1", "v2"], 2), question("main", 5.0, &["Yes", "No"], 0)]);
+        assert_eq!(p.keys("1"), Outcome::Redraw, "a number is an artifact's until then");
+        p.keys("a");
+        assert_eq!(p.row(), Some(("busy".into(), 1)), "on the guess");
+        assert_eq!(p.keys("⏎"), Outcome::Send);
+        assert_eq!(p.letter(), ("busy".into(), "v2".into(), 3.0));
+        // it couldn't go: the window stays, to try again
+        p.c.not_sent("no".into(), p.now);
+        assert!(p.row().is_some() && p.c.ui(p.now).footer.is_some());
+        p.keys("k");
+        assert_eq!((p.keys("⏎"), p.letter().1.as_str()), (Outcome::Send, "v1"));
+        p.c.sent();
+        assert_eq!(p.row(), None);
+        // the next question, by its number; and one that isn't there
+        p.keys("al");
+        assert_eq!(p.row(), Some(("main".into(), 0)));
+        assert_eq!(p.keys("7"), Outcome::Nothing);
+        assert_eq!((p.keys("2"), p.letter()), (Outcome::Send, ("main".into(), "No".into(), 5.0)));
+        p.c.sent();
+        // from a page, and from the list of keys; and it closes without a word
+        p.press(key(KeyCode::Right));
+        for close in ["⎋", "q", "a"] {
+            p.keys("?a");
+            assert!(p.row().is_some() && p.c.ui(p.now).help.is_none() && p.c.page().is_some());
+            p.keys(close);
+            assert!(p.row().is_none() && p.c.page().is_some(), "{close}");
+        }
+    }
+
+    #[test]
+    fn something_else_is_typed_and_stays_with_its_question() {
+        let mut p = Pane::new(vec![question("main", 5.0, &["Yes", "No"], 1), question("busy", 6.0, &[], 0)]);
+        p.keys("a3");
+        assert!(p.c.ui(p.now).writing);
+        p.keys("q1a?");
+        p.press(Event::Paste(" ok".into()));
+        assert_eq!((p.keys("⏎"), p.letter()), (Outcome::Send, ("main".into(), "q1a? ok".into(), 5.0)));
+        // aside: back among the answers, then out of the window; it is still there
+        p.keys("⎋");
+        assert!(p.row().is_some() && !p.c.ui(p.now).writing);
+        p.keys("l");
+        assert!(p.c.ui(p.now).draft.is_none(), "not with the other question");
+        p.keys("⎋a");
+        assert_eq!(p.c.ui(p.now).draft.unwrap().text(), "q1a? ok");
+        // what is typed stays under a look elsewhere, the answers alone don't
+        p.keys("3");
+        p.press(Event::FocusLost);
+        assert!(p.c.ui(p.now).writing);
+        p.keys("⎋");
+        p.press(Event::FocusLost);
+        assert_eq!(p.row(), None);
+        // nothing typed is nothing sent
+        p.keys("al1");
+        assert_eq!(p.keys(" ⏎"), Outcome::Redraw);
+        assert!(!p.c.ui(p.now).writing && p.row().is_some());
+    }
+
+    /// The window keeps the question it was opened for, and a key that comes too late sends
+    /// nothing.
+    #[test]
+    fn a_question_that_changes_under_the_window_gets_no_answer() {
+        let mut p = Pane::new(vec![question("main", 5.0, &["Yes", "No"], 1)]);
+        p.keys("a");
+        p.vm.asks = vec![question("main", 9.0, &["Delete", "Keep"], 1)];
+        for k in ["⏎", "1", "3"] {
+            assert_eq!(p.keys(k), Outcome::Nothing, "{k}");
+        }
+        assert_eq!(p.c.ui(p.now).asking.unwrap().ask.since, 5.0);
+        // typed for the old one: seen with the new one, and sent only by another ⏎
+        p.vm.asks = vec![question("main", 5.0, &["Yes", "No"], 1)];
+        p.keys("⎋a3only a");
+        p.vm.asks = vec![question("main", 9.0, &["Delete", "Keep"], 1)];
+        p.press(key(KeyCode::Esc));
+        p.press(key(KeyCode::Esc));
+        assert_eq!(p.row(), None);
+        p.keys("a");
+        assert_eq!((p.row(), p.c.ui(p.now).draft.unwrap().text()), (Some(("main".into(), 0)), "only a"));
+        // no question any more: it is in the box on the agent's page
+        p.vm.asks.clear();
+        p.keys("⎋");
+        p.press(key(KeyCode::Right));
+        assert_eq!((p.c.page(), p.c.ui(p.now).draft.unwrap().text()), (Some("main"), "only a"));
+        // a helper that has finished: through the main agent
+        let mut p = Pane::new(vec![question("old", 5.0, &["Yes"], 1)]);
+        p.keys("a");
+        p.vm.asks.clear();
+        assert_eq!(p.keys("⏎"), Outcome::Send);
+    }
+
+    /// Claude Code's own prompt is answered where it stands: the pane goes there and does no
+    /// more, whatever key it was.
+    #[test]
+    fn a_real_prompt_only_takes_you_to_the_session() {
+        let prompt = Ask { prompt: true, place: "chat".into(), answers: Vec::new(), ..question("main", 5.0, &[], 0) };
+        let mut p = Pane::new(vec![prompt]);
+        p.keys("a");
+        assert_eq!((p.fx.log.clone(), p.row(), p.c.letter()), (vec!["go".to_string()], None, None));
+        p.fx.no_popup = true;
+        p.keys("a");
+        assert!(p.c.ui(p.now).notice.unwrap().contains("in the session itself"));
+        p.vm.asks[0].place.clear();
+        p.keys("a");
+        assert!(p.fx.log.len() == 2 && p.c.ui(p.now).notice.unwrap().contains("has ended"));
+        p.vm.asks.clear();
+        p.keys("a");
+        assert!(p.c.ui(p.now).notice.unwrap().contains("no question"));
+    }
+
+    #[test]
+    fn a_click_on_the_question_and_on_an_answer() {
+        let mut p = Pane::new(vec![question("main", 5.0, &["Yes", "No"], 1)]);
+        let band = p.hits.clone().into_iter().chain([Hit { row: 40, cols: 0..80, target: HitTarget::Ask, again: false }]).collect::<Vec<_>>();
+        let list: Vec<Hit> = (0..3).map(|i| Hit { row: 39 + i, cols: 10..60, target: HitTarget::Answer(i as usize), again: false }).collect();
+        let at = |p: &mut Pane, row: u16| {
+            p.press(mouse(MouseEventKind::Down(MouseButton::Left), 20, row));
+            p.press(mouse(MouseEventKind::Up(MouseButton::Left), 20, row))
+        };
+        p.hits = band;
+        at(&mut p, 40);
+        assert_eq!(p.row(), Some(("main".into(), 0)));
+        p.hits = list;
+        assert_eq!(at(&mut p, 40), Outcome::Nothing, "the second click of a double-click is no answer");
+        p.now += Duration::from_secs(1);
+        assert_eq!(at(&mut p, 30), Outcome::Nothing, "beside the answers");
+        assert_eq!((at(&mut p, 40), p.letter().1.as_str()), (Outcome::Send, "No"));
+        p.c.not_sent("x".into(), p.now);
+        at(&mut p, 41);
+        assert!(p.c.ui(p.now).writing);
+    }
+
     /// Whatever a key does, wherever, the popup lists it; and nothing it lists is dead.
     #[test]
     fn the_popup_lists_every_key_that_does_something_and_no_other() {
@@ -972,7 +1269,8 @@ mod tests {
         }
         all.push(("shift+⏎".into(), Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT))));
         all.push(("alt+⏎".into(), Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT))));
-        let (_d, vm, hits) = team();
+        let (_d, mut vm, hits) = team();
+        vm.asks = vec![question("main", 5.0, &["Yes", "No"], 0), question("busy", 6.0, &["Yes", "No"], 2)];
         let t0 = Instant::now();
         // the pane and a page: with nothing highlighted, an artifact, and an agent; a digit
         // or `z` before; and the popup open over each
@@ -986,6 +1284,9 @@ mod tests {
         let (write, space, left) = (key(KeyCode::Char('m')), key(KeyCode::Char(' ')), key(KeyCode::Left));
         let typed: Vec<&Event> = vec![&page, &write, &help, &space, &help, &left];
         before.push(typed.clone());
+        // and the window with the answers, on its second row
+        let (a, down) = (key(KeyCode::Char('a')), key(KeyCode::Down));
+        before.push(vec![&a, &down]);
         let mut works: Vec<String> = Vec::new();
         for first in &before {
             for (name, ev) in &all {

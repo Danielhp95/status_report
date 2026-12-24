@@ -279,7 +279,7 @@ pub fn view_state(store: &Store, session: &str, s: &Session, now: f64) -> ViewSt
     let seen_at = meta.get("seen_at").and_then(Value::as_f64);
     let watch = watch_for(s, &meta, now);
     let answered = crate::prompts::answered(store, s, &meta);
-    ViewState { now, title, seen_at, previous, watch, answered, prefs: read_prefs(), ..Default::default() }.with_counts(counts(s, &meta, now))
+    ViewState { now, title, seen_at, previous, watch, answered, prefs: read_prefs(), deaf: !meta.contains_key("hears"), over: store.ended(session), ..Default::default() }.with_counts(counts(s, &meta, now))
 }
 
 /// `agent-status snapshot [SESSION]`: the view model as one line of JSON.

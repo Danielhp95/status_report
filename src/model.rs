@@ -33,9 +33,22 @@ pub struct Message {
     /// The agent it is for.
     pub to: String,
     pub text: String,
+    /// It answers a question, which it names.
+    pub answer: bool,
     /// It goes to the main agent, to pass on: `to` had finished.
     pub through_main: bool,
     /// When a hook handed it over (to the main agent, when it goes through it).
+    pub read: Option<f64>,
+}
+
+/// An answer the user gave in the pane.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reply {
+    /// The message that carries it.
+    pub id: String,
+    /// Which question it answers: the agent's `ask_from` then.
+    pub to: f64,
+    /// When a hook handed it over.
     pub read: Option<f64>,
 }
 
@@ -73,6 +86,10 @@ pub struct Agent {
     pub fields: BTreeMap<String, Field>,
     /// When each field was last set.
     pub set_at: BTreeMap<String, f64>,
+    /// Since when its question is this one, however often it was posted: which one it is.
+    pub ask_from: Option<f64>,
+    /// The user's last answer from the pane to a question of this agent.
+    pub reply: Option<Reply>,
     pub first_ts: Option<f64>,
     pub last_post: Option<f64>,
     pub last_activity: Option<f64>,
@@ -181,8 +198,18 @@ impl Agent {
         let busy = self.running_cmds.iter().any(|(_, ts, _)| now - ts < 3600.0);
         (self.running() && self.state() == State::Working && !busy && now - last >= SILENT_SECS).then_some(now - last)
     }
+    /// The user answered its question in the pane, and it has not asked again since it read that.
+    pub fn replied(&self) -> bool {
+        let asked = self.set_at.get("ask").copied().unwrap_or(0.0);
+        let this = |r: &Reply| self.ask_from.is_some_and(|t| (t - r.to).abs() < 1e-3);
+        self.text("ask").is_some() && self.reply.as_ref().is_some_and(|r| this(r) && r.read.is_none_or(|t| t >= asked))
+    }
+    /// Its question waits for the user, who last wrote in the chat at `said`.
+    pub fn unanswered(&self, said: Option<f64>) -> bool {
+        self.text("ask").is_some() && said.is_none_or(|p| self.set_at.get("ask").is_none_or(|t| p <= *t)) && !self.replied()
+    }
     pub fn state(&self) -> State {
-        if self.text("ask").is_some() {
+        if self.text("ask").is_some() && !self.replied() {
             return State::Waiting;
         }
         match self.text("state").map(|s| s.to_ascii_lowercase()) {
@@ -246,6 +273,9 @@ pub struct Session {
     pub order: Vec<String>,
     pub history: Vec<HistItem>,
     pub last_prompt: Option<f64>,
+    /// The user's last words to the main agent that may answer whatever is asked: a prompt or
+    /// a message, not an answer from the pane, which says what it answers.
+    pub last_said: Option<f64>,
     /// The last turn that began without the user: a helper's finished notice, the pane's request.
     pub last_wake: Option<f64>,
     /// When the last turn began, if the user's `r` alone began it.
@@ -375,7 +405,7 @@ impl Session {
                     }
                     self.last_wake = Some(ts);
                 } else {
-                    self.last_prompt = Some(ts);
+                    (self.last_prompt, self.last_said) = (Some(ts), Some(ts));
                     self.for_status = None;
                 }
                 // a command still "running" from the last turn was interrupted or denied
@@ -559,6 +589,10 @@ impl Session {
                 let get = |v: &Value, k: &str| v.get(k).map(text_of).unwrap_or_default();
                 let pass_to = e.data.get("pass_to").map(|p| get(p, "id"));
                 let id = get(&e.data, "id");
+                let answers = e.data.get("answers").and_then(|a| a.get("since")?.as_f64());
+                if let Some((a, to)) = self.agents.get_mut(pass_to.as_deref().unwrap_or(agent_id)).zip(answers) {
+                    a.reply = Some(Reply { id: id.clone(), to, read: None });
+                }
                 // its helper ended before it read it: the main agent is to pass it on
                 if let Some(m) = self.messages.iter_mut().find(|m| m.id == id) {
                     (m.through_main, m.queued) = (pass_to.is_some(), ts);
@@ -569,6 +603,7 @@ impl Session {
                     ts,
                     queued: ts,
                     text: get(&e.data, "text"),
+                    answer: answers.is_some(),
                     through_main: pass_to.is_some(),
                     to: pass_to.unwrap_or_else(|| agent_id.to_string()),
                     read: None,
@@ -578,9 +613,13 @@ impl Session {
                 let id = e.data.get("id").map(text_of).unwrap_or_default();
                 let Some(m) = self.messages.iter_mut().find(|m| m.id == id) else { return };
                 m.read = Some(ts);
+                if let Some(r) = self.agents.get_mut(&m.to).and_then(|a| a.reply.as_mut()).filter(|r| r.id == m.id) {
+                    r.read = Some(ts);
+                }
                 // the user's words, as a prompt is: they start the main agent's turn
                 if m.to == MAIN {
                     self.last_prompt = Some(ts);
+                    self.last_said = if m.answer { self.last_said } else { Some(ts) };
                     self.for_status = None;
                 }
             }
@@ -803,8 +842,11 @@ impl Session {
             self.hist(ts, agent_id, HistKind::Phase, format!("phase → {p}"));
         }
         if new_ask != old_ask {
+            if let Some(a) = self.agents.get_mut(agent_id) {
+                a.ask_from = new_ask.is_some().then_some(ts);
+            }
             match new_ask {
-                Some(q) => self.hist(ts, agent_id, HistKind::Ask, format!("asked: {}", format::ask(&q).0)),
+                Some(q) => self.hist(ts, agent_id, HistKind::Ask, format!("asked: {}", format::ask(&q).text)),
                 None => self.hist(ts, agent_id, HistKind::Ask, "question answered".into()),
             }
         }
@@ -870,6 +912,7 @@ impl Session {
         let mut out = Session {
             // what is new to the user stays so
             last_prompt: self.last_prompt,
+            last_said: self.last_said,
             first_ts: subject.started.or(subject.first_ts),
             last_ts: self.last_ts,
             artifact_titles: self.artifact_titles.clone(),
@@ -1251,6 +1294,35 @@ mod tests {
         assert!(!s.idle());
         // neither makes an agent of one that did nothing
         assert!(!s.agents.contains_key("h2"));
+    }
+
+    /// An answer from the pane is for the question it names: not for another's, and not for
+    /// the next one of the same agent, though that has the same words.
+    #[test]
+    fn an_answer_is_for_one_question() {
+        let post = |ts: f64, who: &str, text: &str| ev(ts, who, "status", serde_json::to_value(format::parse(text)).unwrap());
+        let answer = |ts: f64, who: &str, id: &str, since: f64| ev(ts, who, "message", json!({"id": id, "text": "yes", "answers": {"question": "Go on?", "since": since}}));
+        let open = |s: &Session| [MAIN, "h1"].map(|a| s.agents[a].unanswered(s.last_said));
+        let mut s = Session::from_events("s", &[ev(1.0, MAIN, "prompt", json!({})), ev(1.0, "h1", "agent_start", json!({})), post(2.0, MAIN, "ask: Go on?"), post(3.0, "h1", "ask: Go on?")]);
+        assert_eq!(open(&s), [true, true]);
+        s.apply(&answer(4.0, MAIN, "a", 2.0));
+        assert_eq!((open(&s), s.main().state()), ([false, true], State::Working), "once it is sent");
+        // the same question in its next post, before it has read that
+        s.apply(&post(5.0, MAIN, "ask: Go on?\ndoing: x"));
+        assert_eq!(open(&s), [false, true]);
+        s.apply(&ev(6.0, MAIN, "message_read", json!({"id": "a"})));
+        assert_eq!((open(&s), s.last_prompt), ([false, true], Some(6.0)), "the helper's is not answered by it");
+        // asked again after that
+        s.apply(&post(7.0, MAIN, "ask: Go on?"));
+        assert_eq!(open(&s), [true, true]);
+        s.apply(&answer(8.0, "h1", "b", 3.0));
+        assert_eq!(open(&s), [true, false]);
+        s.apply(&post(9.0, "h1", "ask: -"));
+        s.apply(&post(10.0, "h1", "ask: Go on?"));
+        assert_eq!(open(&s), [true, true], "the same words, another question");
+        s.apply(&ev(11.0, MAIN, "message", json!({"id": "c", "text": "to both"})));
+        s.apply(&ev(12.0, MAIN, "message_read", json!({"id": "c"})));
+        assert_eq!(open(&s), [false, false], "a plain message may answer anything, as a prompt may");
     }
 
     #[test]

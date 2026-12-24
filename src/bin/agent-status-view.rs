@@ -209,7 +209,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
         }));
     }
     let mut ctl = Controller::new();
-    let mut fx = Live { desk: agent_status::open::Desktop::new(), exe: agent_status::cli::sibling("agent-status") };
+    let mut fx = Live { desk: agent_status::open::Desktop::new(), exe: agent_status::cli::sibling("agent-status"), session: None };
     let hostname = agent_status::open::hostname();
     let mut last = Drawn::default();
     let mut window = agent_status::window::Window::default();
@@ -234,6 +234,8 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     // events came in that nobody has looked through for a message left unread
     let mut news = true;
     let mut last_fs = Instant::now() - Duration::from_secs(10);
+    // nobody runs the session any longer, looked up as often
+    let mut over = false;
     let mut fs_cache: (Option<agent_status::render::WatchTail>, agent_status::show::Counts) = Default::default();
     let mut prefs: Option<String> = None;
     // rows "since you looked" can scroll through, as last drawn
@@ -278,6 +280,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                 if last_fs.elapsed() >= Duration::from_secs(1) || rhythm.changed {
                     fs_cache = (agent_status::show::watch_for(&w.session, &w.meta, t), agent_status::show::counts(&w.session, &w.meta, t));
                     prefs = agent_status::show::read_prefs();
+                    over = store.ended(&w.id);
                     last_fs = Instant::now();
                 }
                 let v = ViewState {
@@ -290,6 +293,8 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                     watch: fs_cache.0.clone(),
                     prefs: prefs.clone(),
                     answered: agent_status::prompts::answered(&store, &w.session, &w.meta),
+                    deaf: !w.meta.contains_key("hears"),
+                    over,
                     agent: ctl.page().map(str::to_string),
                     ..Default::default()
                 }
@@ -323,7 +328,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                         Err(e) => break Err(e),
                     };
                     let mut fr = gloss::frame(&vm, &ui, scroll, frame, size.width as usize, size.height as usize, &theme, pictures.graphics.as_ref());
-                    let awaited = vm.refresh.is_some() || vm.message.is_some() || vm.agents.iter().any(|a| a.message.is_some());
+                    let awaited = vm.refresh.is_some() || vm.message.is_some() || vm.ask.as_ref().is_some_and(|a| a.reply.is_some()) || vm.agents.iter().any(|a| a.message.is_some());
                     let prompted = w.session.agents.values().any(|a| !a.waits.is_empty());
                     let said = ui.focused || ui.footer.is_some() || ui.notice.is_some();
                     rhythm = Rhythm {
@@ -367,6 +372,7 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                     // what was new stayed marked while the user looked
                     seen_at = Some(seen(&store, &w.id));
                 }
+                fx.session = w.meta.get("tmux_pane").and_then(Value::as_str).map(str::to_string);
                 match ctl.handle(&ev, &last.vm, &last.hits, Instant::now(), &mut fx) {
                     Outcome::Quit => break Ok(()),
                     Outcome::Scroll(n) => {
@@ -389,7 +395,10 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                     Outcome::Send => {
                         // against the log as it is now: the agent may just have finished
                         news |= w.update();
-                        let sent = ctl.letter().map(|(to, text)| agent_status::inbox::post(&store, &w.session, to, text, now()));
+                        let sent = ctl.letter().map(|l| match &l.answers {
+                            Some(q) => agent_status::inbox::answer(&store, &w.session, &l.to, q, &l.text, now()),
+                            None => agent_status::inbox::post(&store, &w.session, &l.to, &l.text, now()),
+                        });
                         match sent {
                             Some(Err(why)) => ctl.not_sent(why, Instant::now()),
                             _ => ctl.sent(),

@@ -58,11 +58,21 @@ pub enum Act {
     NewLine,
     Send,
     Shut,
+    /// To the question that is up: the window with its answers, or the session's own pane.
+    /// There: move among the answers, send the one the keys are on or the one with that
+    /// number, go to the next question, and close it.
+    Ask,
+    Pick(isize),
+    Choose,
+    Nth,
+    Next(isize),
+    Leave,
 }
 
 // Where a press is: on the pane or on an agent's page, with the highlight (or the mouse) on
 // nothing, on an agent or on an artifact; on the line to write in, on a page; in the box it
-// opens; or on the window with the keys, which lies over all of it.
+// opens; on the window with the keys, which lies over all of it, or the one with the answers
+// to a question; or (a click) on the question itself.
 pub const PANE: u16 = 0b0_0000_0111;
 pub const PAGE: u16 = 0b1_0011_1000;
 pub const FREE: u16 = 0b0_0000_1001;
@@ -71,6 +81,8 @@ pub const ARTIFACT: u16 = 0b0_0010_0100;
 pub const POPUP: u16 = 0b0_0100_0000;
 pub const BOX: u16 = 0b0_1000_0000;
 pub const LINE: u16 = 0b1_0000_0000;
+pub const ANSWERS: u16 = 0b10_0000_0000;
+pub const ASKED: u16 = 0b100_0000_0000;
 const ANY: u16 = PANE | PAGE;
 const LIT: u16 = AGENT | ARTIFACT;
 
@@ -146,6 +158,23 @@ pub const TABLE: &[Group] = &[
         ],
     },
     Group {
+        title: "ANSWERING A QUESTION",
+        rows: &[
+            Row { binds: &[(ANY | POPUP, &[c('a')], Act::Ask), (ASKED, &[Press::Click], Act::Ask)], says: "answer the question that is up (a prompt: go to it)" },
+            Row { binds: &[(ANSWERS, &[Press::Key(Enter), Press::Click], Act::Choose), (ANSWERS, &[Press::Digit], Act::Nth)], says: "send that answer; the last row lets you write another" },
+            Row {
+                binds: &[
+                    (ANSWERS, &[c('j'), Press::Key(Down)], Act::Pick(1)),
+                    (ANSWERS, &[c('k'), Press::Key(Up)], Act::Pick(-1)),
+                    (ANSWERS, &[c('l'), Press::Key(Right)], Act::Next(1)),
+                    (ANSWERS, &[c('h'), Press::Key(Left)], Act::Next(-1)),
+                ],
+                says: "move among them, or on to the next question",
+            },
+            Row { binds: &[(ANSWERS, &[Press::Key(Esc), c('q'), c('a')], Act::Leave)], says: "leave it unanswered" },
+        ],
+    },
+    Group {
         title: "WRITING TO AN AGENT",
         rows: &[
             Row {
@@ -189,7 +218,7 @@ pub const TABLE: &[Group] = &[
             Row { binds: &[(ANY, &[c('r')], Act::Refresh)], says: "ask the agents for a fresh status; on a page, only its own" },
             Row { binds: &[(ANY, &[c('?')], Act::Help)], says: "show these keys" },
             Row { binds: &[(POPUP, &[c('?'), Press::Key(Esc), c('q'), Press::Click], Act::Help)], says: "close this list" },
-            Row { binds: &[(PANE, &[c('q')], Act::Quit), (ANY | POPUP | BOX, &[Press::Ctrl('c')], Act::Quit)], says: "close the pane" },
+            Row { binds: &[(PANE, &[c('q')], Act::Quit), (ANY | POPUP | BOX | ANSWERS, &[Press::Ctrl('c')], Act::Quit)], says: "close the pane" },
             Row { binds: &[(0, &[Press::Terminal("shift+drag")], Act::Copy)], says: "select text, as the pane takes the clicks" },
         ],
     },

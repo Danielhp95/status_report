@@ -129,6 +129,9 @@ pub struct ViewState {
     pub counts: crate::show::Counts,
     /// Claude Code's prompts that the user has answered, though no event says so yet.
     pub answered: crate::prompts::Answered,
+    /// The session's hooks are too old to hand over an answer; or nobody is left to read one.
+    pub deaf: bool,
+    pub over: bool,
     /// The agent whose page is open, by id.
     pub agent: Option<String>,
     /// The user's lasting layout (`show:` / `hide:` lines from ~/.config/agent-status/layout).
@@ -473,7 +476,10 @@ fn ask_band(s: &Session, v: &ViewState, width: usize, t: &Theme) -> Option<Secti
     let (q, guess, default) = match crate::prompts::up(s, &v.answered, v.now).first() {
         Some((a, w)) if a.id == crate::model::MAIN => (crate::prompts::words(w), None, None),
         Some((a, w)) => (format!("{} {}", a.short_name(), crate::prompts::words(w)), None, None),
-        None => format::ask(s.main().text("ask")?),
+        None => {
+            let q = format::ask(s.main().text("ask")?);
+            (q.text, q.guess, q.default)
+        }
     };
     let loud = Style::default().fg(t.bg).bg(t.gold).add_modifier(Modifier::BOLD);
     let mut lines = labelled(Span::styled(" ? NEEDS YOU ", loud), &q, t.gold().add_modifier(Modifier::BOLD), width, 3)

@@ -3,6 +3,7 @@
 //! progress bar, accent-ruled section titles, generous padding.
 
 use crate::render::{Theme, ago, clean, fit, line_width, sparkline, w, wrap};
+mod answer;
 mod page;
 mod panels;
 mod popup;
@@ -10,6 +11,7 @@ mod spare;
 mod tree;
 
 use crate::graphics::{Graphics, Placement, TextOnly};
+pub use answer::Asking;
 pub use page::Place;
 use panels::panel;
 use crate::viewmodel::{Cmd, ViewModel};
@@ -159,6 +161,9 @@ pub enum HitTarget {
     Overview,
     /// The line of a page to write to its agent in, and the box it opens.
     Write,
+    /// The question that is up: the window with its answers, and a row of that.
+    Ask,
+    Answer(usize),
     /// The line that stands for the artifacts not shown at rest: all of them, or the few again.
     Earlier,
 }
@@ -213,7 +218,10 @@ pub struct Ui {
     pub notice: Option<String>,
     /// The window with all the keys is open, scrolled to this row.
     pub help: Option<usize>,
-    /// What is typed to the page's agent and not sent, and whether its box is open.
+    /// The window with the answers to a question is open.
+    pub asking: Option<Asking>,
+    /// What is typed and not sent, to the page's agent or as the answer to that question,
+    /// and whether its box is open.
     pub draft: Option<crate::draft::Draft>,
     pub writing: bool,
 }
@@ -476,14 +484,50 @@ fn ask(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
         tail.push(Span::styled(if tail.is_empty() { "if no answer " } else { "  ·  if no answer " }, st(t.dim)));
         tail.push(Span::styled(clean(d), st(t.fg)));
     }
-    if !tail.is_empty() {
+    if !tail.is_empty() && a.reply.is_none() {
         body.push(Line::from(tail));
     }
-    let right = if a.answered { "you replied · answered?".into() } else { standing(a) };
-    let title = if a.who.is_empty() { "? needs you".to_string() } else { format!("? {} needs you", clean(&a.who)) };
-    let lines = card(&title, &right, body, width, t.gold, Style::default().fg(t.bg).bg(t.gold).add_modifier(Modifier::BOLD));
+    let loud = Style::default().fg(t.bg).bg(t.gold).add_modifier(Modifier::BOLD);
+    let named = |s: &str| if a.who.is_empty() { s.to_string() } else { format!("{} {}", clean(&a.who), s) };
+    let lines = if let Some(m) = &a.reply {
+        // it has its answer: where that is, until the agent takes the question down
+        let says = format!(" · {} · a to change it ", clean(&m.says));
+        let room = width.saturating_sub(w(&says) + 9);
+        let text = fit(Line::from(clean(&m.text)), room).spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+        let mut lines = card(&named("answered"), &standing(a), body, width, t.dim, st(t.fg).add_modifier(Modifier::BOLD));
+        edge(&mut lines, vec![Span::styled("✉ ", st(t.accent)), Span::styled(text, st(t.fg)), Span::styled(says.trim_end().to_string(), st(t.dim))], width, st(t.dim));
+        lines
+    } else {
+        let right = if a.answered { "you replied · answered?".into() } else { standing(a) };
+        let mut lines = card(&format!("? {}", named("needs you")), &right, body, width, t.gold, loud);
+        if let Some(how) = to_answer(a) {
+            edge(&mut lines, vec![Span::styled(how, st(t.gold).add_modifier(Modifier::BOLD))], width, st(t.gold));
+        }
+        lines
+    };
     let n = lines.len();
-    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 250, ..Default::default() })
+    let hits = (0..n).map(|r| (r, 0..width, HitTarget::Ask)).collect();
+    Some(Block { lines: [lines, vec![Line::default()]].concat(), min: n, keep: 250, hits, ..Default::default() })
+}
+
+/// What `a` does for this question; nothing when nobody is there to read an answer.
+fn to_answer(a: &crate::viewmodel::Ask) -> Option<&'static str> {
+    match a.place.as_str() {
+        "here" => Some("a to answer"),
+        "chat" => Some("a takes you there to answer"),
+        _ => None,
+    }
+}
+
+/// Have a card's lower edge say something.
+fn edge(card: &mut [Line<'static>], says: Vec<Span<'static>>, width: usize, border: Style) {
+    let Some(last) = card.last_mut().filter(|_| width >= 12) else { return };
+    let says = fit(Line::from(says), width.saturating_sub(6));
+    let fill = width.saturating_sub(5 + line_width(&says));
+    let mut spans = vec![Span::styled("╰─ ", border)];
+    spans.extend(says.spans);
+    spans.extend([Span::raw(" "), Span::styled(format!("{}╯", "─".repeat(fill)), border)]);
+    *last = fit(Line::from(spans), width);
 }
 
 fn now_card(vm: &ViewModel, width: usize, cx: &Cx) -> Block {
@@ -1045,11 +1089,17 @@ pub fn render(vm: &ViewModel, scroll: usize, frame_no: usize, width: usize, heig
 /// and where each artifact is.
 #[allow(clippy::too_many_arguments)]
 pub fn frame(vm: &ViewModel, ui: &Ui, scroll: usize, frame: usize, width: usize, height: usize, t: &Theme, gfx: &dyn Graphics) -> Frame {
+    // the box in the window with the answers is none of the page's
+    let under = ui.asking.as_ref().map(|_| Ui { writing: false, draft: None, footer: None, ..ui.clone() });
+    let below = under.as_ref().unwrap_or(ui);
     let mut f = match &vm.looking {
-        Some(l) => page::frame(vm, l, ui, frame, width, height, t, gfx),
-        None => overview(vm, ui, scroll, frame, width, height, t, gfx),
+        Some(l) => page::frame(vm, l, below, frame, width, height, t, gfx),
+        None => overview(vm, below, scroll, frame, width, height, t, gfx),
     };
-    f.popup = ui.help.map(|top| popup::lay(&mut f, top, width, height, t));
+    f.popup = match &ui.asking {
+        Some(a) => Some(answer::lay(&mut f, vm, a, ui, width, height, t)),
+        None => ui.help.map(|top| popup::lay(&mut f, top, width, height, t)),
+    };
     f
 }
 
@@ -2322,7 +2372,7 @@ mod tests {
     fn the_wheel_turns_in_the_lines_it_was_drawn_in() {
         let mut vm = busy();
         (vm.header.state, vm.header.alive) = ("working".into(), true);
-        let at = |vm: &ViewModel, ui: &Ui, n: usize| frame(vm, ui, 0, n, 100, 40, &Theme::default(), &TextOnly).lines;
+        let at = |vm: &ViewModel, ui: &Ui, n: usize| frame(vm, ui, 0, n, 100, 50, &Theme::default(), &TextOnly).lines;
         for ui in [Ui::default(), Ui { help: Some(0), ..Default::default() }] {
             let mut kept = at(&vm, &ui, 0);
             for n in [1, 7, 10, 23] {

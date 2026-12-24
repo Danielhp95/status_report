@@ -17,7 +17,13 @@ pub(super) fn lay(f: &mut Frame, top: usize, width: usize, height: usize, t: &Th
     let more = [("↑", place.top), ("↓", last - place.top)].iter().filter(|(_, n)| *n > 0).map(|(a, n)| format!("{a} {n} ")).collect::<String>();
     let right = format!("{more}{}? closes it", if more.is_empty() { "" } else { "· " });
     let window = card("keys", &right, body[place.top..place.top + room].to_vec(), across, t.accent, st(t.fg).add_modifier(Modifier::BOLD));
-    let (x, y) = ((width - across) / 2, height.saturating_sub(room + 2) / 2);
+    over(f, window, across, width, height);
+    place
+}
+
+/// Draw a window of `across` cells over the middle of `f`; says where its corner is.
+pub(super) fn over(f: &mut Frame, window: Vec<Line<'static>>, across: usize, width: usize, height: usize) -> (usize, usize) {
+    let (x, y) = ((width - across) / 2, height.saturating_sub(window.len()) / 2);
     // a blank column on either side, to set it off
     let side = if x < STRIP { 0 } else { x - 1 };
     for (row, l) in f.lines.iter_mut().skip(y).zip(window) {
@@ -29,7 +35,7 @@ pub(super) fn lay(f: &mut Frame, top: usize, width: usize, height: usize, t: &Th
         spans.extend(cells(&under, width - side, width));
         *row = Line::from(spans);
     }
-    place
+    (x, y)
 }
 
 /// The table of keys in `width` cells: the keys, and beside them, or under them where that

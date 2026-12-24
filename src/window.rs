@@ -14,8 +14,7 @@ pub struct Window {
 
 /// What waits for the user: whose question or prompt, and since when.
 fn waiting(s: &Session, answered: &Answered, now: f64) -> Vec<(String, f64)> {
-    let posted = std::iter::once(s.main()).chain(s.helpers().filter(|a| a.running())).filter(|a| a.text("ask").is_some()).map(|a| (a.id.clone(), a.set_at.get("ask").copied().unwrap_or(0.0)));
-    let posted = posted.filter(|(_, at)| s.last_prompt.is_none_or(|p| p <= *at));
+    let posted = std::iter::once(s.main()).chain(s.helpers().filter(|a| a.running())).filter(|a| a.unanswered(s.last_said)).map(|a| (a.id.clone(), a.set_at.get("ask").copied().unwrap_or(0.0)));
     posted.chain(crate::prompts::up(s, answered, now).into_iter().map(|(a, w)| (a.id.clone(), w.ts))).collect()
 }
 

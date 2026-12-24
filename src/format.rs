@@ -616,21 +616,48 @@ pub fn phase(text: &str) -> (Vec<String>, Option<usize>) {
     (steps, current)
 }
 
-/// `question | guess: … | default: …`
-pub fn ask(text: &str) -> (String, Option<String>, Option<String>) {
-    let mut parts = text.split('|');
-    let q = parts.next().unwrap_or("").trim().to_string();
-    let (mut guess, mut default) = (None, None);
-    for opt in parts {
-        if let Some((k, v)) = opt.split_once(':') {
-            match k.trim().to_ascii_lowercase().as_str() {
-                "guess" | "i'd say" | "suggest" => guess = Some(v.trim().to_string()),
-                "default" | "default-in" | "else" => default = Some(v.trim().to_string()),
-                _ => {}
+/// A posted `ask:`, taken apart.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Question {
+    pub text: String,
+    /// The answers its agent names.
+    pub options: Vec<String>,
+    pub guess: Option<String>,
+    pub default: Option<String>,
+}
+
+/// `question | options: A; B; C | guess: … | default: …`. Commas and colons occur in answers;
+/// what follows `options:` after a `|` without a key of its own is one more of them.
+pub fn ask(text: &str) -> Question {
+    let mut parts = text.split('|').map(str::trim);
+    let mut q = Question { text: parts.next().unwrap_or("").to_string(), ..Default::default() };
+    let filled = |v: &str| Some(v.trim().to_string()).filter(|v| !v.is_empty());
+    let mut listing = false;
+    for part in parts {
+        let (key, v) = part.split_once(':').unwrap_or(("", part));
+        let more = match key.trim().to_ascii_lowercase().as_str() {
+            "guess" | "i'd say" | "suggest" => {
+                (q.guess, listing) = (filled(v), false);
+                continue;
+            }
+            "default" | "default-in" | "else" => {
+                (q.default, listing) = (filled(v), false);
+                continue;
+            }
+            "options" | "option" | "answers" | "choices" => {
+                listing = true;
+                v
+            }
+            _ if listing => part,
+            _ => continue,
+        };
+        for o in more.split(';').filter_map(filled) {
+            if !q.options.contains(&o) {
+                q.options.push(o);
             }
         }
     }
-    (q, guess, default)
+    q
 }
 
 #[cfg(test)]
@@ -776,7 +803,12 @@ mod tests {
         assert_eq!(phase("plan -> [code] -> test"), (vec!["plan".into(), "code".into(), "test".into()], Some(1)));
         assert_eq!(phase("a >> [b] > c").1, Some(1));
         assert_eq!(phase("a => [b]").1, Some(1));
-        let (q, g, d) = ask("Drop old cookies? | guess: yes | default: yes in 2m");
+        let q = ask("Merge it? | options: Merge, then install; Only merge: no install;; Not now | guess: Only merge");
+        assert_eq!(q.options, ["Merge, then install", "Only merge: no install", "Not now"]);
+        assert_eq!((q.text.as_str(), q.guess.as_deref(), q.default), ("Merge it?", Some("Only merge"), None));
+        assert_eq!(ask("Which? | options: A | B: bold | default: A").options, ["A", "B: bold"], "bars between them, too");
+        assert!(ask("Which? | huh | what: ever | guess:").options.is_empty() && ask("Which? | guess:").guess.is_none());
+        let Question { text: q, guess: g, default: d, .. } = ask("Drop old cookies? | guess: yes | default: yes in 2m");
         assert_eq!((q.as_str(), g.as_deref(), d.as_deref()), ("Drop old cookies?", Some("yes"), Some("yes in 2m")));
         assert_eq!(plan_item("[>] Download").mark, Mark::Doing);
         assert_eq!(plan_item("plain").mark, Mark::Todo);
