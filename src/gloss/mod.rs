@@ -404,9 +404,10 @@ fn header(vm: &ViewModel, frame: usize, width: usize, t: &Theme) -> Block {
         }
         (None, None) => {}
     }
-    let right = match h.last_post_age_s {
-        Some(p) => format!("posted {} ago", ago(p)),
-        None => "no status yet".into(),
+    let right = match (h.words_old_s, h.last_post_age_s) {
+        (Some(old), _) => format!("words {} old", ago(old)),
+        (_, Some(_)) => String::new(),
+        _ => "no status yet".into(),
     };
     let mut rw = if wide { w(&right) } else { 0 };
     let cells = |spans: &[Span]| spans.iter().map(|s| w(&s.content)).sum::<usize>();
@@ -2290,6 +2291,7 @@ mod tests {
     fn a_failure_in_the_header_leaves_the_rest_its_room() {
         let mut vm = busy();
         (vm.header.active_agents, vm.header.last_step_s, vm.header.quiet_s) = (8, Some(3.0), None);
+        vm.header.words_old_s = Some(700.0);
         let top = |vm: &ViewModel, w: usize| text(&frame(vm, &Ui::default(), 0, 0, w, 40, &Theme::default(), &TextOnly).lines).swap_remove(0);
         for width in [44, 60, 79, 80, 88, 107, 130, 211] {
             vm.header.failure = None;
@@ -2298,7 +2300,7 @@ mod tests {
             let line = top(&vm, width);
             assert!(line.contains("videos") && line.contains("✗ Polish") && w(line.trim_end()) <= width, "{width}: {line:?}");
             assert!(line.contains("8 helpers") || width < 60, "{width}: {line:?}");
-            assert_eq!(line.contains("posted"), without.contains("posted") && width > 100, "{width}: {line:?}");
+            assert_eq!(line.contains("words 11m old"), without.contains("words 11m old") && width > 100, "{width}: {line:?}");
         }
     }
 

@@ -563,6 +563,9 @@ pub struct Header {
     pub alive: bool,
     pub elapsed_s: Option<f64>,
     pub last_post_age_s: Option<f64>,
+    /// How old the agent's words are, when they may be behind: 10 min or more, and it has
+    /// worked since.
+    pub words_old_s: Option<f64>,
     /// No activity for 5 min while working.
     pub quiet_s: Option<f64>,
     /// The helpers of which nothing has been heard for 5 min: how many, and the name of one
@@ -785,6 +788,9 @@ fn all_finished(s: &Session, names: &str) -> bool {
         named.peek().is_some() && named.all(|a| a.stopped.is_some())
     })
 }
+
+/// Words this old are worth a remark.
+const WORDS_OLD_SECS: f64 = 600.0;
 
 /// How many artifacts are shown at rest, and how long one made for the user is recent.
 const CURRENT: usize = 3;
@@ -1307,6 +1313,7 @@ fn pane(s: &Session, v: &ViewState) -> ViewModel {
         alive: state == State::Working && !idle && last_activity.is_some_and(|a| now - a < 60.0),
         elapsed_s: s.first_ts.map(|f| now - f),
         last_post_age_s: m.last_post.map(|p| now - p),
+        words_old_s: m.last_post.filter(|p| now - p > WORDS_OLD_SECS && m.commands.back().is_some_and(|c| c.ts > *p)).map(|p| now - p),
         quiet_s: last_activity.filter(|a| !idle && !busy && state == State::Working && now - a > QUIET_SECS).map(|a| now - a),
         active_agents: s.helpers().filter(|a| a.running()).count(),
         last_step_s: s.agents.values().filter_map(|a| a.commands.back().map(|c| c.ts)).reduce(f64::max).map(|t| (now - t).max(0.0)),
@@ -1918,6 +1925,18 @@ mod tests {
         let vm = build(&s, &ViewState { now: 3.0, ..Default::default() });
         let a = vm.ask.unwrap();
         assert_eq!((a.question.as_str(), a.who.as_str()), ("Which API?", "lane"));
+    }
+
+    #[test]
+    fn the_age_of_the_words_shows_when_they_may_be_behind() {
+        let old = |step: Option<f64>, now: f64| {
+            let mut all = vec![st(100.0, MAIN, "doing: x")];
+            all.extend(step.map(|t| ev(t, MAIN, "command", json!({"summary": "ls"}))));
+            at(&Session::from_events("s", &all), now).header.words_old_s
+        };
+        assert_eq!(old(Some(200.0), 220.0), None, "2 min");
+        assert_eq!(old(Some(200.0), 820.0), Some(720.0));
+        assert_eq!((old(None, 820.0), old(Some(90.0), 820.0)), (None, None), "it did nothing since");
     }
 
     #[test]
