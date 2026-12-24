@@ -228,6 +228,11 @@ pub fn turn_end_pref(env: crate::cli::Env) -> TurnEnd {
         .unwrap_or(TurnEnd::EveryTurn)
 }
 
+/// The `bell:` setting: ring when the user is needed. Off unless they say so.
+pub fn bell_pref(prefs: Option<&str>) -> bool {
+    prefs.and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("bell:"))).is_some_and(|v| v.trim().eq_ignore_ascii_case("on"))
+}
+
 pub fn read_prefs() -> Option<String> {
     std::fs::read_to_string(prefs_path(&|k| std::env::var(k).ok())).ok().filter(|s| !s.trim().is_empty())
 }

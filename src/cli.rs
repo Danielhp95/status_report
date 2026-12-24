@@ -334,20 +334,23 @@ pub fn hook(store: &Store, env: Env, event: &str, stdin: &str) -> Option<String>
 }
 
 /// Run the command line; returns the exit code.
-/// Merge `show:`/`hide:`/`layout:`/`turn_end:` lines into the prefs file; `key: -` removes one.
+/// Merge `show:`/`hide:`/`layout:`/`turn_end:`/`bell:` lines into the prefs file; `key: -` removes one.
 fn prefs(path: &std::path::Path, current: &str, input: &str) -> (i32, String) {
-    // turn_end is a setting, not a layout name: read it from the lines themselves
-    let turn_end = |text: &str| text.lines().find_map(|l| l.trim().strip_prefix("turn_end:").map(|v| v.trim().to_string()));
-    let (given, kept) = (turn_end(input), turn_end(current));
-    let without = |text: &str| text.lines().filter(|l| !l.trim().starts_with("turn_end:")).collect::<Vec<_>>().join("\n");
-    let turn_end_line = match given.as_deref() {
-        Some(v) if crate::format::EMPTY_WORDS.contains(&v.to_ascii_lowercase().as_str()) || v.is_empty() => None,
-        Some(v) => match crate::show::TurnEnd::parse(v) {
-            Some(_) => Some(v.to_ascii_lowercase()),
-            None => return (2, format!("agent-status prefs: turn_end must be {} (got {v:?})", crate::show::TurnEnd::WORDS)),
-        },
-        None => kept,
-    };
+    // these are settings, not layout names: read them from the lines themselves
+    type Setting = (&'static str, &'static str, fn(&str) -> bool);
+    const SETTINGS: [Setting; 2] = [("turn_end:", crate::show::TurnEnd::WORDS, |v| crate::show::TurnEnd::parse(v).is_some()), ("bell:", "on or off", |v| matches!(v, "on" | "off"))];
+    let find = |text: &str, key: &str| text.lines().find_map(|l| l.trim().strip_prefix(key).map(|v| v.trim().to_ascii_lowercase()));
+    let without = |text: &str| text.lines().filter(|l| !SETTINGS.iter().any(|s| l.trim().starts_with(s.0))).collect::<Vec<_>>().join("\n");
+    let mut settings = Vec::new();
+    for (key, words, good) in SETTINGS {
+        match find(input, key) {
+            Some(v) if v.is_empty() || crate::format::EMPTY_WORDS.contains(&v.as_str()) => {}
+            // `off` is among the words that clear a line, and is the default
+            Some(v) if good(&v) => settings.push(format!("{key} {v}")),
+            Some(v) => return (2, format!("agent-status prefs: {} must be {words} (got {v:?})", key.trim_end_matches(':'))),
+            None => settings.extend(find(current, key).map(|v| format!("{key} {v}"))),
+        }
+    }
     let old = crate::format::parse(&without(current));
     let new = crate::format::parse(&without(input));
     let mut lines = Vec::new();
@@ -361,15 +364,13 @@ fn prefs(path: &std::path::Path, current: &str, input: &str) -> (i32, String) {
             lines.push(format!("{key}: {v}"));
         }
     }
-    if let Some(v) = turn_end_line {
-        lines.push(format!("turn_end: {v}"));
-    }
+    lines.extend(settings);
     let other: Vec<&String> = new.set.keys().filter(|k| !matches!(k.as_str(), "show" | "hide" | "layout")).collect();
     if !other.is_empty() {
         return (
             2,
             format!(
-                "agent-status prefs: only show:, hide:, layout: and turn_end: are kept (got {}); save panels with `agent-status template NAME`",
+                "agent-status prefs: only show:, hide:, layout:, turn_end: and bell: are kept (got {}); save panels with `agent-status template NAME`",
                 other.iter().map(|k| k.trim_start_matches("x.")).collect::<Vec<_>>().join(", ")
             ),
         );
@@ -680,6 +681,12 @@ mod tests {
         assert_eq!(code, 2);
         assert!(msg.contains("every-turn, on-drift or never"), "{msg}");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), saved);
+        let (code, _) = prefs(&p, &saved, "bell: on\n");
+        let rings = std::fs::read_to_string(&p).unwrap();
+        assert!(code == 0 && crate::show::bell_pref(Some(&rings)) && rings.contains("turn_end: on-drift"), "{rings}");
+        assert_eq!(prefs(&p, &saved, "bell: loud\n").0, 2);
+        prefs(&p, &rings, "bell: off\n");
+        assert!(!crate::show::bell_pref(Some(&std::fs::read_to_string(&p).unwrap())) && !crate::show::bell_pref(None));
         // `turn_end: -` goes back to the default
         prefs(&p, &saved, "turn_end: -\n");
         assert!(!std::fs::read_to_string(&p).unwrap().contains("turn_end"));

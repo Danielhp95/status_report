@@ -110,6 +110,25 @@ impl Host {
         Some(a)
     }
 
+    /// The tmux window this pane is in now, by its id: that outlives the pane.
+    pub fn window(&self) -> Option<String> {
+        let Host::Tmux { pane: Some(p) } = self else { return None };
+        let out = tmux::run(&["display", "-p", "-t", p, "#{window_id}"])?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|w| w.starts_with('@'))
+    }
+
+    /// The tmux command that sets a window's option `@agent_status`, for the user's own
+    /// `window-status-format` to show; an empty word takes it away.
+    pub fn window_args(window: &str, word: &str) -> Vec<String> {
+        let mut a = ["set-option", "-w", "-t", window].map(String::from).to_vec();
+        if word.is_empty() {
+            a.push("-u".into());
+        }
+        a.push("@agent_status".into());
+        a.extend((!word.is_empty()).then(|| word.to_string()));
+        a
+    }
+
     /// The tmux command that puts `text` in a buffer and on the terminal's clipboard.
     pub fn copy_args(&self, text: &str) -> Option<Vec<String>> {
         self.is_tmux().then(|| ["set-buffer", "-w", "--", text].map(String::from).to_vec())
@@ -200,6 +219,9 @@ mod tests {
         assert_eq!(a[14], "'/nix/store/x/bin/agent-status' 'preview' '/tmp/it'\\''s #1.png'");
         assert_eq!(a.len(), 15);
         assert_eq!(h.popup_args(&cmd, "t", false).unwrap()[0], "display-popup");
+        assert_eq!(Host::window_args("@2", "ask"), ["set-option", "-w", "-t", "@2", "@agent_status", "ask"]);
+        assert_eq!(Host::window_args("@2", ""), ["set-option", "-w", "-t", "@2", "-u", "@agent_status"]);
+        assert_eq!((Host::Bare.window(), Host::Tmux { pane: None }.window()), (None, None));
         assert_eq!(h.copy_args("-x").unwrap(), ["set-buffer", "-w", "--", "-x"]);
         assert_eq!(Host::Bare.popup_args(&cmd, "t", true), None);
         assert_eq!(Host::Bare.copy_args("x"), None);

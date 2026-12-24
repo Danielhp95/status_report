@@ -30,3 +30,4 @@ pub mod rhythm;
 pub mod show;
 pub mod store;
 pub mod viewmodel;
+pub mod window;

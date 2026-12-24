@@ -16,6 +16,7 @@ use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableFocusChange,
 use ratatui::crossterm::execute;
 use ratatui::text::Line;
 use serde_json::{Map, Value, json};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -118,6 +119,12 @@ fn theme_path() -> PathBuf {
     base.join("claude-sessions/theme.json")
 }
 
+/// Have the tmux window say the word, or nothing.
+fn tell_window(id: &str, word: &str) {
+    let args = agent_status::host::Host::window_args(id, word);
+    let _ = agent_status::host::tmux::run(&args.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
 fn main() {
     let store = Store::open();
     let arg = std::env::args().nth(1);
@@ -205,6 +212,14 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     let mut fx = Live { desk: agent_status::open::Desktop::new(), exe: agent_status::cli::sibling("agent-status") };
     let hostname = agent_status::open::hostname();
     let mut last = Drawn::default();
+    let mut window = agent_status::window::Window::default();
+    // the tmux window that says a word now, by its id
+    let mut told: Option<String> = None;
+    // tmux closes a pane with a hangup: what the window says has to go with it
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for signal in [signal_hook::consts::SIGHUP, signal_hook::consts::SIGTERM] {
+        let _ = signal_hook::flag::register(signal, closed.clone());
+    }
     // where the pane lives, and how pictures reach the terminal from there
     let env = |k: &str| std::env::var(k).ok();
     let host = agent_status::host::Host::detect(&env);
@@ -227,6 +242,9 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
     let mut last_ring = Instant::now();
 
     let result = loop {
+        if closed.load(std::sync::atomic::Ordering::Relaxed) {
+            break Ok(());
+        }
         if std::mem::take(&mut news) {
             agent_status::inbox::pass_on_ended(&store, &w.session, now());
         }
@@ -276,6 +294,20 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
                     ..Default::default()
                 }
                 .with_counts(fs_cache.1.clone());
+                let (word, ring) = window.tell(&w.session, &v.answered, seen_at, t);
+                if let Some(word) = word {
+                    // the pane may have been moved since: away from where it stood first
+                    if let Some(id) = told.take() {
+                        tell_window(&id, "");
+                    }
+                    if let Some(id) = host.window() {
+                        tell_window(&id, word);
+                        told = Some(id).filter(|_| !word.is_empty());
+                    }
+                }
+                if ring && agent_status::show::bell_pref(prefs.as_deref()) {
+                    let _ = std::io::stdout().write_all(b"\x07").and_then(|()| std::io::stdout().flush());
+                }
                 let vm = viewmodel::build(&w.session, &v);
                 scroll_len = gloss::since_len(&vm);
                 let at_work = w.session.agents.values().filter_map(|a| a.last_activity).any(|a| t - a < 60.0);
@@ -393,6 +425,9 @@ fn run(store: Store, id: String) -> std::io::Result<()> {
             Err(RecvTimeoutError::Disconnected) => break Ok(()),
         }
     };
+    if let Some(id) = told {
+        tell_window(&id, "");
+    }
     drop(pictures); // frees what the terminal holds for us
     mouse(false);
     let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableFocusChange);
