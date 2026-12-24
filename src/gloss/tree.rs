@@ -94,7 +94,10 @@ fn agent_node(vm: &ViewModel, a: &AgentRow, t: &Theme) -> Node {
     let mut right = match (a.running, a.took_s) {
         (true, _) => {
             let steps = if a.steps_total > 1 { format!("{}/{}", a.steps_done, a.steps_total) } else { String::new() };
-            let mut r = vec![Span::styled(format!("{steps}  {:>4}", ago(a.age_s)), st(t.dim))];
+            let mut r = vec![match a.quiet_s {
+                Some(q) => Span::styled(format!("quiet {}", ago(q)), st(t.gold)),
+                None => Span::styled(format!("{steps}  {:>4}", ago(a.age_s)), st(t.dim)),
+            }];
             if a.failures > 0 {
                 r.insert(0, Span::styled(format!("✗{}  ", a.failures), st(t.error)));
             }
@@ -115,6 +118,7 @@ fn agent_node(vm: &ViewModel, a: &AgentRow, t: &Theme) -> Node {
         prio: match kind {
             Kind::Failed => 0,
             Kind::Asks => 1,
+            _ if a.quiet_s.is_some() => 1,
             Kind::Running => 2,
             Kind::Waiting | Kind::Todo => 3,
             Kind::Done => 4,
@@ -650,6 +654,21 @@ mod tests {
         assert!(at("? Asker") < at("● Old runner") && at("● Old runner") < at("✓ Finished"), "{out}");
         assert!(line(&out, "✗ Broken build").1.contains("failed after"), "{out}");
         assert!(at("which version?") > 0 && at("14 tests pass") > 0, "{out}");
+    }
+
+    #[test]
+    fn a_silent_helper_says_so_before_the_busy_ones() {
+        let mut e = vec![ev(0.0, MAIN, "prompt", json!({})), post(1.0, MAIN, "doing: x")];
+        e.extend(start(2.0, "h0", "Busy lane", "main"));
+        e.extend(start(3.0, "h1", "Search lane", "main"));
+        e.push(ev(397.0, "h0", "command", json!({"summary": "ls"})));
+        let out = plain(&vm(e.clone(), 400.0), 90, 60);
+        assert!(line(&out, "● Search lane").1.trim_end().ends_with("quiet 6m"), "{out}");
+        assert!(line(&out, "● Search lane").0 < line(&out, "● Busy lane").0, "{out}");
+        assert!(out.lines().next().unwrap().contains("Search lane quiet"), "{out}");
+        e.extend(start(4.0, "h2", "Third lane", "main"));
+        let out = plain(&vm(e, 400.0), 90, 60);
+        assert!(out.lines().next().unwrap().contains("2 helpers quiet"), "{out}");
     }
 
     #[test]

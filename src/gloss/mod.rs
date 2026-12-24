@@ -376,6 +376,9 @@ fn header(vm: &ViewModel, frame: usize, width: usize, t: &Theme) -> Block {
             pulse.push(Span::styled(if used + 2 + w(&took) + w(&when) <= width { took + &when } else { when }, st(t.dim)));
         }
         (Some(q), _) => pulse.push(Span::styled(format!("quiet {}", ago(q)), st(t.gold))),
+        // one silent among the busy; its row says since when
+        _ if h.quiet_helpers == 1 => pulse.push(Span::styled(format!("{} quiet", clean(&h.quiet_who)), st(t.gold))),
+        _ if h.quiet_helpers > 1 => pulse.push(Span::styled(format!("{} helpers quiet", h.quiet_helpers), st(t.gold))),
         (None, Some(l)) => {
             let n = h.active_agents;
             let text = match (wide, n) {

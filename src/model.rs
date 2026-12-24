@@ -174,6 +174,13 @@ impl Agent {
     pub fn running_now(&self, now: f64) -> Option<&(String, f64, String)> {
         self.running_cmds.iter().filter(|(_, ts, _)| now - ts >= 2.0 && now - ts < 3600.0).max_by(|x, y| x.1.total_cmp(&y.1))
     }
+    /// Since when a helper at work has given no sign of it: no step, no post, no command
+    /// running.
+    pub fn silent(&self, now: f64) -> Option<f64> {
+        let last = self.last_activity.into_iter().chain(self.started).reduce(f64::max)?;
+        let busy = self.running_cmds.iter().any(|(_, ts, _)| now - ts < 3600.0);
+        (self.running() && self.state() == State::Working && !busy && now - last >= SILENT_SECS).then_some(now - last)
+    }
     pub fn state(&self) -> State {
         if self.text("ask").is_some() {
             return State::Waiting;
@@ -277,6 +284,9 @@ fn moved_on(old: &[PlanItem], new: &[PlanItem]) -> bool {
 pub fn item_key(text: &str) -> String {
     format::plan_item_label(text).0.trim().to_lowercase()
 }
+
+/// Nothing from an agent at work for this long is worth a look.
+pub const SILENT_SECS: f64 = 300.0;
 
 /// A parallel call's start can trail its siblings' by this much.
 const PARALLEL_SECS: f64 = 10.0;

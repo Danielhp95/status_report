@@ -13,7 +13,7 @@ use serde::Serialize;
 /// 3: artifacts, since you looked, plan backing and drift, the header's pulse; finished
 /// helpers only while new.
 pub const VERSION: u32 = 3;
-const QUIET_SECS: f64 = 300.0;
+use crate::model::SILENT_SECS as QUIET_SECS;
 /// How long ago what is being worked on can have been drawn.
 const AT_IT_SECS: f64 = 900.0;
 /// A watched log retires after this long without output.
@@ -562,6 +562,10 @@ pub struct Header {
     pub last_post_age_s: Option<f64>,
     /// No activity for 5 min while working.
     pub quiet_s: Option<f64>,
+    /// The helpers of which nothing has been heard for 5 min: how many, and the name of one
+    /// alone.
+    pub quiet_helpers: usize,
+    pub quiet_who: String,
     /// Helpers at work now; `state` says whether the main agent is.
     pub active_agents: usize,
     /// Since any agent's last step.
@@ -681,6 +685,8 @@ pub struct AgentRow {
     pub parent: Option<String>,
     /// Whom it waits on (`waits_on:`), until they finish.
     pub waits_on: Option<String>,
+    /// It is at work, and nothing has been heard of it for this long: 5 min or more.
+    pub quiet_s: Option<f64>,
     /// It has a question up.
     pub asks: bool,
     pub name: String,
@@ -1041,7 +1047,7 @@ fn prompted(vm: &mut ViewModel, s: &Session, v: &ViewState, own: &str) {
         }
         if let Some(r) = vm.agents.iter_mut().find(|r| r.id == a.id) {
             held(&mut r.steps);
-            (r.asks, r.state, r.detail) = (true, "waiting".into(), crate::prompts::words(w));
+            (r.asks, r.state, r.detail, r.quiet_s) = (true, "waiting".into(), crate::prompts::words(w), None);
         }
     }
 }
@@ -1267,12 +1273,19 @@ fn pane(s: &Session, v: &ViewState) -> ViewModel {
         State::Working if idle => "your_turn",
         other => state_word(other),
     };
+    // one that waits on another, or on a helper of its own, has a reason to be silent
+    let held = |a: &Agent| a.text("waits_on").is_some_and(|w| !all_finished(s, w)) || s.helpers().any(|h| h.running() && h.parent.as_deref() == Some(a.id.as_str()));
+    let silent = |a: &Agent| a.silent(now).filter(|_| !held(a));
+    let quiet: Vec<&Agent> = s.helpers().filter(|a| silent(a).is_some()).collect();
+    let busy = std::iter::once(m).chain(s.helpers().filter(|a| a.running())).any(|a| a.running_cmds.iter().any(|(_, ts, _)| now - ts < 3600.0));
     let header = Header {
+        quiet_helpers: quiet.len(),
+        quiet_who: if let [a] = quiet[..] { a.short_name() } else { String::new() },
         state: header_state.into(),
         alive: state == State::Working && !idle && last_activity.is_some_and(|a| now - a < 60.0),
         elapsed_s: s.first_ts.map(|f| now - f),
         last_post_age_s: m.last_post.map(|p| now - p),
-        quiet_s: last_activity.filter(|a| !idle && state == State::Working && now - a > QUIET_SECS).map(|a| now - a),
+        quiet_s: last_activity.filter(|a| !idle && !busy && state == State::Working && now - a > QUIET_SECS).map(|a| now - a),
         active_agents: s.helpers().filter(|a| a.running()).count(),
         last_step_s: s.agents.values().filter_map(|a| a.commands.back().map(|c| c.ts)).reduce(f64::max).map(|t| (now - t).max(0.0)),
         failure: s
@@ -1459,6 +1472,7 @@ fn pane(s: &Session, v: &ViewState) -> ViewModel {
                 id: a.id.clone(),
                 parent: a.parent.clone().filter(|p| p != MAIN),
                 waits_on,
+                quiet_s: silent(a),
                 asks: question.is_some(),
                 name: a.display_name(),
                 short: a.short_name(),
@@ -1974,6 +1988,28 @@ mod tests {
         assert_eq!(at(&s, 9.0).ask.unwrap().question, "Claude needs your permission");
         let s = Session::from_events("s", &[&first[..], &[ev(5.0, "h1", "command", json!({"summary": "curl"}))]].concat());
         assert_eq!(at(&s, 9.0).ask, None);
+    }
+
+    #[test]
+    fn a_silent_helper_is_told_from_a_busy_one() {
+        let started = |id: &str, label: &str| ev(1.0, id, "agent_start", json!({"label": label}));
+        let mut all = vec![ev(0.0, MAIN, "prompt", json!({})), started("h1", "busy lane"), started("h2", "search lane"), started("h3", "build lane"), started("h4", "waiting lane")];
+        all.extend([
+            ev(2.0, "h3", "command_start", json!({"id": "t", "summary": "cargo build"})),
+            st(3.0, "h4", "waits_on: busy lane"),
+            ev(40.0, "h2", "command", json!({"summary": "ls"})),
+            ev(397.0, "h1", "command", json!({"summary": "ls"})),
+        ]);
+        let vm = at(&Session::from_events("s", &all), 400.0);
+        let quiet: Vec<(&str, Option<f64>)> = vm.agents.iter().filter(|a| a.quiet_s.is_some()).map(|a| (a.name.as_str(), a.quiet_s)).collect();
+        assert_eq!(quiet, [("search lane", Some(360.0))]);
+        assert_eq!((vm.header.quiet_helpers, vm.header.quiet_who.as_str(), vm.header.quiet_s), (1, "search lane", None));
+        // with a helper of its own at work it has a reason to be silent
+        let kid = [started("k", "kid"), ev(2.0, "k", "agent_label", json!({"label": "kid", "parent": "h2"})), ev(399.0, "k", "command", json!({"summary": "ls"}))];
+        assert_eq!(at(&Session::from_events("s", &[&all[..], &kid[..]].concat()), 400.0).header.quiet_helpers, 0);
+        // the main agent's own long command is no silence either
+        let s = Session::from_events("s", &[ev(0.0, MAIN, "prompt", json!({})), ev(2.0, MAIN, "command_start", json!({"id": "t", "summary": "cargo build"}))]);
+        assert_eq!(at(&s, 400.0).header.quiet_s, None);
     }
 
     #[test]
