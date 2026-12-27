@@ -234,7 +234,7 @@ An agent's status is the fold of its `status` patches.
 |---|---|
 | `agent-status` (stdin) | post this agent's status |
 | `agent-status open [--ask\|--no-ask]` | open the pane beside this session (tmux; exits 3 outside it). Run from outside Claude Code (a tmux key) or with `--ask`, it also asks the session for a full status |
-| `agent-status show [SESSION] [-w N] [-H N] [--classic]` | print it once as plain text |
+| `agent-status show [SESSION] [-w N] [-H N] [--color] [--agent ID] [--classic]` | print it once as text: plain, or with `--color` in the theme's colours; `--agent`: that helper's page. `--json [--cell-ratio N]`: the coloured lines and where each picture goes, for a front end that draws the pictures itself (claude-sessions' picker) |
 | `agent-status snapshot [SESSION]` | the view model as JSON (for other views) |
 | `agent-status-view [SESSION]` | the live view: click an artifact to open it, right-click to preview it; `?` lists the keys, `r` asks the agents for a fresh status |
 | `agent-status menu PANE [CLIENT]` | a tmux menu of what that window's session made; a number opens it |

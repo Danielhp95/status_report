@@ -160,6 +160,11 @@ Today the pair is `kitty::Kitty` (Unicode placeholders: the id in the colour, ro
 column in diacritics) and `kitty::KittySink` (`a=T,t=f`: kitty reads the file itself,
 so only paths travel). Without kitty: `TextOnly` and `()`.
 
+A front end that isn't a terminal can have the pane as it is drawn: `agent-status show
+--json --cell-ratio N` prints the lines with their colours as SGR codes, blank where a
+picture goes, and `pictures[{id,path,row,col,cols,rows}]` (the `id` changes with the file).
+claude-sessions' picker shows a session's status this way.
+
 Adding a protocol (sixel, iTerm2): implement both traits in a new module and add a
 branch to `graphics::detect`. Renderers don't change.
 

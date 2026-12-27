@@ -135,7 +135,10 @@ impl Graphics for Kitty {
         self.cell_hw
     }
     fn draw(&self, pic: &Picture, slot: &str, cols: usize, rows: usize) -> Option<(Placement, Vec<Line<'static>>)> {
-        let (cols, rows) = (cols.min(MAX_CELLS), rows.min(MAX_CELLS));
+        let (cols, rows) = match cols.max(rows) {
+            0..=MAX_CELLS => (cols, rows),
+            _ => crate::graphics::fit_cells(pic.w, pic.h, cols.min(MAX_CELLS), rows.min(MAX_CELLS), self.cell_hw),
+        };
         if cols == 0 || rows == 0 || pic.w == 0 {
             return None;
         }
@@ -228,6 +231,18 @@ mod tests {
     use super::*;
     use crate::render::w;
     use std::sync::{Arc, Mutex};
+
+    /// Kitty counts no further than 297 cells: a bigger picture gets smaller, not another shape.
+    #[test]
+    fn a_picture_past_the_most_cells_keeps_its_shape() {
+        let pic = |w, h| Picture { path: "/a.png".into(), w, h, ..Default::default() };
+        let gfx = Kitty::new(Some(2.0), 0);
+        let size = |p: &Picture, c, r| gfx.draw(p, "", c, r).map(|(p, lines)| (p.cols, p.rows, lines.len())).unwrap();
+        assert_eq!(size(&pic(600, 600), 398, 199), (MAX_CELLS, 149, 149));
+        assert_eq!(size(&pic(400, 1200), 264, 396).1, MAX_CELLS);
+        assert!((196..=200).contains(&size(&pic(400, 1200), 264, 396).0));
+        assert_eq!(size(&pic(600, 600), 40, 20), (40, 20, 20));
+    }
 
     #[test]
     fn placeholders_are_one_cell_each_and_carry_row_and_column() {

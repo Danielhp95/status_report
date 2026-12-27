@@ -1,10 +1,14 @@
-//! `agent-status show`: the view, once, as plain text.
+//! `agent-status show`: the view, once, as text, plain or in the theme's colours.
 
+use crate::graphics::Graphics;
+use crate::kitty::Kitty;
 use crate::model::Session;
-use crate::render::{self, ViewState, WatchTail};
+use crate::render::{self, Theme, ViewState, WatchTail};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
 use serde_json::Map;
 use crate::store::{Store, now, safe_name};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -304,15 +308,98 @@ pub fn snapshot_cmd(store: &Store, args: &[String], stdout: &mut dyn Write, stde
     0
 }
 
+/// A drawn line as a terminal takes it: each span's 24-bit colours and weight, all off again
+/// at its end. What a span says is only text: a control character in it is dropped.
+fn ansi(line: &Line) -> String {
+    let codes = |st: Style| {
+        let mut c = String::from("0");
+        for (m, code) in [(Modifier::BOLD, ";1"), (Modifier::DIM, ";2"), (Modifier::ITALIC, ";3"), (Modifier::UNDERLINED, ";4"), (Modifier::REVERSED, ";7")] {
+            if st.add_modifier.contains(m) {
+                c += code;
+            }
+        }
+        // the theme has no other kind of colour
+        if let Some(Color::Rgb(r, g, b)) = st.fg {
+            c += &format!(";38;2;{r};{g};{b}");
+        }
+        if let Some(Color::Rgb(r, g, b)) = st.bg {
+            c += &format!(";48;2;{r};{g};{b}");
+        }
+        c
+    };
+    let styles = line.spans.iter().map(|s| line.style.patch(s.style));
+    let mut spans: Vec<(Style, String)> = styles.zip(line.spans.iter().map(|s| render::clean(&s.content))).collect();
+    // the blanks that fill the line up to the width, but for those with a colour behind them
+    while spans.last().is_some_and(|(st, t)| t.trim().is_empty() && st.bg.is_none()) {
+        spans.pop();
+    }
+    if spans.is_empty() {
+        return String::new();
+    }
+    spans.iter().map(|(st, t)| format!("\x1b[{}m{t}", codes(*st))).collect::<String>() + "\x1b[0m"
+}
+
+/// Drawn lines for a terminal, without the empty ones at the end.
+fn coloured(lines: &[Line]) -> String {
+    let mut out: Vec<String> = lines.iter().map(ansi).collect();
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
+/// `show --json`, for a front end that draws pictures itself: the coloured lines, blank where
+/// a picture goes, and each picture's file and cells. `cell_hw` is the shape of its cells.
+fn drawn(vm: &crate::viewmodel::ViewModel, width: usize, height: usize, cell_hw: Option<f64>, t: &Theme) -> Value {
+    let gfx = Kitty::new(cell_hw, 0);
+    let f = crate::gloss::frame(vm, &crate::gloss::Ui::default(), 0, 0, width, height, t, &gfx);
+    let mut at: std::collections::HashMap<u32, (usize, usize)> = std::collections::HashMap::new();
+    let mut lines = f.lines;
+    for (row, line) in lines.iter_mut().enumerate() {
+        let mut col = 0;
+        for span in line.spans.iter_mut() {
+            let cells = render::w(&span.content);
+            if let Some(id) = gfx.placement_of(span) {
+                at.entry(id).or_insert((row, col));
+                *span = " ".repeat(cells).into();
+            }
+            col += cells;
+        }
+    }
+    let pictures = f.placements.iter().filter_map(|p| {
+        let (row, col) = at.get(&p.id)?;
+        // the id changes with the file, so what is drawn once need not be read again
+        Some(json!({"id": p.id, "path": p.path, "row": row, "col": col, "cols": p.cols, "rows": p.rows}))
+    });
+    json!({"pictures": pictures.collect::<Vec<_>>(), "lines": lines.iter().map(ansi).collect::<Vec<_>>()})
+}
+
 pub fn show_cmd(store: &Store, args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
-    let mut session = None;
+    let (mut session, mut agent) = (None, None);
     let (mut width, mut height) = (80usize, 40usize);
+    let (mut color, mut json, mut cell_hw) = (false, false, None);
     let mut classic = std::env::var("AGENT_STATUS_STYLE").is_ok_and(|s| s == "classic");
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-w" | "--width" => width = it.next().and_then(|x| x.parse().ok()).unwrap_or(width),
             "-H" | "--height" => height = it.next().and_then(|x| x.parse().ok()).unwrap_or(height),
+            "--color" => color = true,
+            "--json" => json = true,
+            "--cell-ratio" => match it.next().and_then(|x| x.parse::<f64>().ok()).filter(|r| r.is_finite()) {
+                Some(r) => cell_hw = Some(r.clamp(0.8, 4.0)),
+                None => {
+                    let _ = writeln!(stderr, "agent-status: --cell-ratio needs a number (how tall a cell is to its width)");
+                    return 1;
+                }
+            },
+            "--agent" => match it.next() {
+                Some(id) => agent = Some(id.clone()),
+                None => {
+                    let _ = writeln!(stderr, "agent-status: --agent needs a helper's id");
+                    return 1;
+                }
+            },
             "--classic" => classic = true,
             "--gloss" => classic = false,
             other => session = Some(other.to_string()),
@@ -326,12 +413,29 @@ pub fn show_cmd(store: &Store, args: &[String], stdout: &mut dyn Write, stderr: 
         let _ = writeln!(stderr, "agent-status: no status for session {session:?}");
         return 1;
     }
-    let (s, v) = load(store, &session, now());
+    let (s, mut v) = load(store, &session, now());
+    if let Some(id) = &agent
+        && !s.agents.contains_key(id)
+    {
+        let _ = writeln!(stderr, "agent-status: no agent {id:?} in session {session:?}");
+        return 1;
+    }
+    if json {
+        v.agent = agent;
+        let vm = crate::viewmodel::build(&s, &v);
+        let out = drawn(&vm, width.clamp(20, 400), height.clamp(4, 400), cell_hw, &Theme::load(&render::theme_path()));
+        let _ = writeln!(stdout, "{out}");
+        return 0;
+    }
+    // an agent's page is only drawn in the default look
+    classic = classic && agent.is_none();
+    v.agent = agent;
     let (width, height) = (width.clamp(20, 400), height.clamp(4, 400));
-    let text = if classic {
-        render::plain(&s, &v, width, height)
-    } else {
-        crate::gloss::plain(&crate::viewmodel::build(&s, &v), width, height)
+    let text = match (classic, color) {
+        (true, false) => render::plain(&s, &v, width, height),
+        (true, true) => coloured(&render::view_lines(&s, &v, width, height, &Theme::load(&render::theme_path()))),
+        (false, false) => crate::gloss::plain(&crate::viewmodel::build(&s, &v), width, height),
+        (false, true) => coloured(&crate::gloss::view_lines(&crate::viewmodel::build(&s, &v), 0, 0, width, height, &Theme::load(&render::theme_path()))),
     };
     let _ = writeln!(stdout, "{text}");
     0
@@ -391,6 +495,140 @@ mod tests {
         evs.push(of("h2", "agent_stop", serde_json::json!({})));
         let meta = Map::from_iter([("cwd".to_string(), Value::from(d.path().to_str().unwrap()))]);
         assert_eq!(counts(&Session::from_events("s", &evs), &meta, 0.0).into_iter().map(|(id, c)| (id, c.n)).collect::<Vec<_>>(), [("h1".to_string(), 2.0)]);
+    }
+
+    /// `show --color`: the same text as without it, in the theme's colours, and nothing an
+    /// agent wrote can reach the terminal as an escape. The session is the last word, so
+    /// that a version without these options still takes it.
+    #[test]
+    fn show_in_colour_and_one_agents_page() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().to_path_buf());
+        let post = |text: &str| serde_json::to_value(crate::format::parse(text)).unwrap();
+        for (ts, agent, kind, data) in [
+            (1.0, crate::model::MAIN, "status", post("doing: Painting the \u{1b}[31mdoor\nask: Red or blue?")),
+            (2.0, "a1", "agent_start", serde_json::json!({"label": "hinge lane"})),
+            (3.0, "a1", "status", post("doing: Oiling hinges")),
+        ] {
+            store.append("s1", agent, kind, data, Some(ts)).unwrap();
+        }
+        let run = |args: &[&str]| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let code = show_cmd(&store, &args, &mut out, &mut err);
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        };
+        let bare = |s: &str| {
+            let (mut out, mut esc) = (String::new(), false);
+            for c in s.chars() {
+                match (esc, c) {
+                    (false, '\u{1b}') => esc = true,
+                    (true, 'm') => esc = false,
+                    (true, _) => {}
+                    (false, c) => out.push(c),
+                }
+            }
+            out.lines().map(|l| l.trim_end().to_string()).collect::<Vec<_>>().join("\n")
+        };
+        let (code, plain, _) = run(&["-w", "90", "-H", "30", "s1"]);
+        assert_eq!(code, 0);
+        assert!(plain.contains("Painting the") && !plain.contains("\u{1b}[38;2;"), "{plain}");
+        let (code, coloured, _) = run(&["--color", "-w", "90", "-H", "30", "s1"]);
+        assert_eq!(code, 0);
+        assert!(coloured.contains("\u{1b}[") && coloured.contains(";38;2;") && coloured.contains(";48;2;"), "{coloured}");
+        assert!(!coloured.contains("\u{1b}[31m"), "an agent's own escape: {coloured:?}");
+        assert!(coloured.lines().all(|l| !l.contains('\u{1b}') || l.ends_with("\u{1b}[0m")), "a line leaves nothing on for the next");
+        let same = |s: &str| s.lines().filter(|l| !l.contains("door")).map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(same(&bare(&coloured)), same(&bare(&plain)));
+
+        let (code, page, _) = run(&["--color", "--agent", "a1", "-w", "90", "-H", "30", "s1"]);
+        assert_eq!(code, 0);
+        assert!(page.contains("hinge lane") && page.contains("Oiling hinges") && !page.contains("Painting the"), "{page}");
+        // one the log doesn't know: said, not the session's page passed off as its own
+        let (code, _, err) = run(&["--agent", "nobody", "s1"]);
+        assert!(code == 1 && err.contains("nobody"), "{err}");
+    }
+
+    /// `show --json`: where each picture goes, the cells blank there, no kitty codes left.
+    #[test]
+    fn show_json_says_where_the_pictures_go() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().join("state"));
+        // a PNG as far as its header: 200x100
+        let png = d.path().join("a shot.png");
+        let mut head = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        head.extend([0, 0, 0, 200, 0, 0, 0, 100, 8, 6, 0, 0, 0]);
+        std::fs::write(&png, head).unwrap();
+        let post = format!("doing: Drawing\npanel look: image {} rows=6 \"the look\"", png.display().to_string().replace("a shot", "b"));
+        std::fs::copy(&png, d.path().join("b.png")).unwrap();
+        store.append("s1", crate::model::MAIN, "status", serde_json::to_value(crate::format::parse(&post)).unwrap(), None).unwrap();
+        let run = |args: &[&str]| -> Value {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            assert_eq!(show_cmd(&store, &args, &mut out, &mut err), 0);
+            serde_json::from_slice(&out).unwrap()
+        };
+        let got = run(&["--json", "--cell-ratio", "2.0", "-w", "80", "-H", "40", "s1"]);
+        let pics = got["pictures"].as_array().unwrap();
+        assert_eq!(pics.len(), 1, "{got}");
+        let n = |k: &str| pics[0][k].as_u64().unwrap() as usize;
+        assert!(pics[0]["path"].as_str().unwrap().ends_with("/b.png"));
+        // twice as wide as tall, in cells twice as tall as wide
+        assert_eq!(n("cols"), 4 * n("rows"), "{got}");
+        let lines: Vec<&str> = got["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        assert!(lines.iter().any(|l| l.contains("THE LOOK")) && n("row") + n("rows") <= lines.len());
+        assert!(lines[n("row")..n("row") + n("rows")].iter().all(|l| l.trim().is_empty()), "{got}");
+        assert!(!got.to_string().contains(crate::kitty::PLACEHOLDER));
+        // other cells, another shape
+        let square = run(&["--json", "--cell-ratio", "1.0", "-w", "80", "-H", "40", "s1"]);
+        assert_eq!(square["pictures"][0]["cols"].as_u64().unwrap(), 2 * square["pictures"][0]["rows"].as_u64().unwrap());
+        // too short a pane for it: said in words, no picture half drawn
+        let short = run(&["--json", "-w", "80", "-H", "6", "s1"]);
+        assert_eq!(short["pictures"].as_array().unwrap().len(), 0, "{short}");
+    }
+
+    /// Where a layout's column has nothing to show its row is laid out again: still one of each
+    /// picture. Text cut beside one, with emoji that take two cells, does not move it.
+    #[test]
+    fn show_json_has_each_picture_once_in_its_column() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().join("state"));
+        let mut head = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        head.extend([0, 0, 0, 200, 0, 0, 0, 100, 8, 6, 0, 0, 0]);
+        for f in ["a.png", "b.png"] {
+            std::fs::write(d.path().join(f), &head).unwrap();
+        }
+        std::fs::write(d.path().join("log"), "\u{26a0}\u{fe0f} warning: a line that is much too long for half of the pane it is in\n".repeat(8)).unwrap();
+        let post = |session: &str, text: String| {
+            let body = serde_json::to_value(crate::format::parse(&text.replace("DIR", &d.path().display().to_string()))).unwrap();
+            store.append(session, crate::model::MAIN, "status", body, None).unwrap();
+        };
+        let run = |args: &[&str]| -> (i32, String) {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let code = show_cmd(&store, &args, &mut out, &mut err);
+            (code, String::from_utf8(if code == 0 { out } else { err }).unwrap())
+        };
+        post("two", "doing: x\npanel look: compare a=DIR/a.png b=DIR/b.png rows=6\nlayout: look | gone".into());
+        let got: Value = serde_json::from_str(&run(&["--json", "-w", "120", "-H", "40", "two"]).1).unwrap();
+        assert_eq!(got["pictures"].as_array().unwrap().len(), 2, "{}", got["pictures"]);
+
+        post("beside", "doing: x\npanel t: tail DIR/log rows=6\npanel look: image DIR/a.png rows=6\nlayout: t | look".into());
+        let got: Value = serde_json::from_str(&run(&["--json", "-w", "100", "-H", "24", "beside"]).1).unwrap();
+        assert!(got["lines"].to_string().contains("warning"), "{got}");
+        let plain = run(&["-w", "100", "-H", "24", "beside"]).1;
+        assert!(plain.lines().all(|l| render::w(l) <= 100), "{plain}");
+        let title = plain.lines().find(|l| l.contains("LOOK")).unwrap();
+        let col = render::w(title.split("LOOK").next().unwrap());
+        assert_eq!(got["pictures"][0]["col"].as_u64().unwrap() as usize, col, "{plain}\n{}", got["pictures"]);
+
+        // an option without its value is said, not taken for something else
+        assert_eq!(run(&["two", "--agent"]).0, 1);
+        assert!(run(&["--json", "--cell-ratio", "two"]).1.contains("--cell-ratio"));
+        // cells of any shape asked for, within reason
+        let rows = |ratio: &str| serde_json::from_str::<Value>(&run(&["--json", "--cell-ratio", ratio, "beside"]).1).unwrap()["pictures"].clone();
+        assert_eq!(rows("9"), rows("4"));
+        assert_ne!(rows("9"), rows("2"));
     }
 
     /// Several files written at once trade places as the last one written, every second:

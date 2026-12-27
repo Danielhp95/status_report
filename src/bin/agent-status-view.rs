@@ -17,7 +17,6 @@ use ratatui::crossterm::execute;
 use ratatui::text::Line;
 use serde_json::{Map, Value, json};
 use std::io::Write;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -110,15 +109,6 @@ impl Drawn {
     }
 }
 
-fn theme_path() -> PathBuf {
-    let base = std::env::var("XDG_CONFIG_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
-    base.join("claude-sessions/theme.json")
-}
-
 /// Have the tmux window say the word, or nothing.
 fn tell_window(id: &str, word: &str) {
     let args = agent_status::host::Host::window_args(id, word);
@@ -168,7 +158,7 @@ fn mouse(on: bool) {
 }
 
 fn run(store: Store, id: String) -> std::io::Result<()> {
-    let theme = Theme::load(&theme_path());
+    let theme = Theme::load(&render::theme_path());
     // AGENT_STATUS_STYLE=classic: the first v2 look; otherwise the gloss look
     let classic = std::env::var("AGENT_STATUS_STYLE").is_ok_and(|s| s == "classic");
     let (tx, rx) = mpsc::channel::<Msg>();

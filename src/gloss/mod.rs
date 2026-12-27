@@ -1474,7 +1474,9 @@ fn whole_pictures(out: Vec<Line<'static>>, mut placements: Vec<Placement>, inste
             *rows_seen.entry(id).or_default() += 1;
         }
     }
-    placements.dedup_by_key(|p| p.id);
+    // (A row laid out again, for a column with nothing in it, says its pictures again.)
+    let mut once = std::collections::HashSet::new();
+    placements.retain(|p| once.insert(p.id));
     let torn: Vec<u32> = placements.iter().filter(|p| rows_seen.get(&p.id).copied().unwrap_or(0) != p.rows).map(|p| p.id).collect();
     placements.retain(|p| rows_seen.contains_key(&p.id) && !torn.contains(&p.id));
     let mut said: std::collections::HashSet<u32> = std::collections::HashSet::new();

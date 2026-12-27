@@ -15,7 +15,11 @@ pub const USAGE: &str = "usage: agent-status [command]
   STATUS
   open [--ask|--no-ask]         open the status pane beside this session (tmux); from outside
                                 Claude Code (or with --ask) also ask the session for a status
-  show [SESSION] [-w N] [-H N]  print the status once as text
+  show [SESSION] [-w N] [-H N]  print the status once as text; --color: in the theme's colours;
+                                --agent ID: that helper's page; --json: the coloured lines and
+                                where each picture goes, for a front end that draws them itself
+                                (--cell-ratio N: how tall its cells are to their width;
+                                always the default look)
   snapshot [SESSION]            print what the pane shows as JSON (for other views)
   view [SESSION]                the live view (runs agent-status-view)
   preview PATH… | --link URL    what the pane's right-click shows in a popup: a picture large,

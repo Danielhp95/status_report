@@ -36,6 +36,13 @@ fn hex(s: &str) -> Option<Color> {
     Some(Color::Rgb((n >> 16) as u8, (n >> 8) as u8, n as u8))
 }
 
+/// Where the theme is: claude-sessions' file, in the user's config directory.
+pub fn theme_path() -> std::path::PathBuf {
+    let set = std::env::var("XDG_CONFIG_HOME").ok().filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
+    let base = set.unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
+    base.join("claude-sessions/theme.json")
+}
+
 impl Default for Theme {
     fn default() -> Self {
         Theme {
@@ -232,17 +239,20 @@ pub fn fit(line: Line<'static>, width: usize) -> Line<'static> {
     let mut used = 0;
     let mut spans: Vec<Span<'static>> = Vec::new();
     for span in line.spans {
-        let mut kept = String::new();
+        let (mut kept, mut cells) = (String::new(), 0);
         let mut cut = false;
         for c in span.content.chars() {
-            let cw = UnicodeWidthChar::width(c).unwrap_or(0);
-            if used + cw > room {
+            kept.push(c);
+            // Not the sum of its characters: one can make the one before it wider (⚠ and U+FE0F), or join it.
+            let now = if c == ' ' || c.is_ascii_graphic() { cells + 1 } else { w(&kept) };
+            if used + now > room {
+                kept.pop();
                 cut = true;
                 break;
             }
-            kept.push(c);
-            used += cw;
+            cells = now;
         }
+        used += cells;
         if !kept.is_empty() {
             spans.push(Span::styled(kept, span.style));
         }
@@ -1125,6 +1135,22 @@ mod tests {
 
     /// Only the visible part of "since you looked" is drawn; scrolling walks into the
     /// earlier conversation in order, one entry per step.
+    /// Cut by the cells it takes, not character by character: an emoji made of several is one.
+    #[test]
+    fn fit_counts_emoji_as_drawn() {
+        let cut = |s: &str, n| fit(Line::from(s.to_string()), n);
+        for s in ["\u{26a0}\u{fe0f} warning \u{2764}\u{fe0f} text", "1\u{fe0f}\u{20e3}2\u{fe0f}\u{20e3}3\u{fe0f}\u{20e3} go go", "\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{5b57}", "plain words"] {
+            for n in 1..12 {
+                let l = cut(s, n);
+                assert!(line_width(&l) <= n, "{s:?} at {n}: {l:?}");
+                assert!(line_width(&l) + 2 > n || w(s) <= n, "{s:?} at {n}, cut short: {l:?}");
+            }
+        }
+        assert_eq!(cut("plain words", 6).to_string(), "plain…");
+        let family = "\u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        assert_eq!(cut(&format!("{family} abc def"), 7).to_string(), format!("{family} abc…"));
+    }
+
     #[test]
     fn history_scrolls_through_both_conversations() {
         let notes = |n: usize, word: &str| -> Vec<Event> { (0..n).map(|i| st(10.0 + i as f64, MAIN, &format!("note: {word} {i:02}"))).collect() };
