@@ -85,9 +85,9 @@ tmux pane opens beside the session and keeps itself current from then on:
 - **Free rows are put to use**, with no layout asked for. A pane 130 columns wide or
   more has the work beside the rest; under a column that ends early, and at the foot,
   come the picture being worked on (one posted or sent, or made from the project's own
-  files; of the last 15 minutes, else the newest), a bar for each helper at work, and the last
-  steps. They only take rows nothing else needs. `hide: spare` leaves them empty,
-  `hide: picture` or `hide: bars` leaves out one.
+  files; of the last 15 minutes, else the newest), a bar for each helper at work with the
+  time it still takes, and the last steps. They only take rows nothing else needs.
+  `hide: spare` leaves them empty, `hide: picture` or `hide: bars` leaves out one.
 - **Too short a pane** for everything drops the steps under what it is doing first,
   then shortens Artifacts from its end; the plan and the now card last.
 - **Nothing stays up on its own word.** Old panels, bars and phase lines
@@ -155,7 +155,7 @@ the dogfood sessions taught is in `docs/dogfood/`.
 ```bash
 agent-status <<'STATUS'
 doing: Downloading lessons, 4 at a time
-progress: 12/29 videos
+progress: 12/29 videos | rate: 4 videos/min | eta: 4m
 done: Map the site
 STATUS
 ```
@@ -163,6 +163,11 @@ STATUS
 These are `key: value` lines, plus `- item` lists. A post is a patch: only
 the keys sent change, and `key: -` clears one. JSON objects are accepted
 too. The keys are listed in `skill/SKILL.md`.
+
+A bar comes with how fast it goes and how long it still takes. One of the two is enough:
+the pane works out the other, or both from earlier posts or a live `count:`, and counts the
+time left down. When it can't, the answer to the post asks the agent for them;
+`| eta: unknown` is an answer too, shown as "time left not known yet".
 
 ## How it works
 

@@ -55,8 +55,10 @@ text}`, kind `note call plan_done result failure merge retired divider`); `retir
 removed `activity`, `history` and `previous_history`.
 
 Also in version 3: `steps[].age_s` and `earlier[]` (the main agent's steps before `steps`,
-for free rows); `agents[].progress` (its own count); `everyone[{id,name,running,known,
-ended_s}]` (every agent that has a page); `message`, `agents[].message` and
+for free rows); `agents[].progress` (its own count, with `rate` and `eta` as `progress` has
+them: `eta` counts down, and is `not known yet` after `eta: unknown`);
+`everyone[{id,name,running,known,ended_s}]` (every agent that has a page); `message`,
+`agents[].message` and
 `looking.message` (`{text,age_s,state,says}`, the user's last message to it; state `waiting
 handed picked_up with_main passed_on unread`); `asked` and `agents[].asked` (why it has not
 answered `r` yet) and `refresh` (the count of answers); and `looking`, set when the snapshot

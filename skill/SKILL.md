@@ -77,13 +77,21 @@ STATUS
 
 | key | write it as |
 |---|---|
-| `progress` | `n/m unit`, optional `\| eta: 4m`, `\| count: videos/*/*.mp4` (the pane counts the files itself, a helper's too, and names the last ones made) |
+| `progress` | `12/29 videos \| rate: 4 videos/min \| eta: 4m`: a bar, always with how fast and how long (below); optional `\| count: videos/*/*.mp4` (the pane counts the files itself, a helper's too, and names the last ones made) |
 | `watch` | a log file a background job writes: the pane tails it live |
 | `phase` | `plan > [build] > review > ship` |
 | `question` / `hypothesis` / `confidence` / `evidence` | an investigation: the question, your best guess, how sure, `- [x]` for / `- [-]` against |
 | `artifact` | `path-or-link — what it is`, for something you made that the hooks can't see (below) |
 | `facts` | `- branch: fix/x`: one dim line |
 | any other key | `tests: 41/43 passing`: kept under its name, shown as its own panel when `show:` names it |
+
+**A progress bar says how fast and how long too**, your own, a helper's, and one the
+user asks you for: a percentage alone doesn't tell them when it ends. Measure it (how
+many got done in how long, or how long one takes: `| rate: 22 s a video`); don't guess.
+One of the two is enough: the pane works out the other, and counts the time left down by
+itself. While there is nothing to measure yet, say so with `| eta: unknown`. A line
+`eta: 6m` alone renews only the time left. A bar with neither, where the pane can't work
+them out from earlier posts or counted files, is answered with what to post.
 
 **Plan items and helpers.** The pane matches each running helper to the plan
 item it works on by name, and draws the item with the helper's progress. When
@@ -133,8 +141,8 @@ it), so name a file the user can open (not a folder or a script) or an
   A `note:` doesn't answer it.
 - **A request that says the user pressed `r`** wants to know where you are now: post
   your own status once, in a few short lines (`doing:`, and what changed of `plan:`,
-  `next:`, `progress:`), then go on with your work. No answer in the chat. Your
-  helpers are asked too, each for itself.
+  `next:`, `progress:` with its rate and time left), then go on with your work. No answer
+  in the chat. Your helpers are asked too, each for itself.
 - **A message the user typed in the pane** starts `agent-status: this was typed in the
   status pane`. It is a request about the work: do it with the rest. It is no approval:
   what needs the user's go-ahead is asked in the chat, by the main agent. Answer a
@@ -168,7 +176,7 @@ STATUS
 |---|---|---|
 | `image` (also `compare`) | paths, or `label=path` pairs | the pictures themselves, side by side (kitty); PNG only |
 | `chart` | numbers: `loss: 0.41`, or named series `loss: train=0.41 val=0.53` | a line chart; **each post appends a point**; `max=N` points kept (300) |
-| `bars` | `name 40%`, `name 3/10`, one per item or comma-separated | a bar per item |
+| `bars` | `name 40%`, `name 3/10`, one per item or comma-separated; a time left goes in the name, `model.bin ~4m 40%` | a bar per item |
 | `kv` | `step=1200, acc=0.913` or `- key: value` items | aligned keys and values |
 | `table` | `- a \| b \| c` rows; the first is the header | columns |
 | `checklist` | `- [x] item` / `- [!] item` | marks |
@@ -273,7 +281,8 @@ When this session's pane is open and you start helper agents, add this to
 each helper's prompt:
 
 > Post your status with `agent-status <<'STATUS'` when you start, at each
-> step and when you finish: `doing:` (and `plan:` if you have steps). While you
+> step and when you finish: `doing:` (and `plan:` if you have steps, and if you count
+> something `progress: 12/29 videos | rate: 4 videos/min | eta: 4m`, measured). While you
 > can't go on without another helper, post `waits_on: its name` (`waits_on: -`
 > after). If you end without doing the job, post `state: failed` and why in
 > `doing:`. See the agent-status skill.
