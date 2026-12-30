@@ -173,7 +173,7 @@ pub fn counts(s: &Session, meta: &Map<String, Value>, now: f64) -> Counts {
 }
 
 /// What an agent's `progress: … | count: <glob>` counts now.
-fn counted(a: &crate::model::Agent, meta: &Map<String, Value>, now: f64) -> Option<Counted> {
+pub fn counted(a: &crate::model::Agent, meta: &Map<String, Value>, now: f64) -> Option<Counted> {
     let pattern = crate::format::progress(a.text("progress")?).count?;
     let cwd = std::path::PathBuf::from(meta.get("cwd").and_then(Value::as_str).unwrap_or("."));
     let pattern = match pattern.strip_prefix("~/") {

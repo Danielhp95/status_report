@@ -2,7 +2,9 @@
 
 use crate::format;
 use crate::hooks;
+use crate::model::{Session, State};
 use crate::store::{Store, now, safe_name};
+use crate::viewmodel::{progress_of, rate_words};
 use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -101,8 +103,31 @@ pub fn put(store: &Store, env: Env, input: &str) -> (i32, String) {
         m.insert("ask_pending".into(), Value::Null); // it has posted: nothing left to ask
     }
     let _ = store.update_meta(&session, m);
+    if let Some(w) = pace_missing(store, &session, &agent, &patch, ts) {
+        msg.push_str(&format!("agent-status: {w}\n"));
+    }
     msg.push_str(&format!("status posted ({})\n", patch.summary()));
     (0, msg)
+}
+
+/// A bar just posted that says neither how fast it goes nor how long it still takes, where the
+/// pane can't work it out either: what the agent is to post, with its own count.
+fn pace_missing(store: &Store, session: &str, agent: &str, patch: &format::Patch, now: f64) -> Option<String> {
+    let text = patch.set.get("progress")?.text()?;
+    let p = format::progress(text);
+    if p.total.is_none() || p.eta.is_some() || p.rate.is_some() || p.unknown {
+        return None;
+    }
+    let (s, _) = Session::from_log(session, store.events_path(session)?);
+    let a = s.agents.get(agent).filter(|a| !matches!(a.state(), State::Done | State::Failed))?;
+    let live = crate::show::counted(a, &store.read_meta(session), now);
+    let bar = progress_of(a, live.as_ref().map(|c| c.n), live.and_then(|c| c.pace), now)?;
+    (bar.frac? < 1.0 && bar.eta.is_none() && bar.rate.is_none()).then(|| {
+        format!(
+            "progress: how fast it goes and how long it still takes are missing. Measure it (how many got done in how many minutes) and post it with one of the two: `progress: {text} | rate: {}`, or `| eta: N min` in place of the rate, or `| eta: unknown` while nothing can be measured yet",
+            rate_words("N", &p.unit, "min")
+        )
+    })
 }
 
 /// The pane runs elsewhere: a relative path to a file that exists here, in a panel's
@@ -609,6 +634,49 @@ mod tests {
         assert!(out.contains("panel cmp: no file at"), "{out}");
         assert!(out.contains("panel x: unknown kind `sparkles`"), "{out}");
         assert!(out.contains("status posted"));
+    }
+
+    /// A bar that says neither how fast nor how long: the answer asks for it in the agent's own
+    /// words, and the post is taken all the same.
+    #[test]
+    fn put_asks_how_fast_and_how_long_with_a_bar() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path().join("state"));
+        let asked = |session: &str, agent: &str, input: &str| -> Option<String> {
+            let (code, out, _) = run(d.path(), &[("AGENT_STATUS_SESSION", session), ("AGENT_STATUS_AGENT", agent)], &[], input);
+            let lines: Vec<&str> = out.lines().collect();
+            assert!(code == 0 && lines.len() <= 2 && lines[lines.len() - 1].starts_with("status posted ("), "{out}");
+            (lines.len() == 2).then(|| lines[0].to_string())
+        };
+        for (i, (post, example)) in [
+            ("309/561 fully cleaned", "309/561 fully cleaned | rate: N cleaned/min"),
+            ("2/29 videos | count: /gone/*.mp4", "2/29 videos | count: /gone/*.mp4 | rate: N videos/min"),
+            ("3/7", "3/7 | rate: N/min"),
+            ("40%", "40% | rate: N%/min"),
+        ].iter().enumerate() {
+            for agent in ["main", "h1"] {
+                let line = asked(&format!("a{i}"), agent, &format!("progress: {post}\n")).expect(post);
+                assert!(line.starts_with("agent-status: ") && line.contains(&format!("`progress: {example}`")), "{line}");
+                assert!(line.contains("`| eta: ") && line.contains("`| eta: unknown`"), "{line}");
+            }
+            assert_eq!(store.read_events(&format!("a{i}")).len(), 2, "taken as before");
+        }
+        // it is said, there is nothing to say, or the post is of something else
+        let not = ["progress: 3/29 videos | rate: 4/min", "progress: 3/29 videos | eta: 6m", "progress: 3/29 videos | eta: unknown", "eta: 6m\nprogress: 3/29 videos", "progress: 29/29 videos", "progress: 312 videos", "progress: steps 1-4 of 5 read", "progress: 3/29 videos\nstate: done", "progress: -"];
+        for (i, post) in not.iter().enumerate() {
+            assert_eq!(asked(&format!("n{i}"), "main", post), None, "{post}");
+        }
+        for post in ["doing: x", "eta: 6m"] {
+            assert_eq!(asked("a0", "main", post), None, "{post}");
+        }
+        // the post before says how fast it goes, unless it was made just now
+        for (ago, asks) in [(60.0, false), (5.0, true)] {
+            for agent in ["main", "h1"] {
+                let session = format!("p{ago}");
+                store.append(&session, agent, "status", serde_json::to_value(format::parse("progress: 4/29 videos")).unwrap(), Some(now() - ago)).unwrap();
+                assert_eq!(asked(&session, agent, "progress: 8/29 videos").is_some(), asks, "{ago} {agent}");
+            }
+        }
     }
 
     #[test]

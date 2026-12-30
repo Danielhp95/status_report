@@ -97,7 +97,7 @@ fn words(main: bool) -> String {
         "Then go on with your work where you were. It needs no other answer, here or in your report."
     };
     format!(
-        "{} the user pressed r in the status pane, to see where you are now. Post your own status once, in a few short lines, with `agent-status <<'STATUS'`: `doing:` as it is this minute, the plan items that moved on (`done:`, `start:`), `progress:` if you count something, `ask:` if you need them. {after}",
+        "{} the user pressed r in the status pane, to see where you are now. Post your own status once, in a few short lines, with `agent-status <<'STATUS'`: `doing:` as it is this minute, the plan items that moved on (`done:`, `start:`), `progress:` if you count something, with how fast it goes and how long it still takes (`progress: 12/29 videos | rate: 4 videos/min | eta: 4m`, measured; `eta: unknown` while you can't tell), `ask:` if you need them. {after}",
         crate::drift::PREFIX
     )
 }
@@ -157,6 +157,7 @@ mod tests {
         assert_eq!(take(&store, "s1", "h3", 101.0), None, "it has finished");
         let got = take(&store, "s1", "h1", 101.0).unwrap();
         assert!(got.starts_with(crate::drift::PREFIX) && got.contains("pressed r") && got.contains("agent-status <<'STATUS'"), "{got}");
+        assert!(got.contains("`progress:`") && got.contains("| rate: ") && got.contains("| eta: ") && got.contains("`eta: unknown`"), "a bar says how fast and how long too: {got}");
         assert_eq!(take(&store, "s1", "h1", 102.0), None, "once");
         assert!(take(&store, "s1", MAIN, 102.0).unwrap().contains("reply with only: Status posted."), "an idle main agent has to say something");
         assert_eq!(session(&store).agents["h1"].asked.as_ref().unwrap().told, Some(101.0));

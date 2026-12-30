@@ -820,7 +820,24 @@ fn fmt_num(x: f64) -> String {
 fn fmt_rate(a_minute: f64, unit: &str) -> String {
     let (r, per) = if a_minute < 1.0 { (a_minute * 60.0, "h") } else { (a_minute, "min") };
     let r = if r < 20.0 { (r * 10.0).round() / 10.0 } else { r.round() };
-    format!("{} {unit}/{per}", fmt_num(r)).replace(" /", "/")
+    rate_words(&fmt_num(r), unit, per)
+}
+
+/// `4 videos/min`, `4/min`, `2%/min`. Of a unit of more words it names what is counted: the
+/// `cleaned` of "fully cleaned", the `checks` of "release checks".
+pub fn rate_words(n: &str, unit: &str, per: &str) -> String {
+    let words = || unit.split_whitespace();
+    let what = words().find(|w| w.ends_with('s')).or_else(|| words().find(|w| !w.ends_with("ly"))).unwrap_or("");
+    format!("{n} {what}/{per}").replace(" /", "/").replace(" %", "%")
+}
+
+/// How long it still takes, in round numbers: `~20s`, `~9m`, `~1h44`, `~29h`.
+fn fmt_left(secs: f64) -> String {
+    match secs {
+        s if s < 60.0 => format!("~{}", crate::render::ago(s)),
+        s if s < 86_400.0 => format!("~{}", crate::render::ago((s / 60.0).round() * 60.0)),
+        s => format!("~{:.0}h", s / 3600.0),
+    }
 }
 
 /// Whether every helper `waits_on:` names (separated by commas) has finished; a name
@@ -967,10 +984,75 @@ fn artifact_rows(s: &Session, retired: &[crate::fresh::Retired], seen: Option<f6
     rows
 }
 
-/// A posted count with a total, as it stands: words are no count.
-fn counted_out_of(p: format::Progress) -> Option<Progress> {
-    let (done, total) = (p.done?, p.total.filter(|t| *t > 0.0)?);
-    Some(Progress { done, total: Some(total), unit: p.unit, frac: Some((done / total).clamp(0.0, 1.0)), ..Default::default() })
+/// The time left while nobody can tell it (`eta: unknown`).
+pub const NOT_KNOWN: &str = "not known yet";
+
+impl Progress {
+    /// How long it still takes, after the words for it: `eta ~4m`, `time left not known yet`.
+    pub fn left(&self) -> Option<(&'static str, &str)> {
+        self.eta.as_deref().map(|e| (if e == NOT_KNOWN { "time left" } else { "eta" }, e))
+    }
+}
+
+/// An agent's count, with how fast it goes and how long it still takes: words are no count.
+/// What was posted stands, a plain duration counted down since; what wasn't is worked out from
+/// the other of the two, or from what was counted, the files (`count`, `pace`) or the posts before.
+pub fn progress_of(a: &Agent, count: Option<f64>, pace: Option<f64>, now: f64) -> Option<Progress> {
+    let p = format::progress(a.text("progress")?);
+    let done = count.or(p.done)?;
+    let live = count.is_some();
+    let total = p.total.filter(|t| *t > 0.0);
+    let complete = total.is_some_and(|t| done >= t);
+    let over = complete || matches!(a.state(), State::Done | State::Failed);
+    let posted_s = a.set_at.get("progress").map_or(0.0, |at| now - at);
+    // a minute, and how old the number it counts on from is: over the last ten minutes of
+    // posts, else the last three
+    let all = &a.progress_samples;
+    let recent = all.iter().filter(|(ts, _)| now - ts < 600.0).count();
+    let (measured, behind_s) = match all[all.len() - if recent >= 2 { recent } else { all.len().min(3) }..] {
+        _ if live => (pace, 0.0),
+        [(t0, d0), .., (t1, d1)] if t1 - t0 >= 30.0 => (Some((d1 - d0) / ((t1 - t0) / 60.0)), now - t1),
+        _ => (None, 0.0),
+    };
+    let measured = measured.filter(|r| *r > 0.0);
+    let posted = p.eta.as_deref().and_then(format::duration);
+    let stands = posted.filter(|s| *s > posted_s);
+    let at = |r: Option<f64>, behind_s: f64| Some((total? - done) / r? * 60.0 - behind_s).filter(|s| *s > 0.0);
+    let eta = match p.eta {
+        _ if over => None,
+        // a clock time, or other words
+        Some(e) if posted.is_none() => Some(e),
+        _ => stands
+            .map(|s| s - posted_s)
+            .or_else(|| at(p.rate.as_deref().and_then(|r| format::a_minute(r, &p.unit)), if live { 0.0 } else { posted_s }))
+            .or_else(|| at(measured, behind_s))
+            .map(fmt_left)
+            .or_else(|| p.unknown.then(|| NOT_KNOWN.into())),
+    };
+    let rate = match p.rate {
+        _ if over => None,
+        Some(r) => Some(r),
+        None => measured.or_else(|| Some((total? - p.done?) / stands? * 60.0).filter(|r| *r > 0.0)).map(|r| fmt_rate(r, &p.unit)),
+    };
+    let spark = if all.len() >= 3 && !complete {
+        let mut d: Vec<f64> = all.windows(2).rev().take(16).map(|w| (w[1].1 - w[0].1).max(0.0) / (w[1].0 - w[0].0).max(1.0)).collect();
+        d.reverse();
+        d
+    } else {
+        Vec::new()
+    };
+    Some(Progress {
+        done,
+        total,
+        unit: p.unit,
+        frac: total.map(|t| (done / t).clamp(0.0, 1.0)).filter(|f| f.is_finite()),
+        eta,
+        rate,
+        stale_s: Some(posted_s).filter(|s| !live && *s > 45.0 && !complete && total.is_some()),
+        spark,
+        live,
+        ..Default::default()
+    })
 }
 
 /// Steps kept for an agent's row, and of the main agent's for the rows that nothing needs.
@@ -1478,57 +1560,11 @@ fn pane(s: &Session, v: &ViewState) -> ViewModel {
 
     let phase = m.text("phase").filter(|_| retire_of("phase").is_none()).map(format::phase).filter(|(steps, _)| !steps.is_empty()).map(|(steps, current)| Phase { steps, current, all_done: state == State::Done });
 
-    let progress = m.text("progress").map(format::progress).and_then(|p| {
-        let live = v.count.is_some();
-        let retire = retire_of("progress").filter(|_| !live);
-        if retire == Some(crate::fresh::Retire::Gone) {
-            return None;
-        }
-        let done = v.count.or(p.done)?;
-        // a minute, and how old the number it counts on from is: over the last ten minutes of
-        // posts, else the last three
-        let all = &m.progress_samples;
-        let recent = all.iter().filter(|(ts, _)| now - ts < 600.0).count();
-        let (rate, behind_s) = match all[all.len() - if recent >= 2 { recent } else { all.len().min(3) }..] {
-            _ if live => (v.pace, 0.0),
-            [(t0, d0), .., (t1, d1)] if t1 - t0 >= 30.0 => (Some((d1 - d0) / ((t1 - t0) / 60.0)), now - t1),
-            _ => (None, 0.0),
-        };
-        let total = p.total.filter(|t| *t > 0.0);
-        let complete = total.is_some_and(|t| done >= t);
-        let eta = if complete {
-            None
-        } else {
-            p.eta.clone().or_else(|| {
-                let r = rate.filter(|r| *r > 0.0)?;
-                Some((total? - done).max(0.0) / r * 60.0 - behind_s).filter(|s| *s > 0.0).map(|s| format!("~{}", crate::render::ago(s)))
-            })
-        };
-        let rate_text = if complete { None } else { p.rate.clone().or_else(|| rate.filter(|r| *r > 0.0).map(|r| fmt_rate(r, p.unit.split_whitespace().next().unwrap_or("")))) };
-        let stale_s = match m.set_at.get("progress") {
-            Some(at) if !live && now - at > 45.0 && !complete && total.is_some() => Some(now - at),
-            _ => None,
-        };
-        let spark = if m.progress_samples.len() >= 3 && !complete {
-            let mut d: Vec<f64> = m.progress_samples.windows(2).rev().take(16).map(|w| (w[1].1 - w[0].1).max(0.0) / (w[1].0 - w[0].0).max(1.0)).collect();
-            d.reverse();
-            d
-        } else {
-            Vec::new()
-        };
-        Some(Progress {
-            done,
-            total,
-            unit: p.unit.clone(),
-            frac: total.map(|t| (done / t).clamp(0.0, 1.0)).filter(|f| f.is_finite()),
-            eta,
-            rate: rate_text,
-            stale_s,
-            spark,
-            live,
-            newest: if live && !complete { v.newest.clone() } else { Vec::new() },
-            retired_stale: retire == Some(crate::fresh::Retire::Stale),
-        })
+    let retire = retire_of("progress").filter(|_| v.count.is_none());
+    let progress = progress_of(m, v.count, v.pace, now).filter(|_| retire != Some(crate::fresh::Retire::Gone)).map(|p| Progress {
+        newest: if p.live && p.frac.is_none_or(|f| f < 1.0) { v.newest.clone() } else { Vec::new() },
+        retired_stale: retire == Some(crate::fresh::Retire::Stale),
+        ..p
     });
 
     // a log quiet for 10 minutes has said what it will say
@@ -1635,7 +1671,7 @@ fn pane(s: &Session, v: &ViewState) -> ViewModel {
                 took_s: a.stopped.map(|e| e - start),
                 steps_done: p.iter().filter(|i| i.mark == Mark::Done).count(),
                 steps_total: p.len(),
-                progress: a.text("progress").map(format::progress).map(|p| format::Progress { done: v.counts.get(&a.id).map(|c| c.n).or(p.done), ..p }).and_then(counted_out_of),
+                progress: progress_of(a, v.counts.get(&a.id).map(|c| c.n), v.counts.get(&a.id).and_then(|c| c.pace), now).filter(|p| p.frac.is_some()),
                 failures: a.failing(),
                 timeline: (0..cells).map(|i| i >= c0 && i < c1).collect(),
                 result: a.stopped.and_then(|_| crate::fresh::result_of(a)),
@@ -2339,7 +2375,9 @@ mod tests {
         let s = Session::from_events("s", &[st(0.0, MAIN, "doing: x"), ev(1.0, "h1", "agent_start", json!({"label": "Downloads"})), st(2.0, "h1", "doing: Downloading\nprogress: 3/29 clips | count: c/*.mp4")]);
         let counted = crate::show::Counted { n: 12.0, newest: vec!["snapu".into()], pace: Some(4.0) };
         let v = ViewState { now: 60.0, ..Default::default() }.with_counts([("h1".to_string(), counted)].into());
-        assert_eq!(build(&s, &v).agents[0].progress.as_ref().map(|p| (p.done, p.total, p.frac)), Some((12.0, Some(29.0), Some(12.0 / 29.0))));
+        let row = build(&s, &v).agents.remove(0).progress.unwrap();
+        assert_eq!((row.done, row.total, row.frac), (12.0, Some(29.0), Some(12.0 / 29.0)));
+        assert_eq!((row.eta.as_deref(), row.rate.as_deref()), (Some("~4m"), Some("4 clips/min")));
         assert_eq!(build(&s, &v).progress, None, "it isn't the main agent's");
         let page = build(&s, &ViewState { agent: Some("h1".into()), ..v }).progress.unwrap();
         assert_eq!((page.done, page.live, page.newest, page.eta.as_deref()), (12.0, true, vec!["snapu".to_string()], Some("~4m")));
@@ -2500,6 +2538,72 @@ mod tests {
         };
         assert_eq!(at(Some(42.0)), (Some("~12m".into()), Some("42 clips/min".into())));
         assert_eq!(at(None), (None, None));
+    }
+
+    /// How long and how fast, as the pane shows them at `now`, of posts by the main agent and,
+    /// the same, by a helper.
+    fn pace_of(posts: &[(f64, &str)], now: f64) -> (Option<String>, Option<String>) {
+        let of = |agent: &str| {
+            let evs: Vec<Event> = [ev(0.0, "h1", "agent_start", json!({}))].into_iter().chain(posts.iter().map(|(ts, text)| st(*ts, agent, &format!("progress: {text}")))).collect();
+            let vm = build(&Session::from_events("s", &evs), &ViewState { now, ..Default::default() });
+            let p = if agent == MAIN { vm.progress } else { vm.agents[0].progress.clone() }.unwrap();
+            (p.eta, p.rate)
+        };
+        let (main, helper) = (of(MAIN), of("h1"));
+        assert_eq!(main, helper, "a helper's bar says what the main agent's does");
+        main
+    }
+    fn says(eta: &str, rate: &str) -> (Option<String>, Option<String>) {
+        let some = |t: &str| Some(t.to_string()).filter(|t| !t.is_empty());
+        (some(eta), some(rate))
+    }
+
+    #[test]
+    fn a_posted_time_left_counts_down() {
+        let eta = |eta: &str, now: f64| pace_of(&[(0.0, &format!("12/29 videos | eta: {eta}"))], now).0.unwrap_or_default();
+        assert_eq!((eta("12m", 0.2), eta("12m", 180.4), eta("12m", 700.0)), ("~12m".into(), "~9m".into(), "~20s".into()));
+        assert_eq!((eta("~3h 44m", 0.2), eta("3h 44m", 7200.0), eta("30h", 3600.0)), ("~3h44".into(), "~1h44".into(), "~29h".into()));
+        // past its time: it says nothing rather than something wrong
+        assert_eq!(eta("12m", 721.0), "");
+        // a clock time and other words stand as they are
+        assert_eq!((eta("23:41", 600.0), eta("after the last run", 600.0)), ("23:41".into(), "after the last run".into()));
+    }
+
+    #[test]
+    fn of_how_fast_and_how_long_one_gives_the_other() {
+        for rate in ["4 videos/min", "4/min", "15 s a video", "15 s/video"] {
+            let posted = format!("12/29 videos | rate: {rate}");
+            assert_eq!(pace_of(&[(0.0, &posted)], 0.2), says("~4m", rate));
+            assert_eq!(pace_of(&[(0.0, &posted)], 120.0), says("~2m", rate), "it counts on from the post");
+        }
+        assert_eq!(pace_of(&[(0.0, "12/29 videos | rate: 4 MB/s")], 0.2), says("", "4 MB/s"), "that is no count of videos");
+        assert_eq!(pace_of(&[(0.0, "4/559 videos | eta: 3h 44m")], 600.0), says("~3h34", "2.5 videos/min"));
+        assert_eq!(pace_of(&[(0.0, "66/78 runs | eta: 10h")], 0.2), says("~10h00", "1.2 runs/h"));
+        assert_eq!(pace_of(&[(0.0, "12/29 videos | eta: 23:41")], 0.2), says("23:41", ""));
+        // what is posted stands, and goes together; what is not is measured, if it can be
+        let posts = |last: &'static str| [(0.0, "10/100 files"), (60.0, last)];
+        assert_eq!(pace_of(&posts("20/100 files | rate: 20 files/min"), 60.2), says("~4m", "20 files/min"));
+        assert_eq!(pace_of(&posts("20/100 files | eta: 5m"), 60.2), says("~5m", "10 files/min"));
+        assert_eq!(pace_of(&posts("20/100 files | rate: 40 MB/s"), 60.2), says("~8m", "40 MB/s"));
+        // all done: neither
+        assert_eq!(pace_of(&[(0.0, "29/29 videos | rate: 4/min | eta: 1m")], 0.2), says("", ""));
+    }
+
+    #[test]
+    fn a_time_left_that_is_not_known_says_so_until_it_can_be_measured() {
+        assert_eq!(pace_of(&[(0.0, "0/29 videos | eta: unknown")], 600.0), says(NOT_KNOWN, ""));
+        assert_eq!(pace_of(&[(0.0, "0/29 videos | eta: unknown"), (60.0, "4/29 videos | eta: unknown")], 60.2), says("~6m", "4 videos/min"));
+        assert_eq!(pace_of(&[(0.0, "29/29 videos | eta: unknown")], 0.2), says("", ""));
+        assert_eq!(pace_of(&[(0.0, "0/29 videos")], 0.2), says("", ""), "not said, not shown");
+    }
+
+    /// `309/561 fully cleaned` goes at so many cleaned a minute, not at so many fully.
+    #[test]
+    fn a_rate_names_what_is_counted() {
+        for (unit, word) in [("fully cleaned", "cleaned"), ("release checks", "checks"), ("last lessons", "lessons"), ("clips ready", "clips"), ("parts of version 1.2", "parts"), ("cleaned", "cleaned")] {
+            assert_eq!(pace_of(&[(0.0, &format!("309/561 {unit} | eta: 25m"))], 0.2), says("~25m", &format!("10.1 {word}/min")));
+        }
+        assert_eq!(pace_of(&[(0.0, "2/4 | eta: 1m")], 0.2), says("~59s", "2/min"));
     }
 
     /// The main agent, a helper it started, and a helper of that one's.

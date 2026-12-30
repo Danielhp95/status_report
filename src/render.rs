@@ -611,21 +611,12 @@ fn phase_line(m: &Agent, width: usize, t: &Theme) -> Option<Section> {
     Some(Section { lines: vec![fit(line, width)], min: 1, keep: 200, fill: false })
 }
 
-fn progress_section(m: &Agent, now: f64, count: Option<f64>, width: usize, t: &Theme) -> Option<Section> {
+/// `told` has how fast it goes and how long it still takes.
+fn progress_section(m: &Agent, told: Option<&crate::viewmodel::Progress>, now: f64, count: Option<f64>, width: usize, t: &Theme) -> Option<Section> {
     let p = format::progress(m.text("progress")?);
     // a live file count wins over the posted number (it can't lag)
     let done = count.or(p.done)?;
     let mut lines = Vec::new();
-    // rate from the posted samples (per minute), over the last ~10 minutes
-    let samples: Vec<&(f64, f64)> = m.progress_samples.iter().filter(|(ts, _)| now - ts < 600.0).collect();
-    let rate = if samples.len() >= 2 {
-        let (t0, d0) = samples[0];
-        let (t1, d1) = samples[samples.len() - 1];
-        // a rate needs at least 30 s of history to mean anything
-        (t1 - t0 >= 30.0).then(|| (d1 - d0) / ((t1 - t0) / 60.0))
-    } else {
-        None
-    };
     if let Some(total) = p.total.filter(|t| *t > 0.0) {
         let frac = done / total;
         let stale = match (count, m.set_at.get("progress")) {
@@ -643,29 +634,16 @@ fn progress_section(m: &Agent, now: f64, count: Option<f64>, width: usize, t: &T
         lines.push(fit(Line::from(vec![Span::styled("▸ ", t.accent()), Span::styled(format!("{} {}", fmt_num(done), clean(&p.unit)), t.fg())]), width));
     }
     let mut info: Vec<Span<'static>> = Vec::new();
-    let complete = p.total.is_some_and(|t| done >= t);
-    let eta = if complete { None } else { p.eta.clone() }.or_else(|| {
-        if complete {
-            return None;
-        }
-        let r = rate?;
-        let total = p.total?;
-        (r > 0.0).then(|| format!("~{}", ago((total - done).max(0.0) / r * 60.0)))
-    });
-    if let Some(e) = eta {
-        info.push(Span::styled("  eta ", t.dim()));
-        info.push(Span::styled(clean(&e), t.bold()));
+    if let Some((what, left)) = told.and_then(|p| p.left()) {
+        info.push(Span::styled(format!("  {what} "), t.dim()));
+        info.push(Span::styled(clean(left), t.bold()));
     }
-    let rate_text = if complete { None } else { p.rate.clone() }.or_else(|| if complete { None } else { rate.map(|r| format!("{} {}/min", fmt_num((r * 10.0).round() / 10.0), clean(&p.unit))) });
-    if let Some(r) = rate_text {
+    if let Some(r) = told.and_then(|p| p.rate.as_ref()) {
         info.push(Span::styled("  rate ", t.dim()));
-        info.push(Span::styled(r, t.fg()));
+        info.push(Span::styled(clean(r), t.fg()));
     }
-    if m.progress_samples.len() >= 3 && !complete {
-        let deltas: Vec<f64> = m.progress_samples.windows(2).rev().take(16).map(|w| (w[1].1 - w[0].1).max(0.0) / (w[1].0 - w[0].0).max(1.0)).collect();
-        let mut d = deltas;
-        d.reverse();
-        info.push(Span::styled(format!("  {}", sparkline(&d)), t.accent()));
+    if let Some(p) = told.filter(|p| !p.spark.is_empty()) {
+        info.push(Span::styled(format!("  {}", sparkline(&p.spark)), t.accent()));
     }
     if !info.is_empty() {
         lines.push(fit(Line::from(info), width));
@@ -978,10 +956,10 @@ pub fn view_lines(s: &Session, v: &ViewState, width: usize, height: usize, t: &T
     }
     let layout = crate::viewmodel::layout_of(m, v.prefs.as_deref());
     let (panels, facts) = crate::viewmodel::panels_of(s, &layout, v.now, &retired);
-    // what both looks share: artifacts and since you looked
+    // what both looks share: artifacts, since you looked, the bar's rate and time left
     let vm = crate::viewmodel::build(s, v);
     let mut named: Vec<(String, Option<Section>)> = vec![
-        ("progress".into(), if gone("progress") && v.count.is_none() { None } else { progress_section(m, v.now, v.count, width, t) }),
+        ("progress".into(), if gone("progress") && v.count.is_none() { None } else { progress_section(m, vm.progress.as_ref(), v.now, v.count, width, t) }),
         ("watch".into(), watch_section(v, s.idle(), width, t)),
         ("plan".into(), plan_section(s, v.now, width, t)),
         ("investigation".into(), investigation(m, width, t)),
@@ -1209,7 +1187,12 @@ mod tests {
         let out = text(&view_lines(&s, &vs(121.0), 60, 20, &Theme::default()));
         let barline = out.iter().find(|l| l.starts_with('█')).unwrap();
         assert!(barline.contains("34%  10/29 videos"), "{barline}");
-        assert!(out.iter().any(|l| l.contains("eta ~4m") && l.contains("rate 4 videos/min")), "{out:?}");
+        assert!(out.iter().any(|l| l.contains("eta ~5m") && l.contains("rate 4 videos/min")), "{out:?}");
+        // as the other look has them: counted down, worked out from one another, or not known yet
+        let shows = |post: &str| text(&view_lines(&Session::from_events("s", &[st(0.0, MAIN, post)]), &vs(180.2), 60, 20, &Theme::default())).concat();
+        let out = shows("progress: 12/29 videos | eta: 12m");
+        assert!(out.contains("eta ~9m") && out.contains("rate 1.4 videos/min"), "{out}");
+        assert!(shows("progress: 0/29 videos | eta: unknown").contains("time left not known yet"));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! last steps. It only ever takes blank cells.
 
 use super::*;
-use crate::viewmodel::{Picture, StepRow};
+use crate::viewmodel::{NOT_KNOWN, Picture, StepRow};
 
 /// A picture is drawn from this many rows on, or as wide as there is room: smaller, it can't
 /// be judged.
@@ -167,13 +167,23 @@ impl<'a> Spare<'a> {
         let most = |f: &dyn Fn(&(&crate::viewmodel::AgentRow, f64, String)) -> usize| all.iter().map(f).max().unwrap_or(0);
         let vw = most(&|b| w(&b.2));
         let nw = most(&|b| w(&b.0.name)).min(iw.saturating_sub(vw + 2 + 10));
-        let bw = iw.saturating_sub(nw + vw + 2).max(4);
+        // after the count how long, then how fast, as far as the names and a bar leave room
+        let said = |a: &crate::viewmodel::AgentRow, much: usize| -> String {
+            let Some(p) = a.progress.as_ref().filter(|_| much > 0) else { return String::new() };
+            let left = p.left().filter(|(_, l)| much > 1 || *l != NOT_KNOWN).map(|(what, l)| format!("  {what} {}", clean(l)));
+            let rate = p.rate.as_ref().filter(|_| much > 1).map(|r| format!("  {}", clean(r)));
+            left.into_iter().chain(rate).collect()
+        };
+        let room = iw.saturating_sub(nw + vw + 2);
+        let (much, sw) = [2, 1].map(|m| (m, most(&|b| w(&said(b.0, m))))).into_iter().find(|(_, sw)| room >= sw + 10).unwrap_or((0, 0));
+        let bw = (room - sw).max(4);
         let mut body: Vec<Line<'static>> = Vec::new();
         for (a, frac, value) in &all[..shown] {
             let mut spans = pad_to(Line::from(Span::styled(clean(&a.name), st(t.fg))), nw).spans;
             spans.push(Span::raw(" "));
             spans.extend(panels::bar(*frac, bw, t));
             spans.push(Span::styled(format!(" {value:>vw$}"), st(if *frac >= 1.0 { t.sage } else { t.dim })));
+            spans.push(Span::styled(said(a, much), st(t.dim)));
             body.push(Line::from(spans));
         }
         if shown < all.len() {
@@ -507,6 +517,33 @@ mod tests {
                 assert!(l[..at].ends_with(' '), "{width}: {l:?}");
                 assert!(!l.contains("Read") || l.contains(long) || l[..at].trim_end().ends_with('…'), "{width}: {l:?}");
             }
+        }
+    }
+
+    /// After the count how long a helper still takes, then how fast it goes: where its name and
+    /// a bar worth the name leave room for all of it.
+    #[test]
+    fn a_bar_says_how_long_and_how_fast_where_there_is_room() {
+        let mut evs = crew(3);
+        evs.extend([post(990.0, "h0", "progress: 57/243 tricks | eta: 12m"), post(990.0, "h1", "progress: 3/9 clips | eta: unknown")]);
+        let (vm, theme, ui) = (at(&evs), Theme::default(), Ui::default());
+        let bars = |width: usize| -> Vec<String> {
+            let cx = super::Cx { t: &theme, ui: &ui, gfx: &TextOnly, height: 40, steps: super::super::STEPS[0], elsewhere: None, everything: false };
+            let (lines, _) = super::Spare::new(&vm, &cx).bars(width, 20).unwrap();
+            assert!(lines.iter().all(|l| line_width(l) <= width), "{width}: {lines:#?}");
+            lines[1..].iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>().trim_end().to_string()).collect()
+        };
+        let ends = |width: usize, with: [&str; 3]| bars(width).iter().zip(with).for_each(|(l, end)| assert!(l.ends_with(end), "{width}: {l:?} and not {end:?}"));
+        ends(88, ["─ 57/243  eta ~12m  15.5 tricks/min", "─    3/9  time left not known yet", "─    2/6"]);
+        ends(50, ["─ 57/243  eta ~12m", "─    3/9", "─    2/6"]);
+        ends(34, ["─ 57/243", "─    3/9", "─    2/6"]);
+        for width in 24..100 {
+            let all = bars(width);
+            // only beside whole names, and each bar begins and ends where the others do
+            assert!(!all[0].contains("eta") || all[1].contains("Follow-ups "), "{width}: {all:#?}");
+            let cells: Vec<usize> = all.iter().map(|l| l.chars().filter(|c| matches!(c, '━' | '─')).count()).collect();
+            assert!(cells.iter().all(|n| *n == cells[0] && (*n >= 10 || !all[0].contains("eta"))), "{width}: {all:#?}");
+            assert!(all[0].contains("eta") || !all[0].contains("/min"), "{width}: {all:#?}");
         }
     }
 

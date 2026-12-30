@@ -635,27 +635,35 @@ fn progress(vm: &ViewModel, width: usize, t: &Theme) -> Option<Block> {
                 .collect();
             spans.push(Span::styled(label, st(t.fg).add_modifier(Modifier::BOLD)));
             body.push(Line::from(spans));
-            let mut info = vec![Span::styled(format!("{}/{} {}", num(p.done), num(total), clean(&p.unit)), st(t.fg))];
+            let mut info = Line::from(Span::styled(format!("{}/{} {}", num(p.done), num(total), clean(&p.unit)), st(t.fg)));
             if p.live {
-                info.push(Span::styled(" (live)", st(t.dim)));
+                info.push_span(Span::styled(" (live)", st(t.dim)));
             }
-            if p.retired_stale {
-                info.push(Span::styled("  stale", st(t.dim)));
-            } else if let Some(s) = p.stale_s {
-                info.push(Span::styled(format!("  as of {} ago", ago(s)), st(t.gold)));
-            }
-            if let Some(e) = &p.eta {
-                info.push(Span::styled("  eta ", st(t.dim)));
-                info.push(Span::styled(clean(e), st(t.fg).add_modifier(Modifier::BOLD)));
+            // in the order a narrow pane keeps them, each whole or not at all
+            let mut more: Vec<Vec<Span<'static>>> = Vec::new();
+            if let Some((what, left)) = p.left() {
+                more.push(vec![Span::styled(format!("  {what} "), st(t.dim)), Span::styled(clean(left), st(t.fg).add_modifier(Modifier::BOLD))]);
             }
             if let Some(r) = &p.rate {
-                info.push(Span::styled(format!("  {}", clean(r)), st(t.dim)));
+                more.push(vec![Span::styled(format!("  {}", clean(r)), st(t.dim))]);
+            }
+            if p.retired_stale {
+                more.push(vec![Span::styled("  stale", st(t.dim))]);
+            } else if let Some(s) = p.stale_s {
+                more.push(vec![Span::styled(format!("  as of {} ago", ago(s)), st(t.gold))]);
             }
             if !p.spark.is_empty() {
-                info.push(Span::styled(format!("  {}", sparkline(&p.spark)), st(t.accent)));
+                more.push(vec![Span::styled(format!("  {}", sparkline(&p.spark)), st(t.accent))]);
             }
-            info.extend(named);
-            body.push(Line::from(info));
+            let all = more.into_iter().all(|part| {
+                let fits = info.width() + part.iter().map(|s| w(&s.content)).sum::<usize>() + 2 <= width;
+                if fits {
+                    info.spans.extend(part);
+                }
+                fits
+            });
+            info.spans.extend(named.filter(|_| all));
+            body.push(info);
         }
         _ => {
             let mut line = vec![Span::styled("▸ ", st(t.accent)), Span::styled(format!("{} {}", num(p.done), clean(&p.unit)), st(t.fg))];
@@ -1661,6 +1669,27 @@ mod tests {
         // all made: nothing is being worked on
         let done = drawn(Some(563.0), &["snapu"], 88);
         assert!(!done.iter().any(|l| l.contains("snapu")), "{done:#?}");
+    }
+
+    /// A narrow pane keeps the count, then how long, then how fast, each whole or not at all.
+    #[test]
+    fn the_bar_says_how_long_and_how_fast_as_far_as_there_is_room() {
+        let line = |post: &str, w: usize| {
+            let s = Session::from_events("s", &[ev(0.0, MAIN, "prompt", json!({})), stv(1.0, MAIN, &format!("doing: x\nprogress: {post}"))]);
+            let out = text(&view_lines(&crate::viewmodel::build(&s, &ViewState { now: 61.0, ..Default::default() }), 0, 0, w, 30, &Theme::default()));
+            let at = out.iter().position(|l| l.starts_with("▌ PROGRESS")).unwrap_or_else(|| panic!("{out:#?}"));
+            assert!(out[at + 1].contains("55%") || !post.starts_with("309"), "{out:#?}");
+            out[at + 2].trim_end().to_string()
+        };
+        let posted = "309/561 fully cleaned | rate: 10 cleaned/min | eta: 25m";
+        let whole = "  309/561 fully cleaned  eta ~24m  10 cleaned/min  as of 1m ago";
+        assert_eq!((line(posted, 88).as_str(), line(posted, 60).as_str()), (whole, "  309/561 fully cleaned  eta ~24m  10 cleaned/min"));
+        assert_eq!((line(posted, 40).as_str(), line(posted, 28).as_str()), ("  309/561 fully cleaned  eta ~24m", "  309/561 fully cleaned"));
+        for w in 24..100 {
+            let l = line(posted, w);
+            assert!(whole.strip_prefix(l.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with("  ")), "{w}: {l:?}");
+        }
+        assert_eq!(line("0/29 videos | eta: unknown", 88), "  0/29 videos  time left not known yet  as of 1m ago");
     }
 
     #[test]

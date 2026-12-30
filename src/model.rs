@@ -730,6 +730,13 @@ impl Session {
         for k in &patch.clear {
             a.fields.remove(k);
         }
+        // `eta: 3m` posted alone is of the count that stands
+        if let Some(Field::Text(new)) = patch.set.get_mut("progress").filter(|p| p.text().is_some_and(|t| t.starts_with('|')))
+            && let Some(old) = a.text("progress")
+        {
+            let kept: Vec<&str> = old.split('|').filter(|o| !o.trim_start().starts_with("eta")).collect();
+            *new = format!("{} {new}", kept.join("|").trim_end());
+        }
         for (k, v) in patch.set {
             // a chart panel's value appends points; a `- item` list replaces the series
             let chart = k.strip_prefix("x.").and_then(|id| a.fields.get(&format!("panel.{id}"))).and_then(Field::text).map(crate::panel::parse_spec).filter(|s| s.kind == crate::panel::Kind::Chart);
@@ -1238,6 +1245,24 @@ mod tests {
         s.apply(&status(100.0, MAIN, "progress: 193/568 tricks"));
         s.apply(&status(800.0, MAIN, "progress: 317/568 tricks"));
         assert_eq!(s.main().progress_samples, [(100.0, 193.0), (800.0, 317.0)]);
+    }
+
+    /// A post is a patch: how long it still takes, said alone, is of the count that stands.
+    #[test]
+    fn a_time_left_alone_keeps_the_count() {
+        let mut s = Session::from_events("s", &[status(1.0, MAIN, "progress: 12/29 videos | eta: 9m | count: v/*.mp4")]);
+        for eta in ["6m", "unknown", "4m"] {
+            s.apply(&status(60.0, MAIN, &format!("eta: {eta}")));
+        }
+        assert_eq!(s.main().text("progress"), Some("12/29 videos | count: v/*.mp4 | eta: 4m"));
+        assert_eq!((s.main().set_at["progress"], s.main().progress_samples.len()), (60.0, 1));
+        // taken back, it is not known, and doesn't go on counting down
+        s.apply(&status(61.0, MAIN, "eta: -"));
+        let p = format::progress(s.main().text("progress").unwrap());
+        assert_eq!((p.done, p.eta, p.unknown), (Some(12.0), None, true));
+        // a new count says all of it anew
+        s.apply(&status(90.0, MAIN, "progress: 14/29 videos"));
+        assert_eq!(s.main().text("progress"), Some("14/29 videos"));
     }
 
     #[test]

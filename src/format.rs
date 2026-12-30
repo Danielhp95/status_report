@@ -96,6 +96,9 @@ fn finish(mut patch: Patch) -> Patch {
         } else if let Some(name) = k.strip_prefix("artifact_").filter(|n| !n.is_empty()) {
             // `artifact pick: -` takes the set away
             clear.push(format!("artifact.{name}"));
+        } else if k == "eta" {
+            // it is no field, but an option of the bar's: not known
+            patch.set.insert(k, Field::Text("-".into()));
         } else if !known(&k) && !k.starts_with("x.") && !k.starts_with("panel.") && !k.starts_with("artifact.") {
             clear.push(format!("x.{k}"));
         } else {
@@ -103,6 +106,11 @@ fn finish(mut patch: Patch) -> Patch {
         }
     }
     patch.clear = clear;
+    // `eta: 3m` on its own line joins the progress field's options
+    if let Some(Field::Text(eta)) = patch.set.remove("eta") {
+        let count = patch.set.get("progress").and_then(Field::text).unwrap_or("");
+        patch.set.insert("progress".into(), Field::Text(format!("{count} | eta: {eta}").trim_start().into()));
+    }
     patch
 }
 const ALIASES: &[(&str, &str)] = &[
@@ -312,13 +320,8 @@ fn put(patch: &mut Patch, key: String, value: Field) {
             }
         }
         "eta" => {
-            // `eta: 3m` on its own line joins the progress field's options.
-            if let Some(t) = value.text() {
-                let progress = match patch.set.remove("progress") {
-                    Some(Field::Text(p)) => format!("{p} | eta: {t}"),
-                    _ => format!("| eta: {t}"),
-                };
-                patch.set.insert("progress".into(), Field::Text(progress));
+            if value.text().is_some() {
+                patch.set.insert(key, value);
             }
         }
         k if CLEAR_ON_EMPTY.contains(&k) && value.text().is_some_and(|t| EMPTY_WORDS.contains(&t.trim().to_ascii_lowercase().as_str())) => {
@@ -547,6 +550,50 @@ pub struct Progress {
     pub rate: Option<String>,
     /// A glob whose matching files the pane counts as `done`.
     pub count: Option<String>,
+    /// It was said that nobody can tell yet: `eta: unknown`.
+    pub unknown: bool,
+}
+
+/// The seconds of a plain duration: `4m`, `~6.5 h`, `3h 44m`, `1h30`. A clock time, a span or
+/// other words have none.
+pub fn duration(text: &str) -> Option<f64> {
+    let mut rest = text.trim().trim_start_matches('~').trim_start();
+    let (mut secs, mut unit) = (0.0, 0.0);
+    while !rest.is_empty() {
+        let (n, after) = rest.split_at(rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len()));
+        let after = after.trim_start();
+        let (word, after) = after.split_at(after.find(|c: char| !c.is_alphabetic()).unwrap_or(after.len()));
+        unit = match word.to_ascii_lowercase().as_str() {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+            "d" | "day" | "days" => 86_400.0,
+            // `1h30`, `1m30`
+            "" if unit == 3600.0 || unit == 60.0 => unit / 60.0,
+            _ => return None,
+        };
+        secs += n.parse::<f64>().ok()? * unit;
+        rest = after.trim_start();
+    }
+    (unit > 0.0).then_some(secs)
+}
+
+/// How many a minute a posted rate says, if it is of what the bar counts: `4 videos/min`,
+/// `4/min`, `12 videos in 3 min`, or how long one takes, `22 s a video`.
+pub fn a_minute(rate: &str, unit: &str) -> Option<f64> {
+    let (a, b) = ["/", " per ", " a ", " in ", " every "].iter().find_map(|by| rate.split_once(by))?;
+    let (a, b) = (a.trim().trim_start_matches('~').trim_start(), b.trim());
+    // one or many of it: `query`, `queries`
+    let stem = |w: &str| w.trim_end_matches(['s', 'e', 'i', 'y']).to_string();
+    let counted = |words: &str| words.split_whitespace().all(|w| unit.split_whitespace().any(|u| stem(u) == stem(w)));
+    let r = match duration(b).or_else(|| duration(&format!("1 {b}"))) {
+        Some(secs) => {
+            let (n, what) = a.split_at(a.find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | ',')).unwrap_or(a.len()));
+            n.replace(',', "").parse::<f64>().ok().filter(|_| counted(what))? * 60.0 / secs
+        }
+        None => 60.0 / duration(a).filter(|_| !b.is_empty() && counted(b))?,
+    };
+    (r > 0.0 && r.is_finite()).then_some(r)
 }
 
 pub fn progress(text: &str) -> Progress {
@@ -565,9 +612,14 @@ pub fn progress(text: &str) -> Progress {
             },
         };
         match k.as_str() {
-            "eta" if !v.is_empty() => p.eta = Some(v.to_string()),
-            "rate" | "speed" if !v.is_empty() => p.rate = Some(v.to_string()),
-            "count" | "files" if !v.is_empty() => p.count = Some(v.to_string()),
+            _ if v.is_empty() => {}
+            "eta" | "rate" | "speed" => {
+                let no = v.to_ascii_lowercase();
+                let no = EMPTY_WORDS.contains(&no.as_str()) || ["unknown", "not known", "?"].iter().any(|w| no.starts_with(w));
+                p.unknown |= no;
+                *(if k == "eta" { &mut p.eta } else { &mut p.rate }) = (!no).then(|| v.to_string());
+            }
+            "count" | "files" => p.count = Some(v.to_string()),
             _ => {}
         }
     }
@@ -741,6 +793,9 @@ mod tests {
         assert_eq!(p.done, vec!["Map"]);
         assert_eq!(p.start, vec!["Down"]);
         assert_eq!(p.set["progress"], Field::Text("3/29 videos | eta: 4m".into()));
+        // before the count too: a JSON object has its keys sorted
+        assert_eq!(parse("eta: 4m\nprogress: 3/29 videos\n").set, p.set);
+        assert_eq!(parse(r#"{"eta": "4m", "progress": "3/29 videos"}"#).set, p.set);
     }
 
     #[test]
@@ -794,6 +849,54 @@ mod tests {
         assert_eq!(progress("12/29 videos | count: videos/*/*.mp4").count.as_deref(), Some("videos/*/*.mp4"));
         let p = progress("1,234/5,000 files, eta 3m");
         assert_eq!((p.done, p.total, p.eta.as_deref()), (Some(1234.0), Some(5000.0), Some("3m")));
+        // that it can't be told yet is an answer, and no time or rate
+        for no in ["eta: unknown", "eta: Unknown yet", "eta: not known yet", "eta: ?", "ETA n/a", "rate: unknown", "rate: ? | eta: ?", "eta: 5m | eta: unknown"] {
+            let p = progress(&format!("0/29 videos | {no}"));
+            assert_eq!((p.unknown, p.eta, p.rate), (true, None, None), "{no}");
+        }
+        assert!(!progress("0/29 videos").unknown && !progress("0/29 videos | eta: 4m").unknown);
+    }
+
+    #[test]
+    fn plain_durations() {
+        let is = |t: &str, secs: f64| assert_eq!(duration(t), Some(secs), "{t}");
+        is("4m", 240.0);
+        is("45s", 45.0);
+        is("~6.5 h", 23_400.0);
+        is("3h 44m", 13_440.0);
+        is("2h00", 7200.0);
+        is("1m30", 90.0);
+        is("1 min 30 sec", 90.0);
+        is("20 minutes", 1200.0);
+        is("1d 2h", 93_600.0);
+        for no in ["", "4", "~23:41:50", "5pm", "after the last run", "10-15m", "3 weeks", "300 ms", "1d12", "h", "1.2.3m"] {
+            assert_eq!(duration(no), None, "{no}");
+        }
+    }
+
+    /// How many a minute a posted rate says, if it counts what the bar counts.
+    #[test]
+    fn rates_as_they_are_posted() {
+        let is = |rate: &str, unit: &str, n: f64| assert!(a_minute(rate, unit).is_some_and(|r| (r - n).abs() < 0.01), "{rate} of {unit}: {:?}", a_minute(rate, unit));
+        is("4 videos/min", "videos", 4.0);
+        is("4/min", "videos", 4.0);
+        is("~4 videos / minute", "videos", 4.0);
+        is("4 a minute", "videos", 4.0);
+        is("4 videos per minute", "videos", 4.0);
+        is("1.5 runs/h", "runs", 0.025);
+        is("1,200/h", "files", 20.0);
+        is("12 videos in 3 min", "videos", 4.0);
+        is("1 video every 15 s", "videos", 4.0);
+        is("22 s a video", "videos", 2.73);
+        is("22 s/video", "videos", 2.73);
+        is("1m30 per query", "queries read", 0.67);
+        is("10 cleaned/min", "fully cleaned", 10.0);
+        is("4 MB/s", "MB", 240.0);
+        is("2%/min", "%", 2.0);
+        // another thing than the bar counts, or no rate
+        for (rate, unit) in [("4 MB/s", "videos"), ("4 Mb/s", "MB"), ("22 s a frame", "videos"), ("3 steps/min", ""), ("fast", "videos"), ("4", "videos"), ("2x/realtime", "videos"), ("0/min", "videos"), ("0 s a video", "videos"), ("/min", "videos")] {
+            assert_eq!(a_minute(rate, unit), None, "{rate} of {unit}");
+        }
     }
 
     #[test]
